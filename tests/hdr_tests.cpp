@@ -52,6 +52,80 @@ float half(std::uint16_t h) {
     float f = float(h & 1023) / 1024;
     return std::copysign(e ? std::ldexp(1 + f, e - 15) : std::ldexp(f, -14), h & 0x8000 ? -1.f : 1.f);
 }
+void preview_coverage(ID3D11Device *d, ID3D11DeviceContext *c) {
+    using namespace xivrender;
+    constexpr char fixture[] =
+        "Texture2D<float4> Source:register(t0);"
+        "float4 VS(uint i:SV_VertexID):SV_Position{float2 uv=float2((i<<1)&2,i&2);return float4(uv*float2(2,-2)+float2(-1,1),0,1);}"
+        "float4 PS(float4 p:SV_Position):SV_Target{return Source.Load(int3(0,0,0));}";
+    ComPtr<ID3DBlob> code;
+    ComPtr<ID3D11VertexShader> vs;ComPtr<ID3D11PixelShader> panel,preview,portrait;
+    check(D3DCompile(fixture,sizeof(fixture),nullptr,nullptr,nullptr,"VS","vs_5_0",0,0,&code,nullptr));
+    check(d->CreateVertexShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&vs));code.Reset();
+    check(D3DCompile(fixture,sizeof(fixture),nullptr,nullptr,nullptr,"PS","ps_5_0",0,0,&code,nullptr));
+    for(auto shader:{panel.GetAddressOf(),preview.GetAddressOf(),portrait.GetAddressOf()})check(d->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,shader));
+    hdr::ui::Tag(panel.Get(),3865947726u);
+    // Confirmed engine CharaView display shader, previously absent from UI coverage.
+    hdr::ui::Tag(preview.Get(),2067850010u);
+    hdr::ui::Tag(portrait.Get(),1823062889u);
+    std::array<float,4> colour{.3f,.3f,.3f,.5f};
+    auto source=image(d,1,1,DXGI_FORMAT_R32G32B32A32_FLOAT,D3D11_BIND_SHADER_RESOURCE,colour.data(),16);
+    auto target=image(d,640,360,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_RENDER_TARGET);
+    ComPtr<ID3D11ShaderResourceView> srv;ComPtr<ID3D11RenderTargetView> rtv;
+    check(d->CreateShaderResourceView(source.Get(),nullptr,&srv));check(d->CreateRenderTargetView(target.Get(),nullptr,&rtv));
+    D3D11_BLEND_DESC blend{};auto&b=blend.RenderTarget[0];b.BlendEnable=TRUE;b.SrcBlend=D3D11_BLEND_SRC_ALPHA;
+    b.DestBlend=D3D11_BLEND_INV_SRC_ALPHA;b.BlendOp=b.BlendOpAlpha=D3D11_BLEND_OP_ADD;
+    b.SrcBlendAlpha=D3D11_BLEND_ONE;b.DestBlendAlpha=D3D11_BLEND_ZERO;b.RenderTargetWriteMask=15;
+    ComPtr<ID3D11BlendState> transparent;check(d->CreateBlendState(&blend,&transparent));
+    D3D11_RASTERIZER_DESC rd{};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.ScissorEnable=TRUE;
+    ComPtr<ID3D11RasterizerState> raster;check(d->CreateRasterizerState(&rd,&raster));
+    c->ClearState();hdr::ui::Reset();
+    c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);c->VSSetShader(vs.Get(),nullptr,0);
+    c->PSSetShaderResources(0,1,srv.GetAddressOf());c->OMSetRenderTargets(1,rtv.GetAddressOf(),nullptr);
+    c->RSSetState(raster.Get());
+    D3D11_VIEWPORT vp{0,0,640,360,0,1};D3D11_RECT rect{0,0,640,360};
+    c->RSSetViewports(1,&vp);c->RSSetScissorRects(1,&rect);
+    c->PSSetShader(panel.Get(),nullptr,0);c->OMSetBlendState(transparent.Get(),nullptr,~0u);
+    const auto draw=[&]{c->Draw(3,0);};hdr::ui::BeforeDraw(c,draw);draw();
+    // Opaque CharaView draw must erase background transmission despite the
+    // texture's alpha, while respecting native viewport and clipping.
+    vp={100,40,200,200,0,1};rect={120,60,280,220};c->RSSetViewports(1,&vp);c->RSSetScissorRects(1,&rect);
+    c->PSSetShader(preview.Get(),nullptr,0);c->OMSetBlendState(nullptr,nullptr,~0u);
+    hdr::ui::BeforeDraw(c,draw);draw();
+    // Portraits use the normal UI path: opaque interiors and antialiased edge
+    // alpha must both survive. No global force-opaque shader is appropriate.
+    vp={320,40,200,200,0,1};rect={320,40,520,240};c->RSSetViewports(1,&vp);c->RSSetScissorRects(1,&rect);
+    colour[3]=1;c->UpdateSubresource(source.Get(),0,nullptr,colour.data(),16,0);
+    c->PSSetShader(portrait.Get(),nullptr,0);c->OMSetBlendState(transparent.Get(),nullptr,~0u);
+    hdr::ui::BeforeDraw(c,draw);draw();
+    auto bytes=read(d,c,hdr::ui::State().current->texture.Get(),1);
+    const auto at=[&](unsigned x,unsigned y){return unsigned(bytes[y*640+x]);};
+    if(at(150,100)!=0)throw std::runtime_error("CharaView HDR mask leaks world through opaque preview");
+    assert(at(350,100)==0&&at(110,100)>=127&&at(110,100)<=128&&at(550,100)==at(110,100));
+    // The mask replay must not replace the native target or blend state.
+    ComPtr<ID3D11RenderTargetView> restored;ComPtr<ID3D11BlendState> restoredBlend;
+    c->OMGetRenderTargets(1,&restored,nullptr);c->OMGetBlendState(&restoredBlend,nullptr,nullptr);
+    assert(restored==rtv&&restoredBlend==transparent);
+    // Run the production HDR composition against the captured mask. A sharp
+    // background lighting boundary must disappear inside the preview while
+    // remaining visible through the deliberately transparent panel.
+    constexpr char compose[]=XIVRENDER_HDR_COMPOSITION_HLSL
+        "Texture2D<float> M:register(t0);RWTexture2D<float4> Out:register(u0);"
+        "[numthreads(4,1,1)]void Main(uint3 p:SV_DispatchThreadID){"
+        "float t=p.x<2?1.0/255.0:M.Load(int3(550,100,0)),v=(p.x&1)?8:2;"
+        "Out[p.xy]=float4(hdr_compose(float3(.3,.3,.3),v.xxx,float3(.2,.2,.2),t,float3(.3,.3,.3),0,203,1000),1);}";
+    code.Reset();check(D3DCompile(compose,sizeof(compose),nullptr,nullptr,nullptr,"Main","cs_5_0",0,0,&code,nullptr));
+    ComPtr<ID3D11ComputeShader> cs;check(d->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&cs));
+    auto output=image(d,4,1,DXGI_FORMAT_R32G32B32A32_FLOAT,D3D11_BIND_UNORDERED_ACCESS);
+    ComPtr<ID3D11UnorderedAccessView> uav;check(d->CreateUnorderedAccessView(output.Get(),nullptr,&uav));
+    auto mask=hdr::ui::Mask(d,640,360);assert(mask);
+    c->CSSetShader(cs.Get(),nullptr,0);c->CSSetShaderResources(0,1,mask.GetAddressOf());c->CSSetUnorderedAccessViews(0,1,uav.GetAddressOf(),nullptr);c->Dispatch(1,1,1);
+    c->CSSetUnorderedAccessViews(0,0,nullptr,nullptr);c->ClearState();
+    const auto composed=read(d,c,output.Get(),16);std::array<float,16> values{};memcpy(values.data(),composed.data(),composed.size());
+    assert(std::abs(values[0]-values[4])<.0001f&&values[12]>values[8]+10);
+    c->ClearState();hdr::ui::Reset();
+    std::cout<<"PASS: CharaView and portrait HDR coverage opaque, transparent panels and clipping preserved\n";
+}
 } // namespace
 int main() {
     try {
@@ -60,6 +134,7 @@ int main() {
         ComPtr<ID3D11DeviceContext> c;
         check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d,
                                 nullptr, &c));
+        preview_coverage(d.Get(),c.Get());
         {
             constexpr char source[] =
                 XIVRENDER_HDR_COMPOSITION_HLSL "RWTexture2D<float4> Out:register(u0);[numthreads(3,1,1)]void "
@@ -204,6 +279,20 @@ int main() {
         assert(!hdr::prepare_dlss(other_context.Get(), native.Get(), 8, 8, 0, 0, 8, 8, wrong_device));
         assert(hdr::prepare_dlss(c.Get(), native.Get(), 8, 8, 0, 0, 8, 8, input));
         hdr::finish_frame();
+        // Old mask sizes are released, but deferred command-list owners must
+        // remain valid even when their mask has not executed recently.
+        auto retained_mask=std::make_shared<hdr::ui::Slot>();
+        auto idle_mask=std::make_shared<hdr::ui::Slot>();
+        auto &mask_state=hdr::ui::State();
+        mask_state.current.reset(); mask_state.slots.clear();
+        mask_state.slots={retained_mask,idle_mask};
+        std::weak_ptr<hdr::ui::Slot> idle_weak=idle_mask;
+        idle_mask.reset();
+        mask_state.frame=200;
+        hdr::ui::EndFrame();
+        assert(idle_weak.expired() && mask_state.slots.size()==1);
+        retained_mask.reset(); hdr::ui::EndFrame();
+        assert(mask_state.slots.empty());
         hdr::shutdown();
         std::cout << "PASS: distinct unclipped scene values survive identical SDR references; native DLSS "
                      "history isolation, SDR proxy, HDR output, opaque UI and identity ReShade effects\n";

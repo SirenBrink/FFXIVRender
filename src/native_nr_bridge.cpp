@@ -2,6 +2,8 @@
 // Direct snippet/caller boundary follows the verified native route in the
 // SirenBrink OptiScaler fork. No NVIDIA binary or signature verification is patched.
 #include "xivrender/native_nr_api.hpp"
+#include "xivrender/nr_reuse.hpp"
+#include <nvsdk_ngx.h>
 #include "xivrender/d3d12_identity.hpp"
 #include <windows.h>
 #include <d3d12.h>
@@ -97,6 +99,7 @@ extern "C" std::uint32_t __cdecl XIVNR_Open(const wchar_t *model, const wchar_t 
         return invalid_argument;
     try {
         std::lock_guard lock(mutex);
+        reuse::install();
         const std::filesystem::path requested(model);
         if (!requested.is_absolute() || !std::filesystem::is_regular_file(requested))
             return invalid_model;
@@ -198,7 +201,15 @@ extern "C" std::uint32_t __cdecl XIVNR_Evaluate(xivrender::nr::Session *session,
         return foreign_feature;
     if (!owned->ready)
         return invalid_argument;
+    unsigned interval=1, reset=1;
+    parameters->Get("XIVRender.BottleneckInterval",&interval);
+    parameters->Get("DLSSNR.Reset",&reset);
+    reuse::begin(feature,reset!=0,interval);
     volatile auto result = session->evaluate(commands, feature, parameters, nullptr);
+    const auto counts=reuse::end(result==success);
+    parameters->Set("XIVRender.BottleneckComputed",counts.computed);
+    parameters->Set("XIVRender.BottleneckReused",counts.reused);
+    parameters->Set("XIVRender.BottleneckDisabled",counts.disabled?1u:0u);
     return result;
 }
 extern "C" std::uint32_t __cdecl XIVNR_Release(xivrender::nr::Session *session, void *feature) {
@@ -211,6 +222,7 @@ extern "C" std::uint32_t __cdecl XIVNR_Release(xivrender::nr::Session *session, 
     if (owned == session->features.end())
         return foreign_feature;
     volatile auto result = session->release(feature);
+    reuse::forget(feature);
     if (result == success)
         session->features.erase(owned);
     return result;

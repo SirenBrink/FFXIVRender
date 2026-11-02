@@ -1,4 +1,5 @@
 #include "xivrender/hdr.hpp"
+#include "xivrender/screenshots.hpp"
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/d3d11_work.hpp"
@@ -127,11 +128,11 @@ class Output final : public IDXGISwapChain4 {
                 fg::report(error);
                 return E_FAIL;
             }
-            if (is_hdr)
-                return hdr::present(context.Get(), buffers[0].Get(), generator->target(),
-                                    logical.BufferDesc.Width, logical.BufferDesc.Height, pq)
-                           ? S_OK
-                           : E_FAIL;
+            if (is_hdr) {
+                if(!hdr::present(context.Get(), buffers[0].Get(), generator->target(),
+                                 logical.BufferDesc.Width, logical.BufferDesc.Height, pq)) return E_FAIL;
+                screenshots::present(context.Get(),generator->target());
+            }
             return S_OK;
         }
         const auto index = chain->GetCurrentBackBufferIndex();
@@ -152,6 +153,7 @@ class Output final : public IDXGISwapChain4 {
         if (!hdr::present(context.Get(), buffers[source].Get(), targets[index].Get(),
                           logical.BufferDesc.Width, logical.BufferDesc.Height, pq))
             return E_FAIL;
+        screenshots::present(context.Get(),targets[index].Get());
         return S_OK;
     }
 
@@ -367,8 +369,18 @@ class Output final : public IDXGISwapChain4 {
             allocate();
             return hr;
         }
-        hr = chain->ResizeBuffers(generator ? 3u : std::max(2u, next.BufferCount), w, h, output_format,
-                                  generator ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : flags);
+        UINT private_flags = flags;
+        if (generator) {
+            // Provider chains can require immutable creation flags (notably
+            // Enabler's waitable swapchain). Preserve the actual chain's flags
+            // instead of replacing them with the game's carrier flags.
+            DXGI_SWAP_CHAIN_DESC1 actual{};
+            hr = chain->GetDesc1(&actual);
+            if (SUCCEEDED(hr)) private_flags = actual.Flags;
+        }
+        if (SUCCEEDED(hr))
+            hr = chain->ResizeBuffers(generator ? 3u : std::max(2u, next.BufferCount), w, h, output_format,
+                                      private_flags);
         if (FAILED(hr)) {
             // The actual chain kept its old dimensions. Restore its carrier
             // too, allowing the caller to continue or retry after DXGI fails.

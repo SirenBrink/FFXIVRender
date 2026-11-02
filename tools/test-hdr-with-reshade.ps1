@@ -1,9 +1,10 @@
-param([string]$GameDirectory='C:/Program Files (x86)/Steam/steamapps/common/FINAL FANTASY XIV Online/game')
+param([string]$GameDirectory='F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game')
 $ErrorActionPreference='Stop'
 $taskRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $taskBuild=Join-Path $taskRoot 'build'
 if(Get-Process ffxiv_dx11 -ErrorAction SilentlyContinue){throw 'Close FFXIV before running the isolated HDR test.'}
 $taskFiles=[ordered]@{
+ phase=Join-Path $taskBuild '00_XIVRenderPhase.addon64'
  addon=Join-Path $taskBuild 'XIVRender.addon64'
  probe=Join-Path $taskBuild 'hdr_output_probe.exe'
  observer=Join-Path $taskBuild 'NRDeviceObserver.addon64'
@@ -39,6 +40,7 @@ foreach($taskEntry in $taskFiles.GetEnumerator()){
  if($taskHashes.Contains($taskEntry.Key) -and (Get-FileHash -LiteralPath $taskEntry.Value).Hash -ne $taskHashes[$taskEntry.Key]){throw 'A source file changed during the HDR test.'}
 }
 if(-not (Select-String -LiteralPath $taskOutput -SimpleMatch 'PASS: deferred execution order' -Quiet)){throw 'Deferred HDR/UI acceptance did not run.'}
-$taskResult=[pscustomobject]@{schema=2;deferred_passed=$true;passed=$true;effects_initialized=$true;evidence_directory=$taskRun;tested_utc=[DateTime]::UtcNow.ToString('o');sha256=[pscustomobject]$taskHashes}
+if(@(Select-String -LiteralPath $taskOutput -SimpleMatch 'PASS: ReShade screenshot trigger captured final HDR composition').Count -ne 4){throw 'PQ/scRGB screenshot acceptance incomplete.'}
+$taskResult=[pscustomobject]@{schema=2;screenshots_passed=$true;deferred_passed=$true;passed=$true;effects_initialized=$true;evidence_directory=$taskRun;tested_utc=[DateTime]::UtcNow.ToString('o');sha256=[pscustomobject]$taskHashes}
 [IO.File]::WriteAllText((Join-Path $taskBuild 'hdr-reshade-passed.json'),($taskResult|ConvertTo-Json -Depth 4),[Text.UTF8Encoding]::new($false))
 Write-Output "HDR ReShade acceptance passed: $taskRun"

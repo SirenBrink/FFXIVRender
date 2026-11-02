@@ -7,7 +7,7 @@ int wmain(int argc, wchar_t **argv) {
     xivrender::Settings settings;
     if (argc == 3) {
         const auto mode = std::wstring_view(argv[2]);
-        if (mode != L"--hdr-test" && mode != L"--fg-test" && mode != L"--fsr-mfg")
+        if (mode != L"--hdr-test" && mode != L"--fg-test" && mode != L"--fsr-mfg" && mode != L"--presr-test")
             return 2;
         auto loaded = xivrender::load_settings(argv[1]);
         if (!loaded.warnings.empty()) {
@@ -15,7 +15,9 @@ int wmain(int argc, wchar_t **argv) {
             return 1;
         }
         settings = loaded.settings;
-        if (mode == L"--fsr-mfg") {
+        if (mode == L"--presr-test") {
+            settings.nr.generate_before_sr_apply_after = true;
+        } else if (mode == L"--fsr-mfg") {
             settings.fg.fsr_mfg = true;
         } else if (mode == L"--hdr-test") {
             settings.hdr.enabled = true;

@@ -13,7 +13,7 @@ $taskWpr = Join-Path $env:SystemRoot 'System32/wpr.exe'
 $taskNvidia = Join-Path $env:SystemRoot 'System32/nvidia-smi.exe'
 $taskPresentMon = Join-Path $taskRoot '.cache/presentmon-2.6.0/PresentMon-2.6.0-x64.exe'
 $taskProfile = Join-Path $PSScriptRoot 'XIVRenderTiming.wprp'
-$taskGame = 'C:/Program Files (x86)/Steam/steamapps/common/FINAL FANTASY XIV Online/game'
+$taskGame = 'F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game'
 $taskShell = (Get-Process -Id $PID).Path
 $taskAdministrator = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 

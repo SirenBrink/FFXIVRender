@@ -1,9 +1,14 @@
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/fg_policy.hpp"
+#include "xivrender/fg_preset.hpp"
+#include "xivrender/rest_phase.hpp"
 #include "xivrender/hdr.hpp"
 #include "xivrender/nr_pipeline.hpp"
 #include "xivrender/d3d11_identity.hpp"
+#include "xivrender/depth.hpp"
+#include "xivrender/depth_effect_cache.hpp"
+#include "xivrender/rtgi_scale.hpp"
 #include <MinHook.h>
 #include <DirectXMath.h>
 #include <d3d11.h>
@@ -21,7 +26,55 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include "gpu_cadence_gate.hpp"
+#include "enabler_content_fixture.hpp"
 using Microsoft::WRL::ComPtr;
+bool probe_guides_enabled=false;
+bool probe_scale_test=false;
+std::atomic<unsigned> probe_scale_modes{0};
+std::atomic<unsigned> probe_scale_compiled{0};
+std::atomic<unsigned> probe_guides_bound{0};
+namespace xivrender {Settings settings_snapshot(){Settings s;s.reshade.native_guides=probe_guides_enabled;return s;}}
+extern "C" __declspec(dllexport) void XIVRenderProbeGuidesInit(reshade::api::effect_runtime *r){if(probe_guides_enabled)xivrender::depth::initialize_runtime(r);}
+extern "C" __declspec(dllexport) void XIVRenderProbeGuidesForget(reshade::api::effect_runtime *r){if(probe_guides_enabled)xivrender::depth::forget_runtime(r);}
+extern "C" __declspec(dllexport) void XIVRenderProbeGuidesReload(reshade::api::effect_runtime *r){if(probe_guides_enabled)xivrender::depth::reload_runtime(r);}
+extern "C" __declspec(dllexport) void XIVRenderProbeGuidesPresent(reshade::api::effect_runtime *r){
+ if(!probe_guides_enabled)return;
+ xivrender::depth::finish_frame(r);
+ if(probe_scale_test){
+  char value[128]{};
+  if(r->get_preprocessor_definition(xivrender::rtgi::definition,value)){
+   double scale=0;const auto parsed=std::from_chars(value,value+std::strlen(value),scale);
+   if(parsed.ec==std::errc{}){
+    unsigned mode=std::abs(scale-.5)<.00001?1:scale>.3 && scale<.34?2:std::abs(scale-1)<.00001?4:0;
+    const auto previous=probe_scale_modes.fetch_or(mode);
+    if(mode && !(previous&mode))std::cout<<"RTGI automatic scale observed: "<<value<<'\n';
+   }
+  }
+ }
+}
+extern "C" __declspec(dllexport) void XIVRenderProbeGuidesBegin(reshade::api::effect_runtime *r,reshade::api::command_list *c,reshade::api::resource_view a,reshade::api::resource_view b){
+ if(!probe_guides_enabled)return;
+ xivrender::depth::begin_effects(r,c,a,b);
+ xivrender::depth::EffectMetadata<reshade::api::effect_texture_variable,reshade::api::effect_uniform_variable> m;m.load(r);
+ for(auto u:m.guide_uniforms){bool ready=false;r->get_uniform_value_bool(u,&ready,1);if(ready)++probe_guides_bound;}
+ if(probe_scale_test){
+  char value[128]{};double scale=0;
+  if(r->get_preprocessor_definition(xivrender::rtgi::definition,value) && std::from_chars(value,value+std::strlen(value),scale).ec==std::errc{}){
+   unsigned w=0,h=0;r->get_screenshot_width_and_height(&w,&h);
+   const unsigned mode=std::abs(scale-.5)<.00001?1:scale>.3 && scale<.34?2:std::abs(scale-1)<.00001?4:0;
+   r->enumerate_texture_variables(nullptr,[&](auto *current,auto texture){
+    char name[256]{};current->get_texture_variable_name(texture,name);
+    if(!std::strstr(name,"GeoNormalsTexV4"))return;
+    reshade::api::resource_view view{},srgb{};current->get_texture_binding(texture,&view,&srgb);
+    if(!view.handle)return;
+    const auto desc=current->get_device()->get_resource_desc(current->get_device()->get_resource_from_view(view));
+    if(desc.texture.width==unsigned(std::lround(w*scale)) && desc.texture.height==unsigned(std::lround(h*scale)))probe_scale_compiled.fetch_or(mode);
+   });
+  }
+ }
+}
+extern "C" __declspec(dllexport) void XIVRenderProbeGuidesEnd(reshade::api::effect_runtime *r,reshade::api::command_list *c,reshade::api::resource_view a,reshade::api::resource_view b){if(probe_guides_enabled)xivrender::depth::end_effects(r,c,a,b);}
 bool desktop_auto_start = false;
 std::atomic<bool> start_test{false}, test_cancelled{false};
 LRESULT CALLBACK test_window(HWND window, UINT message, WPARAM w, LPARAM l) {
@@ -72,7 +125,7 @@ ComPtr<ID3D11Texture2D> texture(ID3D11Device *d, unsigned w, unsigned h, DXGI_FO
 }
 void combined_nr_test(ID3D11Device *device, ID3D11DeviceContext *context, xivrender::fg::Presenter &output,
                       xivrender::Settings cfg, const std::filesystem::path &runtime, unsigned width,
-                      unsigned height, bool hidden, bool live, bool full_nr, bool native_drs) {
+                      unsigned height, bool hidden, bool live, bool full_nr, bool native_drs, bool cold_nr) {
     using xivrender::FrameGeneration;
     using namespace DirectX;
     // Pipeline consumes the same production layout as the addon, not the
@@ -136,7 +189,7 @@ void combined_nr_test(ID3D11Device *device, ID3D11DeviceContext *context, xivren
     pipeline.Attach(device, root);
     cfg.nr.enabled = true;
     cfg.nr.passes = 2;
-    cfg.nr.model_scale = full_nr ? 1.f : .5f;
+    cfg.nr.model_scale = cold_nr ? .375f : full_nr ? 1.f : .5f;
     cfg.nr.hdr_input = cfg.hdr.enabled;
     cfg.nr.pause_on_focus_loss = true;
     const auto fresh_frame = [&] {
@@ -213,14 +266,14 @@ void combined_nr_test(ID3D11Device *device, ID3D11DeviceContext *context, xivren
     // Creation may complete asynchronously. Warm it separately so no clean
     // initialization frame can be counted as steady NR/FG evidence.
     const auto deadline = GetTickCount64() + 30000;
-    while (pipeline.Status().applied < 3 && GetTickCount64() < deadline) {
+    while (!cold_nr && pipeline.Status().applied < 3 && GetTickCount64() < deadline) {
         pipeline.Process(fresh_frame(), cfg.nr, true);
         require(!pipeline.Status().failed, "NR combined warmup failed: " + pipeline.Status().message);
         if (pipeline.Status().applied < 3)
             Sleep(1);
     }
-    require(pipeline.Status().applied >= 3, "NR combined warmup timed out: " + pipeline.Status().message);
-    const auto ready = pipeline.Status();
+    require(cold_nr || pipeline.Status().applied >= 3, "NR combined warmup timed out: " + pipeline.Status().message);
+    auto ready = pipeline.Status();
     xivrender::fg::Camera camera;
     camera.valid = camera.infinite = camera.inverted = true;
     camera.near_plane = .1f;
@@ -258,8 +311,8 @@ void combined_nr_test(ID3D11Device *device, ID3D11DeviceContext *context, xivren
         cfg.fg.backend = phase.provider;
         cfg.fg.enabled = phase.enabled;
         cfg.fg.factor = phase.provider == FrameGeneration::DlssG  ? 6u
-                        : phase.provider == FrameGeneration::XeFG ? 4u
-                                                                  : cfg.fg.fsr_mfg ? 4u : 2u;
+                        : phase.provider == FrameGeneration::XeFG ? (cfg.fg.xefg_unlock ? 6u : 2u)
+                                                                  : cfg.fg.fsr_mfg && !cold_nr ? 4u : 2u;
         xivrender::fg::configure(cfg);
         unsigned generated = 0;
         const auto before_phase = pipeline.Status();
@@ -277,12 +330,19 @@ void combined_nr_test(ID3D11Device *device, ID3D11DeviceContext *context, xivren
             xivrender::fg::render_begin();
             const auto input = fresh_frame();
             const auto before = pipeline.Status();
-            const bool applied = pipeline.Process(input, cfg.nr, true);
+            auto frame_nr = cfg.nr;
+            if (cold_nr && n < 40) frame_nr.enabled = false;
+            if (cold_nr && n == 40)
+                require(before.creations == 0 && previous.displayed > 40,
+                        "Cold startup did not present FSR frames before NR initialization");
+            const bool applied = pipeline.Process(input, frame_nr, true);
             const auto after = pipeline.Status();
-            require(applied && after.active && !after.failed && after.applied == before.applied + 1 &&
+            if (!cold_nr || before.applied >= 3) require(applied && after.active && !after.failed && after.applied == before.applied + 1 &&
                         after.evaluations == before.evaluations + 1 && after.skipped == ready.skipped &&
                         after.failures == ready.failures && after.creations == ready.creations,
                     "Steady NR frame was omitted or recreated during FG: " + after.message);
+            if (cold_nr && after.applied == 3) ready = after;
+            require(!after.failed, "NR startup failed during active FG: " + after.message);
             xivrender::fg::capture(input);
             const float gray[]{.3f, .4f, .5f, 1};
             context->ClearRenderTargetView(output.target(), gray);
@@ -313,9 +373,13 @@ void combined_nr_test(ID3D11Device *device, ID3D11DeviceContext *context, xivren
         }
         require(hidden || !phase.enabled || generated >= 3,
                 "Combined NR/FG did not verify generated frames on the focused output");
+        if(phase.enabled&&phase.provider==FrameGeneration::XeFG)
+            require(generated>=3,"Combined NR/XeFG did not sustain its requested factor");
         const auto after_phase = pipeline.Status();
+        if (cold_nr) require(after_phase.applied >= 50 && after_phase.creations > 0,
+                             "Cold NR startup did not reach steady rendering");
         std::cout << "Combined NR/FG provider=" << unsigned(phase.provider) << " enabled=" << phase.enabled
-                  << ": steady NR=" << after_phase.applied - before_phase.applied
+                  << " requested factor=" << cfg.fg.factor << ": steady NR=" << after_phase.applied - before_phase.applied
                   << ", paced=" << after_phase.paced - before_phase.paced
                   << ", new skips=" << after_phase.skipped - before_phase.skipped
                   << ", generated observations=" << generated
@@ -326,6 +390,7 @@ void combined_nr_test(ID3D11Device *device, ID3D11DeviceContext *context, xivren
     std::string error;
     require(output.drain(3000, error), error);
     require(pipeline.Shutdown(15000, error), "NR combined shutdown failed: " + error);
+    if (cold_nr) std::cout << "PASS: FSR presented before cold NR initialization, then sustained two-pass NR and retired both providers\n";
     std::cout << "PASS: real two-pass NR before FG, continuous steady application, provider/latency changes, "
                  "ordinary Off output, isolated provider devices, finite RGB, preserved alpha and bounded "
                  "retirement\n";
@@ -396,16 +461,43 @@ int wmain(int argc, wchar_t **argv) {
         bool hidden = false, with_nr = false, full_nr = false, native_drs = false, settings_stress = false;
         bool pipeline_lag = false;
         bool enabler = false;
+        bool benchmark = false, record_timing = false, gpu_cadence_test=false;
+        bool rest_test = false, preset_test=false, cold_nr=false, composition_test=false, composition_no_rest=false, extended_mfg=false, object_test=false, ui_coverage_test=false;
         for (int index = 1; index < argc; ++index) {
             hidden |= std::wstring_view(argv[index]) == L"--hidden";
             with_nr |= std::wstring_view(argv[index]) == L"--nr";
             full_nr |= std::wstring_view(argv[index]) == L"--nr-full";
+            cold_nr |= std::wstring_view(argv[index]) == L"--nr-cold-start";
             native_drs |= std::wstring_view(argv[index]) == L"--native-drs";
             settings_stress |= std::wstring_view(argv[index]) == L"--settings-stress";
             pipeline_lag |= std::wstring_view(argv[index]) == L"--pipeline-lag";
             enabler |= std::wstring_view(argv[index]) == L"--enabler";
+            benchmark |= std::wstring_view(argv[index]) == L"--benchmark";
+            record_timing |= std::wstring_view(argv[index]) == L"--record-timing";
+            gpu_cadence_test |= std::wstring_view(argv[index]) == L"--gpu-cadence-test";
+            preset_test |= std::wstring_view(argv[index]) == L"--preset-test";
+            probe_guides_enabled |= std::wstring_view(argv[index]) == L"--guides-test";
+            probe_scale_test |= std::wstring_view(argv[index]) == L"--rtgi-scale-test";
+            rest_test |= std::wstring_view(argv[index]) == L"--rest-test";
+            ui_coverage_test |= std::wstring_view(argv[index]) == L"--ui-coverage-test";
+            object_test |= std::wstring_view(argv[index]) == L"--object-test";
+            extended_mfg |= std::wstring_view(argv[index]) == L"--extended-mfg";
+            composition_test |= std::wstring_view(argv[index]) == L"--composition-test";
+            composition_no_rest |= std::wstring_view(argv[index]) == L"--composition-no-rest";
+        }
+        struct Recording {
+            bool active;
+            ~Recording() { if (active) xivrender::fg::diagnostics::shutdown(); }
+        } recording{benchmark||record_timing||gpu_cadence_test};
+        if (recording.active) {
+            xivrender::fg::diagnostics::start(std::filesystem::absolute(argv[1]).parent_path() / L"build/fg-benchmark");
+            std::cout << "Recording: " << xivrender::fg::diagnostics::path() << '\n';
         }
         with_nr |= full_nr;
+        require(!composition_test || ((enabler||_wtoi(argv[2])==1)&&!through_output&&!with_nr&&!live&&!benchmark),"Content fixture requires direct non-live Enabler or DLSS-G");
+        require(!cold_nr || (with_nr && !live), "Cold NR startup requires --nr/--nr-full without live provider switching");
+        require(!rest_test || through_output,
+                "REST test needs the real ReShade output and early phase observer");
         // Hidden runs may exercise the real Output wrapper too. They validate
         // transport/lifetime and coherent requests, not focused interpolation.
         require(!with_nr || !through_output, "Combined NR acceptance uses the direct presenter only");
@@ -425,7 +517,15 @@ int wmain(int argc, wchar_t **argv) {
         require(window, "FG probe window failed");
         if (!hidden) {
             ShowWindow(window, SW_SHOWNORMAL);
+            ShowWindow(window, SW_SHOW);
             SetForegroundWindow(window);
+            const auto foreground_thread=GetWindowThreadProcessId(GetForegroundWindow(),nullptr);
+            const auto current_thread=GetCurrentThreadId();
+            if(GetForegroundWindow()!=window&&foreground_thread&&foreground_thread!=current_thread&&
+               AttachThreadInput(current_thread,foreground_thread,TRUE)){
+                BringWindowToTop(window);SetForegroundWindow(window);
+                AttachThreadInput(current_thread,foreground_thread,FALSE);
+            }
         }
         std::cout << "Window focus=" << (GetForegroundWindow() == window)
                   << ", active=" << (GetActiveWindow() == window) << ", visible=" << IsWindowVisible(window)
@@ -436,6 +536,11 @@ int wmain(int argc, wchar_t **argv) {
         require(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
                                             D3D11_SDK_VERSION, &d, nullptr, &context)),
                 "D3D11 hardware unavailable");
+        std::unique_ptr<GpuCadenceGate> gpu_gate;
+        if(gpu_cadence_test){
+            require(enabler&&benchmark&&!live&&!through_output&&!with_nr,"GPU cadence test requires direct Enabler benchmark mode");
+            gpu_gate=std::make_unique<GpuCadenceGate>(d.Get(),context.Get());
+        }
         ComPtr<IDXGIFactory> factory;
         require(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))), "DXGI factory failed");
         xivrender::Settings cfg;
@@ -444,6 +549,10 @@ int wmain(int argc, wchar_t **argv) {
         cfg.fg.enabled = true;
         cfg.fg.backend = static_cast<xivrender::FrameGeneration>(_wtoi(argv[2]));
         cfg.fg.factor = 2;
+        for (int index = 1; index < argc; ++index) {
+            const std::wstring_view option(argv[index]);
+            if(option.starts_with(L"--output-cap=")) cfg.fg.max_output_fps=std::stof(std::wstring(option.substr(13)));
+        }
         cfg.fg.fsr_mfg = enabler;
         for (int index = 1; index < argc; ++index) {
             if (std::wstring_view(argv[index]) == L"--native-xefg") cfg.fg.xefg_unlock = false;
@@ -459,7 +568,7 @@ int wmain(int argc, wchar_t **argv) {
         const bool live_scrgb =
             live && cfg.hdr.enabled && cfg.hdr.output == xivrender::HdrOutput::ScRgb16Float;
         if (hidden)
-            require(cfg.fg.backend == xivrender::FrameGeneration::XeFG ||
+            require(preset_test || cfg.fg.backend == xivrender::FrameGeneration::XeFG ||
                         cfg.fg.backend == xivrender::FrameGeneration::FsrFG,
                     "Hidden acceptance must start with XeFG or FSR FG");
         if (live && !hidden)
@@ -524,7 +633,7 @@ int wmain(int argc, wchar_t **argv) {
             std::cout << "SDK output HWND matches=" << (actual.OutputWindow == window) << "\n" << std::flush;
             if (with_nr) {
                 combined_nr_test(d.Get(), context.Get(), output, cfg, std::filesystem::absolute(argv[1]), w,
-                                 h, hidden, live, full_nr, native_drs);
+                                 h, hidden, live, full_nr, native_drs, cold_nr);
             } else {
                 require(through_output || output.device(),
                         "Direct FG probe has no private presentation device");
@@ -555,7 +664,7 @@ int wmain(int argc, wchar_t **argv) {
                         motion(padded_width * padded_height * 2, 0),
                         colour(output_width * output_height * 4, .5f);
                     if (enabler)
-                        for (unsigned index = 0; index < padded_width * padded_height; ++index) motion[index * 2] = -2.f;
+                        for (unsigned index = 0; index < padded_width * padded_height; ++index) motion[index * 2] = -12.f;
                     for (unsigned y = 0; y < guide_height; ++y)
                         std::fill_n(depth.data() + (depth_y + y) * padded_width + depth_x, guide_width, .5f);
                     z = texture(d.Get(), padded_width, padded_height, DXGI_FORMAT_R32_FLOAT, depth.data(),
@@ -575,6 +684,7 @@ int wmain(int argc, wchar_t **argv) {
                               << std::flush;
                 };
                 allocate_inputs();
+                EnablerContentFixture content_fixture(d.Get(),context.Get());
                 std::cout << "Initialized provider " << _wtoi(argv[2])
                           << ", maximum=" << xivrender::fg::status().maximum
                           << ", latency=" << xivrender::fg::status().latency_name << '\n'
@@ -610,7 +720,7 @@ int wmain(int argc, wchar_t **argv) {
                 auto previous_status = xivrender::fg::status();
                 std::uint64_t retained_generation = 0, retained_changes = 0;
                 unsigned steady_drs_frames = 0;
-                const unsigned frame_count = settings_stress ? 650u : live ? 200u : 90u;
+                const unsigned frame_count = settings_stress ? 650u : live ? 200u : extended_mfg ? 140u : 90u;
                 if (live_scrgb)
                     std::cout
                         << "Live scRGB: unsupported DLSS-G/XeFG targets are skipped; testing FSR and Off"
@@ -622,8 +732,23 @@ int wmain(int argc, wchar_t **argv) {
                     xivrender::fg::simulation_end();
                     xivrender::fg::render_begin();
                 }
-                for (unsigned frame = 1; frame <= frame_count; ++frame) {
+                const auto scale_deadline=GetTickCount64()+120000;
+                for (unsigned frame = 1; frame <= frame_count ||
+                     (probe_scale_test && probe_scale_compiled.load()!=7 && GetTickCount64()<scale_deadline); ++frame) {
+                    if(gpu_gate)gpu_gate->enqueue();
                     bool option_only_change = false;
+                    if(preset_test && (frame==10 || frame==25 || frame==40 || frame==55)) {
+                        cfg.fg.model_preset=static_cast<xivrender::FgModelPreset>(frame==10?1:frame==25?2:frame==40?3:0);
+                        xivrender::fg::configure(cfg);
+                        std::cout << "Request preset " << int(cfg.fg.model_preset) << std::endl;
+                    }
+                    if(preset_test && (frame==20 || frame==35 || frame==50 || frame==65)) {
+                        const auto current=xivrender::fg::status();
+                        std::cout << "Preset=" << int(current.applied_preset) << " queried=" << DlssgPreset::querySeen.load()
+                                  << " status=" << current.preset_status << std::endl;
+                        require(current.applied_preset==cfg.fg.model_preset && DlssgPreset::querySeen.load(),
+                                "Live DLSS-G preset was not read during endpoint creation: "+current.preset_status);
+                    }
                     if (settings_stress && frame >= 205) {
                         using xivrender::FrameGeneration;
                         struct Request {
@@ -660,9 +785,11 @@ int wmain(int argc, wchar_t **argv) {
                         xivrender::fg::configure(cfg);
                     }
                     if (!live && frame == 40) {
-                        cfg.fg.factor = xivrender::fg::status().maximum;
+                        cfg.fg.factor = enabler ? (extended_mfg ? 5u : 4u) : xivrender::fg::status().maximum;
                         xivrender::fg::configure(cfg);
                     }
+                    if (enabler && extended_mfg && !live && frame==80) { cfg.fg.factor=6; xivrender::fg::configure(cfg); }
+                    if (enabler && extended_mfg && !live && (frame==120||frame==130)) { cfg.fg.factor=frame==120?2u:6u; xivrender::fg::configure(cfg); }
                     if (live && (frame == 20 || frame == 40 || frame == 80 || frame == 120 || frame == 150 ||
                                  frame == 165)) {
                         using xivrender::FrameGeneration;
@@ -717,9 +844,11 @@ int wmain(int argc, wchar_t **argv) {
                                     "Resized SDR carrier RTV failed");
                         } else {
                             require(output.drain(3000, error), error);
+                            DXGI_SWAP_CHAIN_DESC1 resize_desc{};
+                            require(SUCCEEDED(output.chain()->GetDesc1(&resize_desc)), "Provider output description failed");
                             require(SUCCEEDED(output.chain()->ResizeBuffers(
                                         0, output_width, output_height, DXGI_FORMAT_UNKNOWN,
-                                        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)),
+                                        resize_desc.Flags)),
                                     "Provider output resize failed");
                             require(output.resize(output_width, output_height, error), error);
                         }
@@ -761,11 +890,14 @@ int wmain(int argc, wchar_t **argv) {
                     // simulate a permanently unmatched producer/evaluator FIFO.
                     if (intentional_gap) i.motion = nullptr;
                     std::vector<unsigned> audit_pixels;
-                    if (enabler && !through_output && !cfg.hdr.enabled) {
+                    if (enabler && !through_output && !cfg.hdr.enabled && !benchmark && !composition_test) {
                         std::vector<float> source(output_width * output_height * 4);
                         audit_pixels.resize(output_width * output_height);
                         for (unsigned y = 0; y < output_height; ++y) for (unsigned x = 0; x < output_width; ++x) {
-                            const bool bar = x >= output_width / 4 + frame * 2 && x < output_width / 4 + frame * 2 + 90;
+                            // Twelve pixels makes 3X/4X phases distinguishable
+                            // from a crossfade, even at integer output pixels.
+                            const bool bar = x >= output_width / 4 + (frame % 60) * 12 &&
+                                             x < output_width / 4 + (frame % 60) * 12 + 90;
                             const float r = bar ? .9f : .1f, green = bar ? .2f : .15f, b = .2f;
                             const auto n = y * output_width + x;
                             source[n * 4] = r; source[n * 4 + 1] = green; source[n * 4 + 2] = b; source[n * 4 + 3] = 1;
@@ -773,7 +905,22 @@ int wmain(int argc, wchar_t **argv) {
                         }
                         context->UpdateSubresource(color.Get(), 0, nullptr, source.data(), output_width * 16, 0);
                     }
-                    xivrender::fg::capture(input);
+                    if(probe_guides_enabled) {
+                        if(probe_scale_test){
+                            // Advance only after the previous macro has produced
+                            // correctly sized compiled textures. Fixed frame
+                            // windows could skip the first ratio on a cold cache.
+                            const auto compiled=probe_scale_compiled.load();
+                            const bool dynamic=(compiled&3)==3;
+                            if(!dynamic){const unsigned divisor=(compiled&1)?3:2;i.guide_width=i.motion_width=output_width/divisor;i.guide_height=i.motion_height=output_height/divisor;}
+                            else {const unsigned percentages[]{100,58,50,77,67};const auto scale=percentages[frame%5];i.guide_width=i.motion_width=guide_width*scale/100;i.guide_height=i.motion_height=guide_height*scale/100;}
+                            xivrender::depth::observe_resolution(i.guide_width,i.guide_height,i.output_width,i.output_height,dynamic);
+                        }
+                        xivrender::depth::capture(context.Get(),i.depth,i.guide_width,i.guide_height,i.depth_x,i.depth_y,i.output_width,i.output_height,true);
+                        xivrender::depth::capture_motion(input);
+                    }
+                    if(composition_test)content_fixture.capture(input,frame,cfg.hdr.enabled,object_test,ui_coverage_test);
+                    else xivrender::fg::capture(input);
                     const auto submitted_input = xivrender::fg::status();
                     const float gray[]{.3f, .4f, .5f, 1};
                     context->ClearRenderTargetView(through_output ? host_target.Get() : output.target(),
@@ -783,18 +930,46 @@ int wmain(int argc, wchar_t **argv) {
                         output.target()->GetResource(&target);
                         context->UpdateSubresource(target.Get(), 0, nullptr, audit_pixels.data(), output_width * 4, 0);
                     }
+                    if(composition_test)content_fixture.compose(output,frame,!composition_no_rest);
                     if (through_output)
                         xivrender::fg::before_effects(host_buffer.Get());
+                    if (rest_test && submitted_input.input_status == "Native FG inputs ready") {
+                        require(xivrender::rest::frame() == frame, "REST phase did not open for native scene");
+                        const auto count = xivrender::fg::status().rest_captures;
+                        xivrender::fg::rest_capture(host_buffer.Get(), frame + 1);
+                        require(xivrender::fg::status().rest_captures == count, "REST accepted the wrong frame");
+                        xivrender::fg::rest_capture(host_buffer.Get(), frame);
+                        require(xivrender::fg::status().rest_captures == count + 1, "REST did not capture the matching scene");
+                        xivrender::fg::rest_capture(host_buffer.Get(), frame);
+                        require(xivrender::fg::status().rest_captures == count + 1, "REST replaced the first scene capture");
+                    }
+                    if(frame==32) {
+                        const auto started=std::chrono::steady_clock::now();
+                        const auto changes=xivrender::fg::status().provider_changes;
+                        require(xivrender::fg::retire_native_source(&output,error),"Pending native source detach failed: "+error);
+                        const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+                        require(elapsed<1000,"Pending native source detach blocked on GPU retirement");
+                        require(xivrender::fg::status().provider_changes==changes,"Pending source detach destroyed its presentation owner");
+                        std::cout<<"PASS: pending native capture detached before Present in "<<elapsed<<" ms\n";
+                        steady_drs_frames=0;
+                    }
                     const auto result = through_output ? host_chain->Present(0, 0)
                                                        : output.present(0, DXGI_PRESENT_ALLOW_TEARING,
                                                                         live || frame < 60 || frame > 65);
                     require(SUCCEEDED(result), "FG Present failed " + std::to_string(unsigned(result)) +
                                                    ": " + xivrender::fg::status().message);
-                    if (frame == 32 || (live && frame == 70)) {
+                    if(composition_test)xivrender::hdr::finish_frame();
+                    if (rest_test) require(xivrender::rest::frame() == 0, "REST late-Present phase was not rejected");
+                    if (live && frame == 70) {
+                        const auto retirement_started=std::chrono::steady_clock::now();
+                        const auto provider_changes=xivrender::fg::status().provider_changes;
                         auto source_lock = xivrender::fg::lock_native_source();
                         require(xivrender::fg::retire_native_source(&output, error), "Native source retirement failed: " + error);
+                        const auto retirement_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-retirement_started).count();
+                        require(retirement_ms<1000,"Native source detach blocked on GPU retirement");
+                        require(xivrender::fg::status().provider_changes==provider_changes,"Source detach destroyed its presentation owner");
                         steady_drs_frames = 0;
-                        std::cout << "PASS: retired native source before its simulated release\n";
+                        std::cout << "PASS: detached native source before its simulated release in " << retirement_ms << " ms\n";
                     }
                     const auto observed = xivrender::fg::status();
                     if (live && frame == 71)
@@ -855,7 +1030,7 @@ int wmain(int argc, wchar_t **argv) {
                                 observed.provider_changes >= previous_status.provider_changes,
                             "Provider change reset cumulative presentation counters");
                     previous_status = observed;
-                    if (frame > restore_frame && observed.active && observed.factor == observed.maximum)
+                    if (frame > restore_frame && observed.active && observed.factor == (enabler&&!extended_mfg?4u:observed.maximum))
                         ++recovered_max_frames;
                     if (live) {
                         using xivrender::FrameGeneration;
@@ -921,13 +1096,20 @@ int wmain(int argc, wchar_t **argv) {
                     }
                     // Leave time for the maximum multiplier within a normal
                     // display interval, rather than intentionally saturating it.
-                    Sleep(32);
+                    Sleep(benchmark ? 1 : 32);
                     MSG message{};
                     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
                         DispatchMessageW(&message);
                 }
                 auto s = xivrender::fg::status();
                 require(!s.failures, "Provider reported FG failures: " + s.message);
+                if (rest_test) {
+                    if(probe_guides_enabled){require(probe_guides_bound>10,"Native guide provider was not bound in real ReShade");std::cout<<"PASS: native guide bindings="<<probe_guides_bound.load()<<'\n';}
+                    if(probe_scale_test){require(probe_scale_modes==7 && probe_scale_compiled==7,"RTGI fixed and DRS macro/compiled texture transitions were not observed");std::cout<<"PASS: RTGI automatic fixed quality and stable DRS scale transitions, including compiled shared guide dimensions\n";}
+                    require(s.rest_captures > 10, "REST capture assertions did not exercise enough frames");
+                    std::cout << "PASS: REST matching-frame captures=" << s.rest_captures
+                              << "; stale/duplicate captures and late Present rejected\n";
+                }
                 if (!hidden) {
                     require(s.displayed > frame_count, "No generated frames were verified");
                     require(recovered_max_frames >= 3,

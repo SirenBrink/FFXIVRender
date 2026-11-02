@@ -7,6 +7,8 @@ namespace xivrender::fg {
 struct Packet {
     ID3D12Resource *depth = nullptr, *motion = nullptr, *hudless = nullptr;
     ID3D12Resource *backbuffer = nullptr;
+    // Same fenced input cohort: transmittance for Enabler, opacity for DLSS-G.
+    ID3D12Resource *ui_coverage = nullptr;
     unsigned width = 0, height = 0, render_width = 0, render_height = 0;
     float jitter_x = 0, jitter_y = 0, milliseconds = 16.67f;
     bool reset = true, valid = false, hdr = false, dynamic = false;
@@ -14,6 +16,7 @@ struct Packet {
     bool variable_resolution = false;
     const void *source_feature = nullptr;
     unsigned target_fps = 0;
+    float max_output_fps = 0;
     std::uint64_t frame = 0;
     Camera camera;
 };
@@ -35,6 +38,12 @@ class Backend {
         return true;
     }
     virtual void use_native_latency(bool) {}
+    virtual bool model_preset_confirmed() const { return true; }
+    virtual FgModelPreset current_model_preset() const { return FgModelPreset::Automatic; }
+    virtual bool model_preset(FgModelPreset preset,std::string &error) {
+        if(preset==FgModelPreset::Automatic)return true;
+        error="Live presets are unavailable for this provider"; return false;
+    }
     virtual bool native_dynamic_supported() const {
         return false;
     }
@@ -59,6 +68,9 @@ class Backend {
                          std::string &) = 0;
     virtual void marker(unsigned marker, std::uint64_t frame) = 0;
     virtual void sleep(std::uint64_t frame) = 0;
+    // Asynchronous presenters can apply backpressure before game input is
+    // sampled, rather than waiting after an already-aged frame is rendered.
+    virtual void wait_for_input_slot() {}
     virtual bool after_present(ID3D12CommandQueue *, std::string &) = 0;
     virtual HRESULT present(IDXGISwapChain4 *chain, unsigned interval, unsigned flags) {
         return chain->Present(interval, flags);
@@ -93,5 +105,6 @@ bool unlock_xefg(HMODULE, std::string &);
 bool restore_xefg(HMODULE, std::string &);
 double xefg_render_time_ms();
 void xefg_note_fed_frame_time(double milliseconds);
+void xefg_set_output_limit(float fps,double source_ms=0,unsigned factor=1);
 void xefg_request_pacing_recovery();
 } // namespace xivrender::fg

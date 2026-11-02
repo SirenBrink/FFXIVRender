@@ -9,16 +9,21 @@
 namespace xivrender::nr {
 struct FrameInput {
     SourceFrame images;
+    // Optional stable model grid reference for PreSR with native DRS.
+    unsigned model_reference_width = 0, model_reference_height = 0;
     const void *sr_feature = nullptr;
     std::uint64_t frame_id = 0;
     bool reset = false, hdr = false, motion_jittered = false;
 };
 struct PipelineStatus {
+    std::uint64_t presr_storage_bytes=0;
     bool active = false, paused = false, failed = false;
     unsigned width = 0, height = 0;
     std::string requested_runtime, active_runtime;
     std::string message = "NR is disabled", precision = "Selected runtime defaults";
     std::uint64_t creations = 0, evaluations = 0, applied = 0, skipped = 0, failures = 0, paced = 0;
+    std::uint64_t bottleneck_computed=0, bottleneck_reused=0;
+    bool reuse_disabled=false;
 };
 // Single processing-thread owner. An enabled pipeline edits only successful
 // native world-SR outputs. No caller-owned NGX parameters or temporal phases

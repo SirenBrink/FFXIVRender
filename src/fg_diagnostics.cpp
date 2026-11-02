@@ -25,11 +25,15 @@ struct Record {
     std::array<char, 1536> message{};
 };
 struct Writer {
+    std::mutex lifecycle;
     std::mutex mutex;
     std::condition_variable wake, written;
     std::deque<Record> queue;
     std::thread worker;
     std::filesystem::path file;
+    std::filesystem::path directory;
+    std::atomic<bool> enabled{true};
+    unsigned long long session = 0;
     std::atomic<bool> active{false};
     std::atomic<unsigned> provider{0}, failure{0};
     std::atomic<std::uint64_t> generation{0};
@@ -75,7 +79,7 @@ void write_loop() noexcept {
         output << "{\"schema\":1,\"kind\":\"session\",\"pid\":" << GetCurrentProcessId()
                << ",\"qpc_frequency\":" << frequency.QuadPart << ",\"utc\":\""
                << utc.wYear << '-' << utc.wMonth << '-' << utc.wDay << 'T' << utc.wHour << ':'
-               << utc.wMinute << ':' << utc.wSecond << "Z\",\"version\":\"0.4.16\"}\n";
+               << utc.wMinute << ':' << utc.wSecond << "Z\",\"version\":\"0.4.45\"}\n";
         std::uint64_t bytes = 0;
         for (;;) {
             std::deque<Record> batch;
@@ -125,8 +129,7 @@ void write_loop() noexcept {
     } catch (...) { s.failure = ERROR_UNHANDLED_EXCEPTION; }
     s.written.notify_all();
 }
-}
-void start(const std::filesystem::path &directory) noexcept {
+void start_session(const std::filesystem::path &directory) noexcept {
     auto &s = state();
     std::lock_guard lock(s.mutex);
     if (s.active || directory.empty()) return;
@@ -134,8 +137,8 @@ void start(const std::filesystem::path &directory) noexcept {
         std::filesystem::create_directories(directory);
         SYSTEMTIME utc{}; GetSystemTime(&utc);
         wchar_t name[100]{};
-        swprintf_s(name, L"fg-%04u%02u%02u-%02u%02u%02u-%03u-%lu.jsonl", utc.wYear, utc.wMonth,
-                   utc.wDay, utc.wHour, utc.wMinute, utc.wSecond, utc.wMilliseconds, GetCurrentProcessId());
+        swprintf_s(name, L"fg-%04u%02u%02u-%02u%02u%02u-%03u-%lu-%llu.jsonl", utc.wYear, utc.wMonth,
+                   utc.wDay, utc.wHour, utc.wMinute, utc.wSecond, utc.wMilliseconds, GetCurrentProcessId(), ++s.session);
         s.file = directory / name;
         s.stopping = false; s.failure = 0;
         s.queue.clear(); s.next = s.completed = s.dropped = 0;
@@ -143,12 +146,47 @@ void start(const std::filesystem::path &directory) noexcept {
         s.active = true;
     } catch (...) { s.failure = ERROR_OPEN_FAILED; }
 }
+void stop_session(const char *reason = "shutdown") noexcept {
+    event("session.end", 0, 0, 0, 0, 0, reason);
+    auto &s = state();
+    {
+        std::lock_guard lock(s.mutex);
+        if (!s.active) return;
+        s.stopping = true; s.active = false; s.wake.notify_one();
+    }
+    if (s.worker.joinable()) s.worker.join();
+}
+}
+void start(const std::filesystem::path &directory) noexcept {
+    auto &s = state();
+    std::lock_guard lock(s.lifecycle);
+    try {
+        if (directory.empty()) return;
+        s.directory = directory;
+        if (s.enabled) start_session(s.directory);
+    } catch (...) { s.failure = ERROR_OPEN_FAILED; }
+}
+void set_enabled(bool value) noexcept {
+    auto &s = state();
+    std::lock_guard lock(s.lifecycle);
+    if (s.enabled == value) return;
+    if (value) {
+        s.enabled = true;
+        start_session(s.directory);
+    } else {
+        // Record an orderly close before blocking further events, so a user
+        // disabling logs cannot be mistaken for a truncated crash recording.
+        stop_session("logging disabled");
+        s.enabled = false;
+    }
+}
+bool enabled() noexcept { return state().enabled.load(std::memory_order_relaxed); }
 void context(unsigned provider, std::uint64_t generation) noexcept {
     state().provider = provider; state().generation = generation;
 }
 void event(const char *kind, std::uint64_t frame, double a, double b, double c, double d, const char *message) noexcept {
     auto &s = state();
-    if (!s.active || s.failure) return;
+    if (!s.enabled || !s.active || s.failure) return;
     Record r;
     LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
     r.qpc = now.QuadPart; r.thread = GetCurrentThreadId(); r.frame = frame;
@@ -161,7 +199,7 @@ void event(const char *kind, std::uint64_t frame, double a, double b, double c, 
     }
     try {
         std::lock_guard lock(s.mutex);
-        if (s.stopping) return;
+        if (!s.enabled || !s.active || s.stopping) return;
         if (s.queue.size() >= 8192) { ++s.dropped; return; }
         r.sequence = ++s.next;
         s.queue.push_back(r);
@@ -176,14 +214,10 @@ void flush() noexcept {
     s.written.wait_for(lock, std::chrono::seconds(2), [&] { return s.completed >= target || s.failure || !s.active; });
 }
 void shutdown() noexcept {
-    event("session.end");
     auto &s = state();
-    {
-        std::lock_guard lock(s.mutex);
-        if (!s.active) return;
-        s.stopping = true; s.active = false; s.wake.notify_one();
-    }
-    if (s.worker.joinable()) s.worker.join();
+    std::lock_guard lock(s.lifecycle);
+    stop_session();
+    s.directory.clear();
 }
 std::string path() { std::lock_guard lock(state().mutex); return state().file.string(); }
 unsigned error() noexcept { return state().failure.load(); }

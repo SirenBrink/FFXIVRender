@@ -2,10 +2,12 @@
 // No game process, screenshot files or global runtime search changes. A copy
 // beside a genuine ReShade dxgi.dll also exercises ReShade's actual wrappers.
 #include "xivrender/nr_pipeline.hpp"
+#include "xivrender/nr_presr.hpp"
 #include "xivrender/native_nr.hpp"
 #include "xivrender/app.hpp"
 #include "xivrender/d3d12_identity.hpp"
 #include <d3d11_4.h>
+#include <dxgi1_4.h>
 #include <windows.h>
 #include <wrl/client.h>
 #include <array>
@@ -146,7 +148,7 @@ struct Fixture {
         input.images.depth_inverted = true;
         return input;
     }
-    void readback(const std::string &label) {
+    void readback(const std::string &label, bool expect_change = true) {
         context->CopyResource(staging.Get(), colour.Get());
         const auto target = ++completed;
         check(context4->Signal(fence.Get(), target), "Signal probe readback fence");
@@ -177,8 +179,9 @@ struct Fixture {
                   << ", NaN/Inf=" << invalid << ", alpha mismatches=" << alpha_errors << '\n'
                   << std::flush;
         require(!invalid && !alpha_errors && nonzero, "Pipeline RGB/alpha readback validation failed");
-        require(changed != 0,
-                "NR reported applied frames but this synthetic image has no changed RGB samples");
+        require(expect_change ? changed != 0 : changed == 0,
+                expect_change ? "NR reported applied frames but image did not change" :
+                                "PreSR modified the original native DLSS input");
     }
 };
 
@@ -272,7 +275,7 @@ void host_controls(Fixture &fixture, const std::filesystem::path &root,
         const auto previous = native_nr::snapshot().applied;
         const auto deadline = GetTickCount64() + 30000;
         while (GetTickCount64() < deadline) {
-            render.run([&] { native_nr::after_upscale(fixture.frame()); });
+            render.run([&] { auto input=fixture.frame(); native_nr::before_upscale(input); native_nr::after_upscale(input); });
             const auto state = native_nr::snapshot();
             require(!state.failed, label + ": " + state.message);
             if (state.active && state.applied >= previous + 3) {
@@ -293,7 +296,7 @@ void host_controls(Fixture &fixture, const std::filesystem::path &root,
             "UI/Present released the model instead of queuing cleanup");
     const auto deadline = GetTickCount64() + 15000;
     while (native_nr::needs_service() && GetTickCount64() < deadline) {
-        render.run([&] { native_nr::after_upscale(fixture.frame()); });
+        render.run([&] { auto input=fixture.frame(); native_nr::before_upscale(input); native_nr::after_upscale(input); });
         Sleep(1);
     }
     require(!native_nr::needs_service() && native_nr::snapshot().active_runtime.empty(),
@@ -318,6 +321,22 @@ void host_controls(Fixture &fixture, const std::filesystem::path &root,
     apply_host("Host live version change to 310.8");
     settings.runtime_id = "310.9.16-compat";
     apply_host("Host live version change back to 310.9.16");
+    std::uint64_t first_usage=0;
+    for(unsigned cycle=0;cycle<3;++cycle) {
+        settings.generate_before_sr_apply_after=true;
+        apply_host("Host PreSR allocation cycle "+std::to_string(cycle));
+        require(native_nr::snapshot().presr_storage_bytes>0,"Live host PreSR images missing");
+        settings.generate_before_sr_apply_after=false;
+        apply_host("Host post-SR allocation cycle "+std::to_string(cycle));
+        require(native_nr::snapshot().presr_storage_bytes==0,"Host mode change retained inactive PreSR images");
+        ComPtr<IDXGIDevice> dxgi;ComPtr<IDXGIAdapter> adapter;ComPtr<IDXGIAdapter3> budget;
+        check(fixture.native_device.As(&dxgi),"Probe DXGI device");check(dxgi->GetAdapter(&adapter),"Probe adapter");
+        check(adapter.As(&budget),"Probe budget interface");DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        check(budget->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info),"Probe memory usage");
+        std::cout<<"Post-switch local memory cycle "<<cycle<<": "<<info.CurrentUsage<<" bytes\n";
+        if(!cycle) first_usage=info.CurrentUsage;
+        else require(info.CurrentUsage<=first_usage+128ull*1024*1024,"NR switch loop retained more than 128 MiB of additional resident memory");
+    }
     render.run([&] { native_nr::shutdown(15000); });
     require(!native_nr::needs_service(), "Host shutdown retained completed GPU work");
     std::cout << "PASS: production NR host, UI/Present deferred disable, rapid off/on, retry, live versions "
@@ -394,6 +413,12 @@ int wmain(int argc, wchar_t **argv) {
             return 0;
         }
         apply(pipeline, fixture, settings, 3, "310.9.16 initial");
+        settings.bottleneck_interval=2;
+        apply(pipeline,fixture,settings,8,"Verified bottleneck reuse");
+        auto reuse_status=pipeline.Status();
+        std::cout<<"Bottleneck computed="<<reuse_status.bottleneck_computed<<" reused="<<reuse_status.bottleneck_reused<<" disabled="<<reuse_status.reuse_disabled<<'\n';
+        require(reuse_status.bottleneck_reused>0 && !reuse_status.reuse_disabled,"Verified runtime did not reuse NR bottlenecks");
+        settings.bottleneck_interval=1;
         const auto before_pause = pipeline.Status().evaluations;
         for (unsigned i = 0; i < 8; ++i) {
             pipeline.Process(fixture.frame(), settings, false);
@@ -413,6 +438,12 @@ int wmain(int argc, wchar_t **argv) {
         settings.later_passes[0].inherit = false;
         settings.later_passes[0].profile.style = 2;
         apply(pipeline, fixture, settings, 3, "Two independent model passes / Natural + Cinematic");
+        settings.bottleneck_interval=2;
+        apply(pipeline,fixture,settings,6,"Multipass first-pass bottleneck reuse");
+        require(pipeline.Status().bottleneck_reused>0,"Multipass first-pass reuse was not exercised");
+        settings.first_pass_reuse_only=false;
+        apply(pipeline,fixture,settings,6,"Independent bottleneck reuse on both passes");
+        settings.bottleneck_interval=1; settings.first_pass_reuse_only=true;
         settings.feedback = .5f;
         apply(pipeline, fixture, settings, 2, "Live multipass feedback");
         settings.passes = 3;
@@ -454,6 +485,64 @@ int wmain(int argc, wchar_t **argv) {
                       std::string(hdr_runtime) +
                           (scene_hdr ? " scene HDR multipass" : " SDR NR input on HDR scene"));
             }
+        }
+        {
+            xivrender::nr::PreSr presr;
+            settings.generate_before_sr_apply_after = true;
+            for (bool hdr : {false, true}) {
+                hdr_input_frame = hdr;
+                unsigned completed = 0;
+                const auto deadline = GetTickCount64() + 30000;
+                while (completed < 3 && GetTickCount64() < deadline) {
+                    auto input = fixture.frame();
+                    input.images.jitter_x = (completed & 1) ? -.25f : .25f;
+                    input.images.jitter_y = (completed & 1) ? .25f : -.25f;
+                    std::string error;
+                    if (!presr.Generate(fixture.native_device.Get(), pipeline, input, settings, true, error)) {
+                        require(!pipeline.Status().failed, error);
+                        Sleep(1); continue;
+                    }
+                    fixture.readback("PreSR original input", false);
+                    require(presr.Apply(fixture.native_device.Get(), input, settings, error), error);
+                    fixture.readback(hdr ? "PreSR HDR multipass" : "PreSR SDR multipass");
+                    ++completed;
+                    if (completed == 3)
+                        require(!presr.Apply(fixture.native_device.Get(), input, settings, error),
+                                "PreSR replayed a consumed edit");
+                }
+                require(completed == 3, "PreSR did not produce three matched outputs");
+                require(presr.StorageBytes()>0,"PreSR memory accounting missed live images");
+                auto input = fixture.frame();
+                std::string error;
+                require(presr.Generate(fixture.native_device.Get(), pipeline, input, settings, true, error), error);
+                auto stale = input; ++stale.frame_id;
+                require(!presr.Apply(fixture.native_device.Get(), stale, settings, error), "PreSR accepted a stale frame");
+                fixture.readback("PreSR stale frame preserves input", false);
+                input = fixture.frame();
+                require(presr.Generate(fixture.native_device.Get(), pipeline, input, settings, true, error), error);
+                presr.Cancel();
+                require(!presr.Apply(fixture.native_device.Get(), input, settings, error), "PreSR applied after failed native SR");
+            }
+            const auto creations = pipeline.Status().creations;
+            for (const unsigned percent : {50u, 75u, 100u}) {
+                auto input = fixture.frame();
+                input.model_reference_width = width; input.model_reference_height = height;
+                input.images.output_width = input.images.guide_width = input.images.motion_width = width * percent / 100;
+                input.images.output_height = input.images.guide_height = input.images.motion_height = height * percent / 100;
+                input.images.motion_scale_x = float(input.images.output_width);
+                input.images.motion_scale_y = float(input.images.output_height);
+                std::string error;
+                require(presr.Generate(fixture.native_device.Get(), pipeline, input, settings, true, error), error);
+                fixture.readback("PreSR DRS original input", false);
+                auto output = input;
+                output.images.output_width = width; output.images.output_height = height;
+                require(presr.Apply(fixture.native_device.Get(), output, settings, error), error);
+                fixture.readback("PreSR DRS output");
+                require(pipeline.Status().creations == creations, "PreSR DRS recreated the NR models");
+            }
+            const auto private_bytes=presr.StorageBytes();
+            presr.Reset();require(presr.StorageBytes()==0,"Inactive PreSR retained private images");
+            std::cout<<"PreSR private images released: "<<private_bytes<<" bytes\n";
         }
         settings.enabled = false;
         const auto before_disable = pipeline.Status().evaluations;

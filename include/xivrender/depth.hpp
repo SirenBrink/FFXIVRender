@@ -6,6 +6,7 @@
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+namespace xivrender::nr {struct FrameInput;}
 
 namespace xivrender::depth {
 // Normalized UVs span only the active native scene crop. Fixed-ratio DLSS keeps
@@ -198,7 +199,12 @@ void end_effects(reshade::api::effect_runtime *, reshade::api::command_list *, r
                  reshade::api::resource_view);
 // Call after effect reload or before runtime destruction. Existing effect handles
 // are already invalid at these boundaries and must never be called again.
+void initialize_runtime(reshade::api::effect_runtime *);
+void reload_runtime(reshade::api::effect_runtime *);
 void forget_runtime(reshade::api::effect_runtime *);
 void reset();
+void capture_motion(const nr::FrameInput &);
+void observe_resolution(unsigned width,unsigned height,unsigned output_width,unsigned output_height,bool dynamic);
+void finish_frame(reshade::api::effect_runtime *);
 std::string status();
 } // namespace xivrender::depth

@@ -14,7 +14,7 @@ Original AIO code is Apache-2.0 with NOTICE/modified-file attribution requiremen
 
 ## Supplied RenoDX addon
 
-`locally supplied renodx-dlss.addon64` was inspected as a PE file, without loading or installing it. Size: 3,333,632 bytes. File version: 0.2026.1016.1704. SHA256: `A8FD34B531FD22C3DBD008ED8FD3CBFCCA2FB451729E19CD1FC2E4C85B5068D4`. Exports: NAME, DESCRIPTION, RenoDXUpdateSetting.
+`F:/Libraries/Downloads/renodx-dlss.addon64` was inspected as a PE file, without loading or installing it. Size: 3,333,632 bytes. File version: 0.2026.1016.1704. SHA256: `A8FD34B531FD22C3DBD008ED8FD3CBFCCA2FB451729E19CD1FC2E4C85B5068D4`. Exports: NAME, DESCRIPTION, RenoDXUpdateSetting.
 
 Embedded strings indicate NGX/Streamline interception, Reflex markers, FG controls, NR resource capture and retirement mechanisms. These are static evidence of intended functionality, not verified runtime behavior. Its model-preset descriptions still refer to the next feature creation. Exact source matching this NR-controller binary was not established.
 
@@ -23,3 +23,8 @@ Public RenoDX MIT sources useful for later integration include [native NGX/devic
 ## FFXIV frontend state
 
 [FFXIVClientStructs GameMain](https://github.com/aers/FFXIVClientStructs/blob/main/FFXIVClientStructs/FFXIV/Client/Game/GameMain.cs) supplied the initial layout and signature for frontend detection. The direct singleton, 32-bit territory load state and connected/territory fields were checked against the installed executable before use. The native GraphicsConfig scaling gate and its other renderer readers were checked in Ghidra; the field is not named by ClientStructs. Research output is retained under diagnostics/.
+
+
+## Local OptiScaler ports in 0.4.19
+
+`nr_vit_reuse.hpp` and the NR launch adapter derive from the supplied OptiScaler `DlssNrVitReuse` policy. `fg_preset.hpp`, `fg_preset_cache.hpp`, and `fg_preset_cache.cpp` adapt its `PresetSelection` and `PresetCache` logic. They retain GPL-3.0-or-later attribution, module verification, and fail-closed behavior. Hook installation uses XIVRender's MinHook dependency rather than Detours. The implementation uses private NR and FG devices and does not hook the game's native DLSS evaluations for reuse or preset selection.

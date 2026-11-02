@@ -1,5 +1,5 @@
 param(
-    [string]$ReShadeDll = 'C:\Program Files (x86)\Steam\steamapps\common\FINAL FANTASY XIV Online\game\dxgi.dll',
+    [string]$ReShadeDll = 'F:\GamesSSD\Steam\steamapps\common\FINAL FANTASY XIV Online\game\dxgi.dll',
     [ValidateRange(128,4096)][int]$Width = 512,
     [ValidateRange(128,4096)][int]$Height = 512
 )
@@ -13,6 +13,7 @@ if (Get-Process ffxiv_dx11 -ErrorAction SilentlyContinue) { throw 'Close FFXIV b
 if (-not (Test-Path -LiteralPath $taskTestStamp)) { throw 'Build and pass the test suite before running the ReShade NR test.' }
 if (-not (Test-Path -LiteralPath $taskReShade) -or (Get-Item -LiteralPath $taskReShade).VersionInfo.ProductName -ne 'ReShade') { throw 'Supply a genuine addon-enabled ReShade dxgi.dll with -ReShadeDll.' }
 $taskSources = [ordered]@{
+    phase = Join-Path $taskBuild '00_XIVRenderPhase.addon64'
     addon = Join-Path $taskBuild 'XIVRender.addon64'
     shim = Join-Path $taskBuild 'runtime/XIVRender_nvngx.dll_nr.dll'
     model_default = Join-Path $taskRoot 'runtime/nr/310.9.16-compat/nvngx_dlssnr.dll'
@@ -52,6 +53,7 @@ $taskProbeExe = Join-Path $taskRun 'nr_pipeline_probe.exe'
 StageVerified $taskSources.probe $taskProbeExe $taskHashes.probe
 StageVerified $taskSources.reshade (Join-Path $taskRun 'dxgi.dll') $taskHashes.reshade
 StageVerified $taskSources.observer (Join-Path $taskRun 'NRDeviceObserver.addon64') $taskHashes.observer
+StageVerified $taskSources.phase (Join-Path $taskRun '00_XIVRenderPhase.addon64') $taskHashes.phase
 if ($taskSources.Contains('rest')) {
     StageVerified $taskSources.rest (Join-Path $taskRun 'ReshadeEffectShaderToggler.addon64') $taskHashes.rest
     if ($taskSources.Contains('rest_config')) {

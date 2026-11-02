@@ -338,7 +338,13 @@ bool Engine::RecordEvaluate(ID3D12GraphicsCommandList *commands, const Evaluatio
             // A failed native call may still record work. Retain all owners
             // and descriptors until the exact submitted GPU fence completes.
             s.record = Impl::Record::Evaluate;
+            p.Set("XIVRender.BottleneckInterval",i && frame.first_pass_reuse_only?1u:frame.bottleneck_interval);
             const auto result = s.evaluate(s.session, commands, s.features[i], &p);
+            unsigned computed=0,reused=0,disabled=0;
+            p.Get("XIVRender.BottleneckComputed",&computed); p.Get("XIVRender.BottleneckReused",&reused);
+            p.Get("XIVRender.BottleneckDisabled",&disabled);
+            s.status.bottleneck_computed+=computed; s.status.bottleneck_reused+=reused;
+            s.status.reuse_disabled=disabled!=0;
             if (result != success) {
                 if (s.feedback)
                     s.feedback->Finish(commands);

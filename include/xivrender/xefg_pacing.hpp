@@ -1,4 +1,7 @@
 // Adapted from the SirenBrink OptiScaler fork, GPL-3.0-or-later.
+// The pinned runtime presents interpolated index 0 on the application thread,
+// intermediate indices 1..count-1 on its worker, then the real application
+// image at index count. All phases need the same output clock.
 
 #pragma once
 
@@ -35,7 +38,7 @@
 //
 //     0x220411  call 0x180003100       ; -> jmp 0x18021ee30, submit the burst
 //     0x220445  mov  byte [rsp+0x30], 0
-//     0x220462  call 0x1800025c0       ; present the last generated frame
+//     0x220462  call 0x1800025c0       ; present the real application frame
 //
 // Fixing it means pacing each generated frame, which means getting in between
 // the loop and the present. Every one of those presents goes through the 5 byte
@@ -64,7 +67,10 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <d3d12.h>
 #include "frame_generation.hpp"
+#include "fg_diagnostics.hpp"
+#include "output_limit.hpp"
 
 
 
@@ -86,7 +92,7 @@ constexpr uint32_t NativePresentRva = 0x21F730;
 // of the call site we want to pace.
 constexpr uint32_t PacedCallerRva = 0x2202ED;
 
-// The burst's last generated frame is not presented from the loop. It goes
+// The burst's final (real application) frame is not presented from the loop. It goes
 // out after the loop and after the provider's own submit, from the call at
 // 0x220462, with the same burst in arg5 but a different arg6 and arg7 = 0
 // instead of 1:
@@ -139,7 +145,7 @@ constexpr uint32_t BurstLimiterField = 0x28;
 //
 // and hand that time to 0x7A30. Its arg5 is the frame's *index* in the
 // burst, and the provider's own call site (0x220411) passes burst->count -
-// the index of the last generated frame, which is the only one that site is
+// the index of the real application frame, which is the only one that site is
 // responsible for. So above 2X every intermediate frame goes out with no
 // presentation time computed for it at all, which is a much better
 // explanation of the ordering trouble than the missing fence wait was.
@@ -274,12 +280,104 @@ inline uint8_t* g_base = nullptr;
 inline PresentFn g_native = nullptr;
 inline bool g_enabled = false;
 
+// In the pinned runtime, dispatch(frame, outputs, total, ..., start, count)
+// normally generates 6X as 1+4. At 4K the second dispatch can miss the next
+// display deadline even though CPU Presents are evenly spaced. Use 2+3 only
+// at the two verified split-dispatch call sites; keep the same five temporal
+// fractions, resources, native worker, fences and presentation order.
+constexpr uint32_t KernelThunkRva=0xc4c0,KernelFnRva=0x21a0f0;
+constexpr uint32_t FirstKernelCallRva=0x20bc3d,SecondKernelCallRva=0x20beb1;
+constexpr uint8_t FirstKernelCall[]{0xe8,0x7e,0x08,0xe0,0xff};
+constexpr uint8_t SecondKernelCall[]{0xe8,0x0a,0x06,0xe0,0xff};
+constexpr unsigned FirstBatchCount=2;
+constexpr uint8_t KernelExpected[16]{0xe9,0x2b,0xdc,0x20,0,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc};
+using KernelFn=int32_t(*)(void*,ID3D12GraphicsCommandList*,uint32_t,void*,uint32_t,uint64_t,uint32_t,uint32_t,uint32_t);
+inline KernelFn g_kernelNative=nullptr;
+inline std::atomic<bool> g_balanceFirstBatch{false};
+inline thread_local void *g_batchContext=nullptr;
+inline thread_local uint32_t g_batchFrame=0;
+inline int32_t KernelDetour(void *context,ID3D12GraphicsCommandList *commands,uint32_t frame,void *outputs,
+                           uint32_t total,uint64_t timing,uint32_t history,uint32_t start,uint32_t count){
+    auto *caller=reinterpret_cast<uint8_t*>(_ReturnAddress());
+    if(caller==g_base+FirstKernelCallRva+sizeof(FirstKernelCall)){
+        g_batchContext=nullptr;
+        if(g_balanceFirstBatch.load(std::memory_order_relaxed)&&total==5&&start==0&&count==1&&outputs&&commands){
+            // The SDK already transitions image zero. Its output records are
+            // 0x30 bytes, with the texture at offset zero. Transition the extra
+            // image around this dispatch, then restore COMMON so the SDK's
+            // original second-dispatch barriers remain valid.
+            D3D12_RESOURCE_BARRIER barriers[FirstBatchCount-1]{};
+            for(unsigned i=0;i<FirstBatchCount-1;++i){
+                auto *resource=*reinterpret_cast<ID3D12Resource**>(static_cast<uint8_t*>(outputs)+(i+1)*0x30);
+                if(!resource)return g_kernelNative(context,commands,frame,outputs,total,timing,history,start,count);
+                barriers[i].Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barriers[i].Transition={resource,0,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            }
+            commands->ResourceBarrier(FirstBatchCount-1,barriers);
+            const auto result=g_kernelNative(context,commands,frame,outputs,total,timing,history,0,FirstBatchCount);
+            for(auto &barrier:barriers)std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
+            commands->ResourceBarrier(FirstBatchCount-1,barriers);
+            if(result==0){g_batchContext=context;g_batchFrame=frame;}
+            xivrender::fg::diagnostics::event("xefg.batch.first",frame,FirstBatchCount,result);
+            return result;
+        }
+    }
+    if(caller==g_base+SecondKernelCallRva+sizeof(SecondKernelCall)&&total==5&&start==1&&count==4&&g_batchContext==context&&g_batchFrame==frame){
+        g_batchContext=nullptr;
+        return g_kernelNative(context,commands,frame,outputs,total,timing,history,FirstBatchCount,total-FirstBatchCount);
+    }
+    return g_kernelNative(context,commands,frame,outputs,total,timing,history,start,count);
+}
+
 // Written and read only by the swapchain present thread; the install path
 // runs before the provider is ever entered.
 inline LARGE_INTEGER g_freq {};
 inline int64_t g_lastBurstQpc = 0;
 inline int64_t g_periodNs = 0;
 inline int64_t g_intervalQpc = 0;
+inline std::atomic<int64_t> g_outputIntervalNs{0};
+inline xivrender::fg::OutputLimit g_nativeOutputLimit;
+// The native helper waits on its frame-latency handle BEFORE calling DXGI.
+// Pace after that readiness wait, otherwise it can erase the spacing we just
+// established. Patch only this verified module's import, filtering its exact
+// native-output call site; all other Intel/Windows waits pass through unchanged.
+constexpr uint32_t OutputWaitCallRva=0x21f7b5, OutputWaitReturnRva=0x21f7c7, WaitImportRva=0x15d8178;
+constexpr uint8_t OutputWaitExpected[]{0xba,0xe8,0x03,0,0,0x48,0x8b,0x8f,0x60,0x01,0,0,0xff,0x15,0xb1,0x89,0x3b,0x01};
+using WaitFn=DWORD(WINAPI*)(HANDLE,DWORD);
+inline WaitFn g_waitNative=nullptr;
+inline void *volatile *g_waitSlot=nullptr;
+struct PresentContext {unsigned frame=0,phase=3;int64_t started=0,helper_started=0;};
+inline thread_local PresentContext g_presentContext;
+inline DWORD WINAPI OutputReadyWait(HANDLE handle,DWORD timeout){
+    const auto caller=reinterpret_cast<uint8_t*>(_ReturnAddress());
+    LARGE_INTEGER entering;QueryPerformanceCounter(&entering);
+    const auto result=g_waitNative(handle,timeout);
+    if(caller==g_base+OutputWaitReturnRva){
+        LARGE_INTEGER ready;QueryPerformanceCounter(&ready);
+        const auto waited=g_presentContext.helper_started&&g_freq.QuadPart>0?
+            (ready.QuadPart-g_presentContext.helper_started)*1000000000LL/g_freq.QuadPart:0;
+        const auto api_ms=double(ready.QuadPart-entering.QuadPart)*1000/g_freq.QuadPart;
+        xivrender::fg::diagnostics::event("xefg.output.ready",g_presentContext.frame,g_presentContext.phase,waited/1e6,result,api_ms);
+        if(g_outputIntervalNs.load()>0)g_nativeOutputLimit.wait(1);
+        LARGE_INTEGER tick;QueryPerformanceCounter(&tick);g_presentContext.started=tick.QuadPart;
+        xivrender::fg::diagnostics::event("xefg.output.begin",g_presentContext.frame,
+                                         g_presentContext.phase,g_outputIntervalNs.load()/1e6);
+    }
+    return result;
+}
+inline bool ReplaceWaitImport(void *expected,void *replacement){
+    DWORD protection=0,ignored=0;
+    auto *slot=const_cast<void**>(g_waitSlot);
+    if(!VirtualProtect(slot,sizeof(void*),PAGE_READWRITE,&protection))return false;
+    const bool changed=InterlockedCompareExchangePointer(g_waitSlot,replacement,expected)==expected;
+    VirtualProtect(slot,sizeof(void*),protection,&ignored);
+    return changed;
+}
+inline bool RestoreWaitImport(){
+    if(!g_waitSlot)return true;
+    const auto original=reinterpret_cast<void*>(g_waitNative);
+    return *g_waitSlot==original||ReplaceWaitImport(reinterpret_cast<void*>(&OutputReadyWait),original);
+}
 inline int64_t g_targetQpc = 0;
 inline int64_t g_samples[SampleCount] {};
 inline int32_t g_sampleCount = 0;
@@ -466,7 +564,7 @@ inline void ReportStats(int64_t multiplier)
     // Count the placeholders before touching this. check_reportstats_args.py
     // in _analysis does it, and prints the pairing as compiled.
     XIV_XE_LOG("XeFG pacing: {}X, real frame {:.2f} ms ({:.1f} fps), target {:.2f} ms/frame; "
-             "gap {:.2f} avg / {:.2f} min / {:.2f} max ms over {} frames; "
+             "intermediate scheduler gaps (not all Presents) {:.2f} avg / {:.2f} min / {:.2f} max ms over {} samples; "
              "scheduler {} calls, {} refused, {:.2f} ms avg inside; "
              "deadlines {} calls, {} rebased, {} clamped; render-est {:.2f} ms, fed {:.2f} ms",
              multiplier, g_periodNs / 1000000.0, g_periodNs > 0 ? 1e9 / g_periodNs : 0.0, MsFromQpc(g_intervalQpc),
@@ -581,7 +679,7 @@ inline void NoteFrame(uint64_t index, uint64_t count, int64_t nowQpc)
     g_pacedBursts++;
 
     if (g_periodNs > 0 && g_freq.QuadPart > 0)
-        g_intervalQpc = QpcFromNs(g_periodNs / (static_cast<int64_t>(count) + 1));
+        g_intervalQpc = QpcFromNs(std::max(g_periodNs / (static_cast<int64_t>(count) + 1),g_outputIntervalNs.load()));
 }
 
 // CPU time outside measured provider scheduler/present calls. This is not
@@ -597,6 +695,22 @@ inline double RenderTimeMs()
 }
 
 inline void NoteFedFrameTime(double ms) { g_fedFrameTimeMs = ms; }
+inline void SetOutputLimit(float fps,double source_ms=0,unsigned factor=1){
+    const auto capped=fps>0?static_cast<int64_t>(1e9/std::clamp(fps,30.f,1000.f)):0;
+    // Leave a small scheduling margin: GPU source cadence also contains our
+    // preceding output backpressure. Matching it exactly would relearn timer
+    // and submission overhead as progressively slower rendering.
+    const auto measured=source_ms>0&&source_ms<=100?static_cast<int64_t>(source_ms*.94e6/std::clamp(factor,1u,6u)):0;
+    const auto interval=std::max(capped,measured);
+    // The balanced split is for cap-controlled output. When actual producer
+    // throughput sets the clock, preserve Intel's earlier first-image dispatch
+    // so the existing adaptive clock can recover as GPU load decreases. Finish
+    // an already-started balanced pair using the thread-local key above.
+    g_balanceFirstBatch.store(factor==6&&capped>0&&measured>0&&measured<=capped,std::memory_order_relaxed);
+    const auto old=g_outputIntervalNs.exchange(interval);
+    g_nativeOutputLimit.configure(interval?float(1e9/double(interval)):0,old>0&&interval>0);
+    if((old==0)!=(interval==0))RequestRecovery();
+}
 
 // The provider runs this on the swapchain present thread, so the wait has to
 // be cheap and must not overshoot by much. Sleep(1) is deliberately avoided:
@@ -794,8 +908,8 @@ inline void TryPace(void* ctx, void* arg5, void* arg6, uint64_t arg7, bool isLas
     const uint64_t count = *reinterpret_cast<uint64_t*>(burst + 8);
 
     // Native 2X has no missing intermediate frames. Leave all of its deadlines
-    // and waits untouched; these hooks exist only for the 3X/4X unlock.
-    if (count < 2 || count > 3)
+    // and waits untouched; these hooks exist only for the 3X through 6X unlock.
+    if (count < 2 || count > 5)
         return;
 
     g_lastMultiplier = static_cast<int64_t>(count) + 1;
@@ -851,14 +965,18 @@ inline int64_t Detour(void* ctx, uint32_t a2, uint32_t a3, uint64_t a4, void* ar
 {
     auto* caller = reinterpret_cast<uint8_t*>(_ReturnAddress());
     const bool generated = g_enabled && (caller == g_base + PacedCallerRva || caller == g_base + LastFrameCallerRva);
-    if (!generated)
-        return g_native(ctx, a2, a3, a4, arg5, arg6, arg7);
-    TryPace(ctx, arg5, arg6, arg7, caller == g_base + LastFrameCallerRva);
+    if(generated)TryPace(ctx, arg5, arg6, arg7, caller == g_base + LastFrameCallerRva);
     LARGE_INTEGER before, after;
     QueryPerformanceCounter(&before);
+    const auto phase=caller==g_base+0x220db2?0u:caller==g_base+PacedCallerRva?1u:caller==g_base+LastFrameCallerRva?2u:3u;
+    const auto prior=g_presentContext;
+    g_presentContext={unsigned(a4),phase,0,before.QuadPart};
     const auto result = g_native(ctx, a2, a3, a4, arg5, arg6, arg7);
+    const auto started=g_presentContext.started;
+    g_presentContext=prior;
     QueryPerformanceCounter(&after);
-    NoteGeneratedPresentDuration(after.QuadPart - before.QuadPart);
+    xivrender::fg::diagnostics::event("xefg.output.end",unsigned(a4),phase,MsFromQpc(after.QuadPart-(started?started:before.QuadPart)));
+    if(generated)NoteGeneratedPresentDuration(after.QuadPart - before.QuadPart);
     return result;
 }
 
@@ -869,7 +987,7 @@ inline bool SchedForwarder(void* ctx, void* burst, uint8_t gate, void* timing, u
     if (g_schedNative == nullptr)
         return false;
     const auto count = burst ? *reinterpret_cast<const uint64_t*>(static_cast<uint8_t*>(burst) + 8) : 0;
-    if (!g_enabled || !ctx || count < 2 || count > 3 || index != count)
+    if (!g_enabled || !ctx || count < 2 || count > 5 || index != count)
         return g_schedNative(ctx, burst, gate, timing, index);
 
     g_ring = static_cast<uint8_t*>(ctx) + RingOffset;
@@ -900,10 +1018,21 @@ inline void* TsDetour(void* a1, int64_t* out, void* lookup, void* timing, uint32
 {
     void* const result = g_tsNative(a1, out, lookup, timing, index, countPlus1);
 
-    // index 0 is the real frame and never reaches the provider's tail; the
+    // With a GPU cadence estimate or cap, the common output gate owns spacing.
+    // Keep Intel's scheduler/fence bookkeeping, but do not stack its timed
+    // wait on our deadline: its sleep path can round to a system timer tick.
+    if(out&&g_outputIntervalNs.load()>0&&index>0&&index<countPlus1&&countPlus1<=6){
+        LARGE_INTEGER tick,frequency;QueryPerformanceCounter(&tick);QueryPerformanceFrequency(&frequency);
+        *out=(tick.QuadPart/frequency.QuadPart)*1000000000+
+             ((tick.QuadPart%frequency.QuadPart)*1000000000)/frequency.QuadPart;
+        return result;
+    }
+
+    // Index 0 is the first interpolated image, submitted by the application
+    // thread, and never reaches this worker scheduler; the
     // integration caps the multiplier at the shared unlock ceiling.
-    if (out == nullptr || timing == nullptr || index == 0 || index > 3 || countPlus1 < 3 ||
-        countPlus1 > 3 + 1 || index >= countPlus1)
+    if (out == nullptr || timing == nullptr || index == 0 || index > 5 || countPlus1 < 3 ||
+        countPlus1 > 6 || index >= countPlus1)
         return result;
 
     const int64_t median = *reinterpret_cast<const int64_t*>(reinterpret_cast<const uint8_t*>(timing) + 8);
@@ -946,7 +1075,7 @@ inline void* TsDetour(void* a1, int64_t* out, void* lookup, void* timing, uint32
         // Retain Intel's clamped interval in normal gameplay too: adding
         // the paced median back here reintroduces our scheduling delay.
         // Keep subsequent frames evenly spaced; preserve all native waits.
-        const auto scheduledUnit = nativeUnit;
+        const auto scheduledUnit = std::max(nativeUnit,g_outputIntervalNs.load());
         g_nextDeadlineNs = *out + static_cast<int64_t>(index) * (scheduledUnit - nativeUnit);
         g_burstStepNs = scheduledUnit;
         if (g_recoveryBursts > 0 && --g_recoveryBursts == 0)
@@ -1072,11 +1201,28 @@ inline bool Install(uint8_t* base)
 
     void* native = nullptr;
 
-    g_native = reinterpret_cast<PresentFn>(base + NativePresentRva);
-    if (!HookThunk(base, PresentThunkRva, NativePresentRva, PresentThunkExpected, &Detour, &native))
+    if(memcmp(base+KernelThunkRva,KernelExpected,sizeof(KernelExpected))!=0||
+       memcmp(base+FirstKernelCallRva,FirstKernelCall,sizeof(FirstKernelCall))!=0||
+       memcmp(base+SecondKernelCallRva,SecondKernelCall,sizeof(SecondKernelCall))!=0)return false;
+
+    if(memcmp(base+OutputWaitCallRva,OutputWaitExpected,sizeof(OutputWaitExpected))!=0)return false;
+    g_waitSlot=reinterpret_cast<void *volatile *>(base+WaitImportRva);
+    g_waitNative=&WaitForSingleObject;
+    if(!ReplaceWaitImport(reinterpret_cast<void*>(g_waitNative),reinterpret_cast<void*>(&OutputReadyWait)))
         return false;
 
+    g_native = reinterpret_cast<PresentFn>(base + NativePresentRva);
+    if (!HookThunk(base, PresentThunkRva, NativePresentRva, PresentThunkExpected, &Detour, &native)){
+        RestoreWaitImport();
+        return false;
+    }
+
     g_native = reinterpret_cast<PresentFn>(native);
+    g_kernelNative=reinterpret_cast<KernelFn>(base+KernelFnRva);
+    if(!HookThunk(base,KernelThunkRva,KernelFnRva,KernelExpected,&KernelDetour,&native)){
+        WriteVerified(base+PresentThunkRva,PresentThunkExpected,PresentThunkSize);
+        RestoreWaitImport();return false;
+    }
     g_ringSnapshot = reinterpret_cast<RingSnapshotFn>(base + RingSnapshotFnRva);
 
     g_enabled = true;
@@ -1121,6 +1267,9 @@ inline bool Install(uint8_t* base)
 // Restore only our own exact detour, never overwrite another component's hook.
 inline bool Uninstall()
 {
+    g_balanceFirstBatch.store(false,std::memory_order_relaxed);
+    g_outputIntervalNs.store(0);
+    g_nativeOutputLimit.configure(0);
     if (!g_enabled) return true;
     const auto restore = [](uint32_t rva, const uint8_t* pristine, void* detour) {
         auto* slot = g_base + rva;
@@ -1132,16 +1281,21 @@ inline bool Uninstall()
         return memcmp(slot, expected, sizeof(expected)) == 0 &&
                WriteVerified(slot, pristine, PresentThunkSize);
     };
-    bool okay = restore(TimestampThunkRva, TimestampThunkExpected, &TsDetour);
+    bool okay = RestoreWaitImport();
+    okay = restore(KernelThunkRva,KernelExpected,&KernelDetour) && okay;
+    okay = restore(TimestampThunkRva, TimestampThunkExpected, &TsDetour) && okay;
     okay = restore(SchedThunkRva, SchedThunkExpected, &SchedForwarder) && okay;
     okay = restore(PresentThunkRva, PresentThunkExpected, &Detour) && okay;
     if (!okay) return false;
     g_enabled = false;
+    g_kernelNative=nullptr;
+    g_batchContext=nullptr;g_batchFrame=0;
     g_base = nullptr;
     g_native = nullptr;
     g_schedNative = nullptr;
     g_tsNative = nullptr;
     g_ring = nullptr;
+    g_waitSlot=nullptr;g_waitNative=nullptr;
     g_burstStarted = false;
     BeginRecovery();
     return true;

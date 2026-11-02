@@ -1,5 +1,11 @@
 # Frame generation integration
 
+Current candidate: **0.4.41**. FSR MFG exposes **2X through 6X**, capped by the installed runtime. Enable **FSR multi-frame generation (DLSS Enabler)** and use the multiplier slider; selecting a factor selects Manual mode, while Dynamic remains separately available. The user accepted 0.4.40 motion in gameplay. The latest moving-object/HDR composition correction and higher factors need gameplay confirmation; see [validation and limits](FSR_QUALITY_0441.md). PreSR, REST and native guides are implemented; older milestone notes below describe their earlier state.
+
+## Earlier integration milestones
+
+0.4.17 adds REST marker capture with a separate early Present observer, preventing late fallback images containing HUD from being accepted. SM89 rendering adapters automatically receive supported Ada capability and temporal-program corrections; SM75/86 retain the pinned compatibility module. The provider's actual multiplier capability still controls the UI. Enabler pacing excludes its own preceding ring wait and logs queue/API timing, but the reported in-game 3X/4X slowdown remains unconfirmed. See REPAIR_STATUS.md for the candidate's full scope.
+
 ## 0.4.16 FSR multi-frame generation
 
 Select FSR FG, enable **FSR multi-frame generation (DLSS Enabler)**, then choose 3X or 4X. Disabling the checkbox restores classic FSR 2X. The new backend supports SDR and HDR10/PQ; use classic FSR for scRGB. Latency reduction remains independently selectable. The supplied Enabler runtime is loaded privately and does not replace the game's native DLSS library.
@@ -19,7 +25,7 @@ For RTX 20/30, `prepare-sm86-runtime.ps1` stages the supplied SilyNoMeta v0.3.5-
 | NVIDIA DLSS-G | Up to 6X, capped by the active runtime/GPU | NVIDIA Reflex | Yes | Yes | No |
 | Intel XeFG | Up to 4X with the optional verified unlock; otherwise runtime limit | Intel XeLL | Yes | Yes | No |
 | AMD FSR FG | 2X | AMD Anti-Lag 2 when supported by the GPU and driver | Yes | Yes | Yes |
-| FSR via DLSS Enabler | 2X/3X/4X | Independently selected controller | Yes | Yes | No |
+| FSR via DLSS Enabler | 2X–6X, capped by the runtime | Independently selected controller | Yes | Yes | No |
 
 Multipliers include the original frame: 6X means five generated frames per real frame. A successful options call is not proof of frame generation. The overlay reports actual provider presentation counts and may show 1X during warmup or when interpolation is skipped. The presentation owner is installed even from cold SDR/FG-off startup. Provider, enable/disable, multiplier, dynamic target and output-format requests can change live. SDK startup on a provider handoff can still take several seconds; it is not performed for multiplier or target edits.
 

@@ -8,6 +8,7 @@
 #include <vector>
 #include <array>
 #include <algorithm>
+#include "xivrender/preview.hpp"
 
 // Accumulate native UI transmittance, including atlas-backed panels behind
 // rendered previews. RGB remains in the native SDR chain; this mask only tells
@@ -17,6 +18,11 @@ using Microsoft::WRL::ComPtr;
 inline constexpr GUID tag{0x69ac2fe2, 0x65cf, 0x4290, {0x87, 0x26, 0x31, 0x0b, 0x0c, 0x54, 0x12, 0x92}};
 inline bool Tag(ID3D11PixelShader *shader, UINT crc) {
     switch (crc) {
+    // Native CharaView display pass (equipment/inspect), also used by the
+    // preview replacement path. Its opaque draw must block world HDR just
+    // like an opaque atlas-backed portrait. Replay its native blend/clip
+    // contract rather than forcing texture alpha or all UI to opaque.
+    case 2067850010u:
     case 3865947726u:
     case 2966694105u:
     case 3759127293u:
@@ -36,6 +42,7 @@ struct Slot {
 
     UINT width = 0, height = 0;
     std::uint64_t clear_frame = 0;
+    std::uint64_t last_used_frame = 0;
 };
 struct Data {
     std::mutex mutex;
@@ -234,6 +241,7 @@ inline void BeforeDraw(ID3D11DeviceContext *c, F &&draw,
         p.height = d.Height;
     }
     auto &p = *selected;
+    p.last_used_frame = s.frame;
     if (recorded_masks) {
         if (std::find(recorded_masks->begin(), recorded_masks->end(), selected) == recorded_masks->end())
             recorded_masks->push_back(selected);
@@ -258,10 +266,18 @@ inline void BeforeDraw(ID3D11DeviceContext *c, F &&draw,
         c->OMSetDepthStencilState(nativeDepth.Get(), stencilRef);
     ++s.draws;
 }
+template<class F> inline void DrawWithPreview(ID3D11DeviceContext *c,F&& draw,
+                                             std::vector<std::shared_ptr<Slot>> *recorded_masks=nullptr){
+    // Preview replacement binds its composed texture only for this callback.
+    // Capture coverage there too, so native and upscaled/de-jittered alpha
+    // cannot disagree. Atlas UI without a replacement follows the same path.
+    preview::draw(c,[&]{BeforeDraw(c,draw,recorded_masks);draw();});
+}
 inline void BeforeExecute(ID3D11DeviceContext *context, const std::vector<std::shared_ptr<Slot>> &masks) {
     auto &s = State();
     std::lock_guard lock(s.mutex);
     for (const auto &mask : masks) {
+        mask->last_used_frame = s.frame;
         if (mask->clear_frame != s.frame) {
             const FLOAT clear[]{1, 1, 1, 1};
             context->ClearRenderTargetView(mask->rtv.Get(), clear);
@@ -291,6 +307,11 @@ inline void EndFrame() {
     s.current.reset();
     s.sealed = false;
     ++s.frame;
+    // Retain masks referenced by deferred command lists. Unreferenced masks
+    // from old output sizes no longer need to occupy video memory.
+    std::erase_if(s.slots, [&](const auto &slot) {
+        return slot.use_count() == 1 && s.frame - slot->last_used_frame > 120;
+    });
 }
 inline void Reset() {
     auto &s = State();

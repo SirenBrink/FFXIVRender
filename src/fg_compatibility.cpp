@@ -2,6 +2,7 @@
 // AmpereMfgLoader: load before Streamline, explicitly initialize renamed ASI,
 // and leave frame count/pacing ownership with the host via FollowGame.
 #include "xivrender/fg_compatibility.hpp"
+#include "xivrender/ada_temporal.hpp"
 #include <windows.h>
 #include <bcrypt.h>
 #include <array>
@@ -10,6 +11,78 @@
 #include <mutex>
 namespace xivrender::fg {
 namespace {
+// Adapted from the local OptiScaler MfgUnlock implementation (GPL-3.0).
+// Apply before Streamline initializes this provider, and retain its mapping and
+// corrected temporal program together for the lifetime of the process.
+bool prepare_ada(const std::filesystem::path &root, std::string &error) {
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    static HMODULE provider = nullptr;
+    static bool attempted = false, success = false;
+    static std::string result;
+    static std::vector<mfgunlock::midpoint::Patch> temporal;
+    static void *allocation = nullptr;
+    if (attempted) { error = result; return success; }
+    attempted = true;
+    const auto path = root / L"nvngx_dlssg.dll";
+    provider = LoadLibraryExW(path.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!provider) {
+        error = result = "RTX 40 MFG unlock: private DLSS-G provider could not be loaded";
+        return false;
+    }
+    const auto base = reinterpret_cast<unsigned char *>(provider);
+    const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+    const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+    auto unique = [&](const std::vector<int> &pattern) -> unsigned char * {
+        unsigned char *found = nullptr;
+        const auto sections = IMAGE_FIRST_SECTION(nt);
+        for (unsigned s = 0; s < nt->FileHeader.NumberOfSections; ++s) {
+            const auto &section = sections[s];
+            if (!(section.Characteristics & IMAGE_SCN_MEM_EXECUTE) ||
+                section.VirtualAddress >= nt->OptionalHeader.SizeOfImage ||
+                section.Misc.VirtualSize > nt->OptionalHeader.SizeOfImage - section.VirtualAddress) continue;
+            for (size_t i = 0; i + pattern.size() <= section.Misc.VirtualSize; ++i) {
+                auto p = base + section.VirtualAddress + i;
+                bool match = true;
+                for (size_t j = 0; j < pattern.size(); ++j)
+                    if (pattern[j] >= 0 && p[j] != pattern[j]) { match = false; break; }
+                if (match) { if (found) return nullptr; found = p; }
+            }
+        }
+        return found;
+    };
+    // Supported 310.9 gates. Unknown or ambiguous layouts remain unchanged.
+    auto advertise = unique({0x81,0xfd,0xb0,1,0,0,0x0f,0x8c,-1,-1,-1,-1,0xbf,5,0,0,0});
+    auto validate = unique({0x3d,0xb0,1,0,0,0x0f,0x93,0xc0});
+    if (!advertise || !validate) {
+        error = result = "RTX 40 detected; MFG unlock unavailable for this DLSS-G provider layout";
+        return false;
+    }
+    DWORD advertise_protect = 0, validate_protect = 0, ignored = 0;
+    if (!VirtualProtect(advertise + 6, 6, PAGE_EXECUTE_READWRITE, &advertise_protect)) {
+        error = result = "RTX 40 MFG unlock: capability memory is not writable"; return false;
+    }
+    if (!VirtualProtect(validate + 5, 3, PAGE_EXECUTE_READWRITE, &validate_protect)) {
+        VirtualProtect(advertise + 6, 6, advertise_protect, &ignored);
+        error = result = "RTX 40 MFG unlock: validation memory is not writable"; return false;
+    }
+    std::string detail;
+    success = mfgunlock::midpoint::Apply(provider, temporal, allocation, detail);
+    if (success) {
+        const unsigned char nop[]{0x0f,0x1f,0x44,0,0,0x90};
+        const unsigned char yes[]{0xb0,1,0x90};
+        std::memcpy(advertise + 6, nop, sizeof(nop));
+        std::memcpy(validate + 5, yes, sizeof(yes));
+        FlushInstructionCache(GetCurrentProcess(), advertise + 6, sizeof(nop));
+        FlushInstructionCache(GetCurrentProcess(), validate + 5, sizeof(yes));
+    }
+    VirtualProtect(validate + 5, 3, validate_protect, &ignored);
+    VirtualProtect(advertise + 6, 6, advertise_protect, &ignored);
+    error = result = success ? "RTX 40 (SM89): MFG unlock and temporal correction applied automatically" :
+        "RTX 40 MFG unlock: temporal correction rejected; capability gates unchanged: " + detail;
+    return success;
+}
 bool compute_capability(const LUID &adapter, int &major, int &minor) {
     static HMODULE cuda = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!cuda) return false;
@@ -72,6 +145,7 @@ bool prepare_compatibility(IDXGIAdapter *adapter, const std::filesystem::path &r
         error = "Cannot match the NVIDIA rendering adapter to its CUDA architecture";
         return false;
     }
+    if (requires_ada_unlock(major, minor)) return prepare_ada(root, error);
     if (!requires_sm_compatibility(major, minor)) {
         error = "NVIDIA SM" + std::to_string(major) + std::to_string(minor) + ": native provider path";
         return true;

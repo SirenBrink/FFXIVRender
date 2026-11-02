@@ -1,6 +1,188 @@
-# Repair build 0.4.16 — FSR multi-frame generation
+## 0.4.45 - Optional logging
 
-**Pre-release gameplay status: FSR-FG through DLSS Enabler is currently not working.** The controlled test results below are historical development evidence, not gameplay acceptance.
+The bottom of the XIVRender window now has an **Enable logging** checkbox. It takes effect immediately; **Save settings** persists it as `[general] logging=true/false`. Logging remains enabled by default for existing installations. Disabling closes XIVRender.log, stops forwarding the main addon's messages to ReShade, drains and closes the detailed FG writer, and suppresses XIVRender timing trace events. Enabling resumes logging in a new uniquely named FG session while retaining previous logs. Other components retain their own logging policies.
+
+Logging-only changes do not reconfigure rendering or reset DLSS/NR/FG. The build passes all 26 automated suites and the native DLSS startup contract. Focused checks cover persisted settings, disabled startup, live off/on under concurrent logging, file closure, session preservation, and the existing NGX logging callback contract. Full final-build hardware and gameplay acceptance remain pending.
+
+## 0.4.44 - XeFG 6X and DLSS-G
+
+When the output cap controls presentation spacing, XeFG 6X balances its interpolation work across two GPU batches so the remaining generated images can meet their display deadlines. The other XeFG multipliers retain their existing dispatches. DLSS-G uses the native Reflex output cap, receives an explicit HDR UI opacity mask, and clears its previous-camera transform on a temporal reset. Settings, presets and existing shaders are preserved. Gameplay validation remains pending; see FG_PRESENTATION_0444.md.
+
+## 0.4.43 - XeFG GPU cadence
+
+XeFG now measures completed producer GPU timestamps and applies one output clock to every native phase, including the first interpolated image and final real image. This addresses uneven spacing under GPU backpressure. Native fence dependencies and image order remain intact. New checks cover long runs, changing load and multiplier, output caps and generated image content. Gameplay and panel VRR remain unverified; see XEFG_PACING_0443.md.
+
+## 0.4.42 - UI protection, XeFG 6X and VRR limits
+
+The user accepted 0.4.41 moving-object quality and FSR 5X/6X. This candidate makes HUD isolation unconditional, composes native UI after FSR interpolation to protect opaque and translucent panels, extends the verified XeFG runtime and pacing to 5X/6X, and adds a maximum output FPS slider with an Auto VRR limit button. Controlled image and presentation tests are distinct from gameplay acceptance and active panel VRR. See FSR_UI_XEFG_VRR_0442.md.
+
+## 0.4.41 - FSR moving objects and 5X/6X
+
+The user accepted 0.4.40 as a tremendous improvement in FSR MFG motion. This candidate extends the native UI-coverage alignment to REST/HDR output, preventing small late world-colour differences from becoming false UI fragments on moving objects. A controlled object test fails contrast/area checks before the correction and passes afterward. Enabler now receives current-to-previous camera transforms; a separate object/camera test showed no measurable quality change from that correction alone. The installed runtime advertises five generated frames, so the addon now exposes 5X/6X, with output images allocated on demand and surplus retired images released after lowering the multiplier. Gameplay ghosting improvement and higher-factor smoothness remain pending. See FSR_QUALITY_0441.md.
+
+## 0.4.40 - FSR image-content repair
+
+Built and locally deployed after all 26 automated tests and all hardware/integration/installer gates passed, including the new SDR/HDR composed-motion regressions. All 46 installation files verified; settings and 52 shader files unchanged. [Evidence and deployment](FSR_CONTENT_0440.md). Gameplay confirmation remains pending.
+
+The 0.4.39 run completed without the previous startup failure, but the user reports higher FSR multipliers look no smoother or worse. The missing regression is image content after post-processing: a mismatch between HUDless and finished scene colour causes Enabler to replace interpolated motion with the real frame. A production HDR/REST test reproduces repeated motion positions on the old build and correctly spaced 3X/4X positions after matching the HDR scene/reference/effects composition. A native UI-mask fallback aligns uncovered scene pixels when REST is unavailable. Other providers, frame pacing, shader files and settings are unchanged. Controlled motion and stationary-UI checks are now installation gates. Gameplay confirmation remains pending; see FSR_CONTENT_0440.md.
+
+## 0.4.39 - FSR startup failure
+
+Built and locally deployed after all 26 automated tests and the full hardware/integration/installer gates passed. All 46 installed files verified; 52 shader files and all settings unchanged. See [startup evidence, regression tests and deployment](FSR_STARTUP_0439.md). Gameplay verification remains pending.
+
+The 0.4.38 game run exited with a device-removal error from the FSR display worker shortly after NR became active. Its timing matches the old three-second timeout, which could fabricate that error; the private device reason was not recorded. A healthy 3.5-second fence dependency reproduces the old fatal failure. The repaired worker checks the actual device status, allows bounded startup recovery, preserves timeout/error codes, and never releases failed output groups for reuse. The unproven high-priority queue and waitable swapchain changes are reverted; the two-group queue and early backpressure remain. New acceptance covers cold NR activation during FSR, recovery past the old deadline, and failed-resource ownership. The exact live GPU stall trigger is not established; startup and FSR smoothness remain subject to gameplay confirmation.
+
+## 0.4.38 - FSR queue latency
+
+Built and locally deployed after all 26 automated tests and all hardware/integration/installer gates passed. All 46 installed files verified; 52 shader files unchanged. The current manual-FSR test configuration is unchanged. See [display audit](FSR_MFG_DISPLAY_AUDIT.md) for measured latency, limitations and receipts. Gameplay acceptance remains pending.
+
+FSR MFG now limits its output queue to two complete groups and waits for capacity before game simulation/input sampling, while retaining the protected producer-side wait. This reduces frame age and removes one group of large output textures. Its display queue requests supported high GPU priority with a normal-priority fallback. The private swapchain follows AMD's waitable creation flag, preserved across resize. Dynamic controls remain available. These are latency/presentation improvements, not a claim that FSR 4X matches DLSS-G 4X; gameplay smoothness remains unresolved pending the combined test.
+
+## 0.4.37 - FSR multiplier controls
+
+The user confirms Enabler 2X now feels roughly identical to classic FSR 2X. The latest recording also exposes a UI bug: Dynamic frame generation remained enabled after switching to FSR, but its checkbox was hidden there. Selecting 2X did not override automatic 4X, making the later multiplier comparison misleading. The FSR MFG page now exposes Dynamic controls, identifies Automatic/Manual mode and the active factor, and explicit slider changes switch to Manual. The 0.4.36 pacing implementation is unchanged. Fixed 3X/4X gameplay acceptance remains pending.
+
+## 0.4.36 - GPU completion cadence
+
+The user reports no gameplay improvement from 0.4.35. Its latest game recording shows compressed generated-frame groups followed by long gaps: the CPU cadence estimate subtracts queue waiting even though that time is part of actual GPU-limited production. Enabler now measures completion intervals with per-group GPU timestamps and paces the whole group from that interval. A GPU-backpressure regression reproduces the old uneven spacing and passes with the repair at essentially unchanged throughput. Gameplay acceptance remains pending; see [the investigation](FSR_MFG_PACING.md).
+
+## 0.4.35 - FSR MFG cadence and retirement
+
+The user confirmed partial improvement in 0.4.34, but classic FSR 2X remains smoother than Enabler 2X. Enabler now filters short-term cadence jitter, excludes reset/setup intervals, uses a bounded precision wait at presentation deadlines, and removes a redundant CPU wait for interpolation completion. GPU fences still protect input reuse, output groups, resize and shutdown. These changes target pacing, not interpolation order. Gameplay acceptance remains pending; see [the investigation](FSR_MFG_PACING.md).
+
+## 0.4.34 - FSR MFG presentation pacing
+
+The user reports Enabler 2X is less smooth than classic FSR 2X and 3X/4X add no perceived smoothness despite higher reported FPS. The recording shows long presentation gaps followed by sub-millisecond submissions. A dedicated presentation queue now waits only for its frame group, and deadlines follow actual submissions after copies complete. Queue-starvation and catch-up-burst regressions fail before and pass after. Interpolation order is unchanged. Gameplay acceptance remains pending; see [the investigation](FSR_MFG_PACING.md).
+
+## 0.4.33 - pre-release reliability audit
+
+The user accepted 0.4.32 in-game: preview shaders work and no bleed-through was observed. This candidate preserves that rendering and hardens preview resource retirement, concurrent NGX shutdown, screenshot error recovery, Unicode runtime paths and installation rollback. See [the audit](PRE_RELEASE_AUDIT.md) for evidence and remaining limits.
+
+## 0.4.32 - preview AO/IL depth and faint HDR coverage
+
+The user confirmed the 0.4.31 preview-toggle crash is resolved. Ordinary private preview effects now use a compact effect-space depth scale; iMMERSE and native guides retain their prior scale. The HDR compositor rejects one residual R8 mask code without changing native alpha or panel transparency above that threshold. Installed Glamayre AO/IL pixel checks and a failing-before/passing-after HDR residue regression cover the changes. Existing shader files and user presets/settings are preserved. Final gameplay appearance remains pending. See diagnostics/preview-depth-20261031/ANALYSIS.md.
+
+# 0.4.31 - guarded preview toggle and displayed-alpha HDR coverage
+
+Added nonblocking shared-context ownership and native-operation scope checks for optional preview work, plus disabled-path re-entry protection. Cross-thread and nested-native cleanup regressions fail before and pass after the repair. HDR masks now use the displayed preview alpha; its regression also fails before and passes after. Real ReShade rapid-toggle coverage is an installation gate. Exact gameplay stability and residual bleed remain pending. Existing shaders and settings are preserved.
+
+# 0.4.30 - preview HDR opacity repair
+
+Added the native CharaView display pass to HDR UI coverage. Its omission let world HDR lighting pass through opaque preview draws. Native alpha, transparent HUD panels, clipping, DLSS/NR histories and all existing shaders remain unchanged. GPU regression fails before and passes after the fix. User accepted the repeated 0.4.29 stress run; previous timeout cause remains unconfirmed. Gameplay opacity confirmation pending.
+
+# 0.4.29 - preview/main HDR contract repair
+
+The 0.4.28 sampler fix did not resolve gameplay flicker. The actual HDR preset-L main contract now reproduces corruption when an SDR preview feature is created. Matching the preview's HDR mode eliminates the controlled difference; model/exposure changes alone do not. Preview features inherit the effective main HDR flag and use new private SDR/linear colour passes. Existing shaders and PreSR are unchanged. Main SDR/HDR output equality, a forced-SDR negative control, colour/alpha conversion, live HDR replacement and instance-limit retirement are tested. Preview enable and 1-4 instance controls are visible beside main DLSS. Gameplay confirmation remains pending.
+
+# 0.4.28 - main/preview sampler isolation
+
+Preview rendering no longer rewrites the logical world-sampler cache. Native restoration of physical variants retains original sampler identities; feature replacement and cleanup also save and restore the graphics context. The state-swap regression failed before this repair. Controlled NVIDIA temporal comparison and ReShade/REST sampler-lifetime checks are included. User-reported main-scene aliasing needs gameplay confirmation. Preview DLSS/effects remain enabled; PreSR and existing shader sources are unchanged.
+
+# 0.4.27 - preview-open REST crash repair
+
+The game crash at REST +0x322E1 was reproduced after correcting the test's early wrapped-device release. The private-runtime callback guard now passes with REST and a real main swapchain kept alive. Preview switches remain enabled. PreSR and existing shaders are unchanged. See PREVIEW_CRASH_20261030.md for evidence and validation limits.
+
+# 0.4.26 - isolated preview ReShade guides
+
+User acceptance: PreSR flickering resolved on 0.4.25, including 16-bit HDR. PreSR shader code unchanged. Preview/portrait effects now run in independent private runtimes before UI composition, with output-sized native depth/motion, original alpha and bounded resource retirement. Existing shader sources and presets are unchanged. See MIGRATION.md and FIRST_TEST.md for implementation and gameplay limits.
+
+# Repair 0.4.25
+
+See MIGRATION.md for the reconciled current feature list and FIRST_TEST.md for the single-run test. This build repairs stationary high-amplitude PreSR HDR history clamping, implements asynchronous ReShade-key HDR screenshots, and ports bounded DLSS-only previews/portraits. Preview NR is excluded per user request. Existing shaders/settings are preserved. Real NVIDIA preview execution is verified independently; gameplay remains pending. Evidence: build/repair-0425-*.log and build/repair-0425-deployment.json.
+
+# 0.4.24 - Automatic RTGI DLSS scale synchronization
+
+The user confirms that 0.4.23 eliminated the observed RTGI aliasing, significantly improved PreSR flicker, and restored quick game exit. These fixes are retained. Glamayre's own blur path is reported to avoid the same aliasing; its settings remain unchanged.
+
+The new Automatic RTGI DLSS scale setting defaults on. Native DLSS successful evaluations publish measured input/output dimensions without calling ReShade from the native render worker. After effects finish, the ReShade runtime detects iMMERSE RTGI diffuse/specular effects and supplies _MARTYSMODS_TAAU_SCALE. Fixed ratios use actual measured dimensions, including DLAA and custom ratios. Conflicting effect-specific definitions are synchronized with the global value so all shared guide consumers compile consistently. Changes settle for 250 ms with a one-second write cooldown; effect/preset reloads revalidate definitions. No RTGI means no macro changes. Disabling the setting leaves manual control.
+
+A preprocessor definition controls compile-time dimensions, so per-frame DRS cannot be represented without repeated recompilation. Native/Game DRS instead uses scale 1.0: RTGI's temporal compatibility resolve remains enabled on a fixed output-sized grid while the existing automatic depth and native motion paths supply each frame's active crop. DRS fluctuations do not trigger effect reloads. This mode requires automatic depth and may use more RTGI GPU time and VRAM than a fixed reduced-resolution mode. Fixed quality changes necessarily cause an effect reload. Shader source files are never modified.
+
+Controlled validation includes measured quality ratios, malformed/stale input, preset-specific overrides, debounce, reload idempotence, opt-out and 500 DRS fluctuations without recompilation. Real ReShade/RTGI validation changes fixed ratios, then enables DRS, and checks both macro values and compiled shared-guide texture sizes. Evidence: build/repair-0424-build.log, build/repair-0424-validation.log, build/native-guides-passed.json and build/repair-0424-deployment.json. New synchronization behavior and DRS appearance remain pending gameplay verification.
+
+# 0.4.23 - PreSR stationary flicker, source-release shutdown and RTGI compatibility
+
+User gameplay result for 0.4.22: native guides work, PreSR still flickers even with a stationary camera, and game exit required forced termination. RTGI aliasing predates native guides. Existing shader files remain protected.
+
+PreSR: a new regression alternates a spatially flat neural correction while native color/depth/motion stay stable. Before the repair, the spatial history clamp collapses and temporal variation equals reset-only variation (5.8). A bounded residual-domain clamp margin reduces this to 0.87; HDR variation falls from 11.6 to 1.74. Disocclusion, camera-cut, lighting-change, exact alpha and prior HDR edge tests remain enabled. This is controlled evidence, not a gameplay fix claim.
+
+Shutdown: the latest recording stops inside native.dlss_release after retire.begin, dlssg.stop and reflex.stop, before retirement completion. The old path forced a whole-output D3D11/D3D12 drain from the game's feature-release thread. Native FG inputs are already copied into retained private images, so source release now invalidates source/cohort identity while preserving private images and their existing retirement fences. It does not stop/drain the presenter at that boundary. Full output retirement remains at output destruction/provider changes. The production probe exercises both pending-capture detach before Present and detach after Present, followed by fresh frames. A hung-thread stack was not available, and clean gameplay exit remains pending.
+
+Ada MFG: the SM89 auto-detection and private provider patch already existed. This repair makes selection visible in the diagnostic log and requires isolated validation of the actual shipped capability gates, temporal correction and repeat setup before installation. RTX 20/30 still select their compatibility runtime; RTX 50 uses its native path. The available hardware is an RTX 5070 Ti, so no RTX 40 gameplay claim is made.
+
+RTGI: installed diffuse/specular shaders use full output-sized principal buffers when _MARTYSMODS_TAAU_SCALE is absent; the active preset lacked that definition. The effect runs after native DLSS and reads rasterized input-resolution depth copied to output size. The staged preset enables _MARTYSMODS_TAAU_SCALE=DLSS_QUALITY for the observed fixed 2560x1440 -> 3840x2160 path, activating the shader's own compatibility/temporal resolve. This is a preset-only change; fixed ratios do not automatically follow DRS. Glamayre's independent AO/GI remains enabled and can also contribute to coarse shading. See https://guides.martysmods.com/shaders/immersepro/rtgidiffuse/#dlssfsrtaau-compatibility . Actual visual improvement remains pending.
+
+Evidence: build/repair-0423-before.log, build/repair-0423-build.log, build/repair-0423-validation.log, build/ada-runtime-passed.json, build/native-guides-passed.json and build/repair-0423-deployment.json. Original gameplay logs preserved in build/gameplay-0422.
+
+# 0.4.22 - Native RTGI guides and PreSR depth-edge stabilization
+
+This candidate adds the original XIVRender_Guides.fx companion effect. It uses user-installed iMMERSE interfaces to supply shared motion, geometry/detail normals, and estimated albedo/depth. Native game DLSS inputs provide current-to-previous UV motion; crop, scaling, jitter, camera cuts, missing frames and output resize are handled by the addon. Native DLSS must be active; NR and FG can be off. The effect replaces Launchpad in the active Alive NEXT RTG preset and runs before RTGI. No existing shader files are changed or redistributed. Screen-space material estimates are not identical to Launchpad and require gameplay comparison. Glamayre Fast Effects 6.4.1 does not consume these shared guides.
+
+Motion storage is allocated only while the guide effect is active, and released when it is disabled. The private RG16F motion image uses about 32 MiB at 4K; shared RTGI guide images still occupy VRAM. Performance and overall memory savings relative to Launchpad are unmeasured. Frame-scoped depth validity replaces the wall-clock timeout, so a slow same-frame NR initialization cannot expire valid scene depth.
+
+PreSR now chooses foreground depth and the corresponding motion at rasterized depth edges. A new alternating depth/coverage regression previously rejected history every frame; foreground selection restores temporal stabilization while leaving native DLSS color untouched. HDR residual gain limits remain in place. Controlled results do not establish that gameplay flicker is fixed.
+
+Validation artifacts: build/repair-0422-build.log, build/repair-0422-validation.log, build/native-guides-passed.json and build/repair-0422-deployment.json. Gameplay RTGI quality, flicker and resource recovery remain pending. Use one game run for all three FG providers, NR/PreSR toggles, camera movement and RTGI coverage.
+
+# Repair build 0.4.21 - Official Launchpad, residual edge stability, and memory cleanup
+
+Official MartysMods Launchpad is now the supported RTGI guide producer. Disable FFXIV ImmPad and enable Launchpad before RTGI in the preset. ImmPad-specific source uniforms and shader repair helpers have been removed from the addon source. No shader files are modified by this deployment. The active Alive NEXT RTG preset switches its enabled technique from ImmPad to official Launchpad, retaining all other preset settings.
+
+Investigation found that the previous ImmPad patch's initialized source uniform became a constant under ReShade Performance Mode. Runtime inspection reproduced its absence. A separately staged initializer repair proved the issue, but the user rejected shader edits and chose to discontinue ImmPad support. That staged repair is not deployed. Modern DepthInputTex consumers now receive output-sized corrected depth without a custom ImmPad uniform.
+
+A new high-contrast raster-coverage test reproduced ineffective temporal stabilization in 0.4.20 (11.62 accumulated variation versus 11.71 without history). A fixed residual sampling footprint retains the native-energy HDR gain limits and passes the same regression (0.708 versus 8.700). This is controlled evidence, not gameplay acceptance. Existing highlight, motion, disocclusion and alpha tests remain active.
+
+Memory changes release unreferenced old HDR UI masks, retire REST scene copies on resize/closure/disable, and flush D3D11 after shared interop owners are destroyed rather than only before. Deferred command-list ownership and GPU completion checks are retained. ReShade skips disabled effects instead of loading every installed effect. NR settings are preserved. No quality is silently reduced and no admission safeguard is bypassed. Live total VRAM recovery remains unverified; the gameplay log showed approximately 1.1-1.5 GiB available against a 1.7 GiB estimate, which does not alone prove a leak.
+
+Exact-binary validation and deployment evidence are under build/repair-0421-*. Historical entries below describe older builds and are not the current setup recommendation.
+
+# Repair build 0.4.20 — HDR halos, ImmPad layout, and inactive NR resources
+
+The user's 0.4.19 run reports stable PreSR but bright edge halos/weaker NR, an ImmPad/RTGI image confined to a smaller top-left region after NR changes, and VRAM admission failure when returning to post-SR NR. DLSS-G presets remain untested in gameplay.
+
+The 0.4.19 gain filter could spread a dark model sample's large relative correction onto a bright native pixel. The revised transfer bounds that correction by native scene energy and avoids filtering across unlike reference samples. Blanket edge attenuation has been removed; ordinary post-SR NR no longer gets the extra spatial low-pass introduced with residual history. Native DLSS color and alpha remain outside the temporal filter. A regression test checks that a .001-to-.02 edit cannot produce a 4x highlight on a native value of 32. Raster-phase, motion, HDR identity, lighting change and viewport/scissor restoration tests remain active.
+
+PreSR Cancel retained all private images when switching to post-SR or disabling NR. Those transitions now release them on the rendering owner. Cached composition/input views are released before the bridge's final flush/drain. Disabled ordinary temporal history releases its storage. Failed PreSR admission releases its temporary images without reallocating them every frame. VRAM admission allows a bounded one-second accounting delay, then reports available and estimated MiB rather than silently reducing quality. A production-host test switches PreSR/post-SR three times and verifies zero inactive PreSR storage; measured local usage was identical at 398352384 bytes each cycle in the 512x512 controlled test. This does not establish memory requirements for 4K gameplay.
+
+ImmPad's normalized-guide selection now persists through temporary capture gaps, independently of the per-group depth-ready signal. Its depth image uses output dimensions so normalized and integer-pixel consumers agree. The game ReShade log also shows shared normal-buffer conflicts between legacy ffxiv_crashpad.fx and installed iMMERSE. The local Crashpad repair imports the installed canonical declarations instead of declaring conflicting buffers, and supplies its missing fourth MRT output. ImmPad stays selected; paid shaders and presets remain unchanged. These address concrete compatibility defects, but the top-left artifact still requires gameplay confirmation.
+
+Temporal residual history is now directly below the PreSR checkbox. The next test uses full bottleneck computation (interval 1) to restore a quality baseline while keeping reuse available. Final receipts and deployment hashes are under build/repair-0420-*.
+
+# Repair build 0.4.19 — PreSR stability, NR reuse, and live DLSS-G presets
+
+PreSR filters per-texel HDR gains before interpolation, avoiding division of interpolated colors at dark/highlight edges. Native luminance contrast attenuates only the neural correction near sharp edges; native DLSS color, detail, AA, and alpha remain outside the history filter. Reprojected residuals now reject lighting changes as well as depth discontinuities. Crop changes reset history. The residual-history slider is active for both PreSR and ordinary post-SR NR, without accumulating twice inside PreSR. Two R16 luminance histories add approximately 32 MiB at 4K beyond the existing 127 MiB residual/depth pair.
+
+NR bottleneck reuse executes the encoder and decoder every frame and reuses only the verified contiguous ViT range. It defaults to full computation in new configurations; this user's test configuration uses interval 2 on the first pass only. Runtime module SHA-256, function roles, feature identity, packed bindings, launch shape, resets, frame gaps, model recreation, and module teardown guard reuse. Unknown modules and extended argument-array launches compute normally. The local 310.9.16 FP8 module has passed real reuse tests; other GPU/runtime kernel variants remain full-compute until verified. No native model binaries or CUDA disassembly are redistributed.
+
+DLSS-G Automatic/A/B/C changes retire queued work, release the interpolation feature, and refresh only its new private configuration using verified NVIDIA routines. The shared startup configuration and native SR remain unchanged. Unsupported runtime hashes/signatures retain the previous preset. The controls also forward through independent latency-controller wrappers.
+
+Validation and deployment records for the final binaries are under `build/repair-0419-*`. Gameplay quality remains pending the user's combined run. ImmPad and paid shaders are not changed by this repair.
+
+# Repair build 0.4.18 â€” PreSR shimmer and ImmPad guide compatibility
+
+The user confirms that the previous build starts without a black screen, but reports PreSR shimmer and incorrect RTGI guides with ImmPad. PreSR now filters only the matched edit, then reprojects its output-resolution history using native motion. Individual history taps reject depth discontinuities; neighborhood bounds limit stale edits. Cuts, missed frames, feature/settings changes and resize reset history. HDR stores relative gains, SDR stores signed edits, and native SR detail and alpha remain outside the filter. Two FP16 history images add approximately 127 MiB at 4K. The deterministic raster-phase test reduces temporal variation by about 92% relative to the same spatial resolve without history; this is not a measured gameplay improvement.
+
+The automatic depth binding now supplies `source="xivrender_normalized_depth"` only during the effect group that owns the corrected texture, restoring the previous value afterward. `tools/repair-immpad.ps1` stages a local patch for the installed ImmPad: it retains Launchpad-derived normals and flow while that signal is active, initializes all four native-guide outputs otherwise, and restores the missing IPC request/clear lifecycle. It leaves the ImmPad technique selected. Native REST guides have not been proven to share the corrected depth viewport, so they are not substituted in this mode. The patch script contains no paid shader implementation; the user's iMMERSE files remain local and unchanged.
+
+In-game shimmer, motion quality and RTGI alignment still require the user's next combined run. The 21 test suites, real NR/HDR/output checks and both installed full-preset checks passed. During validation, NVIDIA initialization began failing on both this build and a saved 0.4.17 probe while the display was inactive. The user confirmed Windows/display was locked or asleep. After waking it, native DLSS initialization and callbacks, sequential PreSR history, provider switching and combined NR/FG checks passed without changing provider code. No test gate was bypassed. Earlier build evidence below is historical.
+
+# Repair build 0.4.17 â€” PreSR and HUD isolation candidate
+
+PreSR generates NR on a private copy of the active native DLSS input, then transfers its matched clean/edit residual onto the successful native upscale. Native DLSS's input and temporal history remain untouched. Jitter-aware guide preparation and motion offsets align the low-resolution NR history; the final transfer samples both references together. HDR transfers linear-light edits while retaining native highlight energy and alpha. Multipass, foveation, skin controls and profile selection apply in the private NR stage. This first implementation uses spatial residual reconstruction; temporal residual accumulation and NR bottleneck reuse remain pending. Model scale is relative to native input resolution in PreSR mode.
+
+REST isolation accepts the existing OptiScaler_Hudless marker or XIVRender_Hudless after scene effects in the pre-UI group. The tiny 00_XIVRenderPhase addon loads before REST to close the capture window before REST's Present fallback. Captures must match the native frame, rendering device and output extent; deferred, stale and duplicate captures are rejected. SDR uses the captured scene directly; HDR carries its effect edits onto the retained linear scene. Missing markers fall back to existing native scene isolation. The overlay reports capture counts.
+
+GPU selection matches the CUDA device to the actual DXGI rendering adapter LUID. SM75/SM86 use the existing pinned compatibility runtime. SM89 automatically applies the supported 310.9 capability gates and targeted temporal-program correction in memory before Streamline initializes the private provider. Other architectures keep their native path. Unknown/ambiguous layouts fail closed, and the UI still uses the provider's actual reported multiplier limit. Local hardware is an RTX 5070 Ti; RTX 20/30/40 gameplay validation is not established by architecture tests or the isolated Ada provider probe.
+
+The user reported a large performance loss with Enabler enabled in 0.4.16. Actual recordings contain generated Present calls but slower native and displayed cadence. New timing separates output-ring waiting from API evaluation. The worker's pacing excludes the previous self-imposed ring wait to avoid feedback throttling. This is a candidate correction, not confirmation that in-game FSR 3X/4X is fixed. Classic FSR 2X and the working XeFG timing remain available.
+
+Startup depth discovery now retries a missing effect texture until it becomes available and attaches the consumer at runtime initialization. The installed Alive NEXT experimental presets and user-owned iMMERSE Pro shaders are the RTGI test inputs. The reported black-screen cause remains unconfirmed; isolated tests do not reproduce FFXIV's native REST normal/material/motion bindings. No paid shaders or presets are redistributed.
+
+The actual installed diffuse RTGI shader failed DX11 compilation with X3508: its atrous function could discard before initializing both output fields. A local-only edit initializes those fields before that branch, retaining the existing assignments for surviving pixels. Its original file is backed up under `build/rtgi-local-repair/20261029-170912`; the repaired shader compiles in the real ReShade preset test. This separate compile failure does not establish the cause of another user's black-screen report.
+
+Earlier build evidence follows and must not be treated as final-binary acceptance for this candidate.
+
+# Repair build 0.4.16 â€” FSR multi-frame generation
 
 The supplied version.dll is a proxy build, not an official headless distribution. Its proxy callback installs process-wide behavior and forcibly terminates the process on detach. `tools/prepare-enabler-headless.py` verifies the exact original SHA256 and eight original instruction bytes, then derives a private copy that jumps to that callback's normal success epilogue after module-handle setup. PE/CRT initialization, constructors, TLS and explicit DLSSG APIs remain unchanged. The original supplied file is preserved. This adaptation restores normal ReShade/REST shutdown in the controlled comparison; a renamed unmodified copy is not accepted for deployment. The manifest records both hashes and the exact adaptation.
 
@@ -14,7 +196,7 @@ The initial integration's command ownership failure was reproduced with the D3D1
 
 PreSR and the remaining backlog were audited in `research/pending-feature-audit-0416.json`. They are not enabled by this build. PreSR requires a separate pre-upscale NR/reconstruction history and matched HDR residual composition before FG capture. REST requires a proven pre-HUD marker and current-frame identity, including rejection of its late Present fallback; merely accepting a marker texture would risk interpolating HUD or discarding HDR highlights. HDR screenshots, preview/portrait processing and kernel-observed bottleneck reuse likewise remain separate pending implementations.
 
-# Repair build 0.4.15 — XeFG private-device timing
+# Repair build 0.4.15 â€” XeFG private-device timing
 
 The user confirmed that disabling FFXIV OptiScaler Companion removed DLSS-G and FSR-FG stuttering. XeFG flicker is also resolved after 0.4.14, but its pacing remains poor. The Companion stays disabled; no working DLSS-G or FSR presentation policy is changed.
 
@@ -22,15 +204,15 @@ The new gameplay recording shows XeLL waits averaging 33.51ms (99th percentile 7
 
 These are targeted candidate repairs, not gameplay acceptance. The hidden test now supports a one-simulation-delayed image pipeline to exercise the production ordering. Research into DLSS Enabler's real FSR-based 3X/4X/6X implementation is recorded in `research/xefg-fsr-mfg-0415.json`; it requires a different NGX-based integration and presentation path and is not enabled by this build.
 
-# Repair build 0.4.14 — XeFG descriptors and historical periodic-stall investigation
+# Repair build 0.4.14 â€” XeFG descriptors and historical periodic-stall investigation
 
-The user's 0.4.13 run still has periodic DLSS-G/FSR stalls and XeFG camera-motion flicker, despite improved XeFG behavior. The recording confirms approximately two-second intervals between 60–90ms frame gaps. Sampled provider Present calls at those gaps are mostly under 1ms. The previous trace leaves main-thread game work and the renderer-update prelude indistinguishable. Evidence is archived under `diagnostics/fg-0413-gameplay/periodic-stall-analysis.json`.
+The user's 0.4.13 run still has periodic DLSS-G/FSR stalls and XeFG camera-motion flicker, despite improved XeFG behavior. The recording confirms approximately two-second intervals between 60â€“90ms frame gaps. Sampled provider Present calls at those gaps are mostly under 1ms. The previous trace leaves main-thread game work and the renderer-update prelude indistinguishable. Evidence is archived under `diagnostics/fg-0413-gameplay/periodic-stall-analysis.json`.
 
 XeFG now uses SDK-owned descriptor storage. The previous single external descriptor region was reused across frames without retirement of the preceding frame's interpolation before the next descriptor binding. Intel's developer guide requires descriptor storage to remain valid until its GPU use ends. Removing the external-heap flag and binding delegates that lifetime to XeFG. This addresses a concrete lifetime risk; camera-motion image quality still requires gameplay validation.
 
 New sparse timing identifies slow latency markers, frontend policy, settings requests and effect restoration; a renderer-prelude scope separates those calls from native Framework time. Sparse timing reports only calls of at least 2ms and is labelled separately from complete distributions. The two-second stall is **not claimed fixed**. Existing settings and XeFG pacing corrections are retained.
 
-# Repair build 0.4.13 — OptiScaler audit
+# Repair build 0.4.13 â€” OptiScaler audit
 
 The local OptiScaler integration already contained device-specific NGX shutdown, XeFG context recreation after native upscaler replacement, time-based dynamic multiplier hysteresis and fence validation after waking. These are now implemented in the addon. The detailed audit, including existing coverage and intentionally excluded changes, is in `research/optiscaler-addon-audit-0413.json`.
 
@@ -40,7 +222,7 @@ Validation: all 21 C++ suites pass. The real NVIDIA driver probe verifies repeat
 
 Gameplay pacing and normal FFXIV exit remain unconfirmed. Hidden DLSS-G tests validate lifecycle, not foreground interpolation. The sections below retain earlier build evidence and limitations; they are not acceptance results for 0.4.13.
 
-# Repair build 0.4.10 — historical scope and evidence
+# Repair build 0.4.10 â€” historical scope and evidence
 
 This candidate is built in `build/XIVRender.addon64`. Deployment history and backups are under `deployments/`; installation does not constitute gameplay acceptance. The 0.4.9 source files changed for this repair were preserved under `diagnostics/fg-049-gameplay-20261028-2048/source-before-0410`.
 
@@ -76,7 +258,7 @@ The remainder records the preceding build's changes and tests. Its predictions w
 
 ## Findings from actual gameplay logs
 
-The local `diagnostics/fg-046-20261028`, `fg-047-20261028` and `fg-048-20261028` snapshots contain repeated Streamline frame-timer resets after frames exceeding 100 ms, often roughly two seconds apart. In the 0.4.7 session inside `fg-048`, ordinary FG-off presentation remained around 23 FPS with effectively zero latency-sleep time and roughly 24–42 ms average Present time. This locates the persistent delay in presentation; it does not establish XeLL sleep as the cause. The most recent installed session had no accepted native captures and cannot validate interpolation.
+The local `diagnostics/fg-046-20261028`, `fg-047-20261028` and `fg-048-20261028` snapshots contain repeated Streamline frame-timer resets after frames exceeding 100 ms, often roughly two seconds apart. In the 0.4.7 session inside `fg-048`, ordinary FG-off presentation remained around 23 FPS with effectively zero latency-sleep time and roughly 24â€“42 ms average Present time. This locates the persistent delay in presentation; it does not establish XeLL sleep as the cause. The most recent installed session had no accepted native captures and cannot validate interpolation.
 
 The old SDK callback overwrote a status string, so periodic summaries could report zero failures while Streamline emitted warnings. Those messages now persist independently in [always-on recordings](FG_DIAGNOSTICS.md).
 
@@ -111,7 +293,7 @@ The six-cycle `xefg_lifecycle_probe` compares every executable-section byte agai
 
 The first stress run is retained as `repair-fg-settings-stress.log`: its deliberately missing capture failed the camera-cohort assertion. The corrected test supplies an invalid guide while still consuming that evaluation's camera, matching the production failure path; it does not relax the assertion.
 
-The corrected PQ recording contains two slow initial DLSS-G activations (1.17/1.39 seconds). During setting edits and gap recovery, subsequent valid-frame Present calls stayed below 0.68 ms in this hidden workload. Following direct DLSS-G → XeFG → FSR → Off transitions, mean Present time was about 1.17/0.26/0.24 ms respectively. SDR also completed the sequence without a persistent 24 FPS-style Present delay. No recurring 100 ms frame-timer-reset warning, API failure, record loss or unfinished call appeared in these recordings. Vendor plugin discovery/duplicate warnings and the GetState synchronization reminder remain recorded; GetState calls are serialized with Present. The ReShade NR/HDR probes still print NVIDIA's `[CDataFile::Save] No filename has been set` cleanup message. None of these results certifies foreground interpolation or gameplay frame pacing.
+The corrected PQ recording contains two slow initial DLSS-G activations (1.17/1.39 seconds). During setting edits and gap recovery, subsequent valid-frame Present calls stayed below 0.68 ms in this hidden workload. Following direct DLSS-G â†’ XeFG â†’ FSR â†’ Off transitions, mean Present time was about 1.17/0.26/0.24 ms respectively. SDR also completed the sequence without a persistent 24 FPS-style Present delay. No recurring 100 ms frame-timer-reset warning, API failure, record loss or unfinished call appeared in these recordings. Vendor plugin discovery/duplicate warnings and the GetState synchronization reminder remain recorded; GetState calls are serialized with Present. The ReShade NR/HDR probes still print NVIDIA's `[CDataFile::Save] No filename has been set` cleanup message. None of these results certifies foreground interpolation or gameplay frame pacing.
 
 Hidden probes cannot establish focused DLSS-G generation or FFXIV smoothness. The available NVIDIA system reports SM120; RTX 3080/SM86, SM75, Ada and Radeon acceptance remain outstanding. Anti-Lag availability is reported accurately on unsupported hardware.
 
@@ -119,4 +301,4 @@ Hidden probes cannot establish focused DLSS-G generation or FFXIV smoothness. Th
 
 SM75/SM86's external compatibility module has no safe unload contract and remains resident; complete removal of its opaque hooks is not implemented. The Ada MFG unlock, FG model-preset overrides, NR pre-SR generation and ViT bottleneck reuse have not been ported. FSR currently provides 2X, not 3X+. Those saved/visible requests must not be mistaken for implemented behavior. SDK and OS/hardware capabilities still constrain available combinations.
 
-Final acceptance requires the exact staged build in FFXIV with foreground DLSS-G setting edits, DLSS-G → XeFG → FSR → Off → DLSS-G, native DRS and fixed DLSS presets, SDR/PQ/scRGB where supported, NR off/on/multipass, and inspection of all recorded warnings and timing windows. Current synthetic passes do not replace that acceptance.
+Final acceptance requires the exact staged build in FFXIV with foreground DLSS-G setting edits, DLSS-G â†’ XeFG â†’ FSR â†’ Off â†’ DLSS-G, native DRS and fixed DLSS presets, SDR/PQ/scRGB where supported, NR off/on/multipass, and inspection of all recorded warnings and timing windows. Current synthetic passes do not replace that acceptance.

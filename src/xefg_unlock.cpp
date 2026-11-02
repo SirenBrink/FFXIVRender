@@ -8,9 +8,9 @@ struct Patch { unsigned rva; std::vector<unsigned char> old, edit; };
 const std::array<Patch, 5> patches{
     {{0x20da4f, {0x0f, 0x85, 0xcc, 0, 0, 0}, {0xe9, 0xcd, 0, 0, 0, 0x90}},
      {0x1a5de4, {0x74, 0x09}, {0xeb, 0x06}},
-     {0x1a517d, {0xbb, 3, 0, 0, 0}, {0xbb, 3, 0, 0, 0}},
-     {0x1a45c2, {0xc7, 0x87, 0x6c, 1, 0, 0, 1, 0, 0, 0}, {0xc7, 0x87, 0x6c, 1, 0, 0, 3, 0, 0, 0}},
-     {0x20973b, {0xb8, 1, 0, 0, 0}, {0xb8, 3, 0, 0, 0}}}};
+     {0x1a517d, {0xbb, 3, 0, 0, 0}, {0xbb, 5, 0, 0, 0}},
+     {0x1a45c2, {0xc7, 0x87, 0x6c, 1, 0, 0, 1, 0, 0, 0}, {0xc7, 0x87, 0x6c, 1, 0, 0, 5, 0, 0, 0}},
+     {0x20973b, {0xb8, 1, 0, 0, 0}, {0xb8, 5, 0, 0, 0}}}};
 HMODULE patched = nullptr;
 }
 double xefg_render_time_ms() {
@@ -19,6 +19,7 @@ double xefg_render_time_ms() {
 void xefg_note_fed_frame_time(double milliseconds) {
     XeFGPacing::NoteFedFrameTime(milliseconds);
 }
+void xefg_set_output_limit(float fps,double source_ms,unsigned factor){ XeFGPacing::SetOutputLimit(fps,source_ms,factor); }
 void xefg_request_pacing_recovery() {
     XeFGPacing::RequestRecovery();
 }
@@ -34,7 +35,7 @@ bool unlock_xefg(HMODULE module, std::string &error) {
     const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
         nt->FileHeader.TimeDateStamp != 0x69cb0f4d || nt->OptionalHeader.SizeOfImage != 0x15ed000) {
-        error = "XeFG 4X unlock requires the verified 1.3.1.78 runtime";
+        error = "XeFG 6X unlock requires the verified 1.3.1.78 runtime";
         return false;
     }
     if (patched == module)

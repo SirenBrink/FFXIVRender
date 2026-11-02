@@ -5,7 +5,13 @@
 #include "xivrender/app.hpp"
 #include "xivrender/native_nr.hpp"
 #include "xivrender/hdr.hpp"
+#include "xivrender/screenshots.hpp"
+#include "xivrender/screenshot_trigger.hpp"
+#include "xivrender/preview.hpp"
+#include "xivrender/preview_effects.hpp"
+#include "xivrender/ngx_lifecycle.hpp"
 #include "xivrender/frame_generation.hpp"
+#include "xivrender/rest_phase.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/overlay.hpp"
 #include "xivrender/native_dlss.hpp"
@@ -23,6 +29,7 @@
 #include <vector>
 #include <atomic>
 #include <filesystem>
+#include <bcrypt.h>
 namespace xivrender {
 namespace {
 struct Application {
@@ -35,12 +42,18 @@ struct Application {
     std::ofstream logfile;
     ULONGLONG heartbeat = 0;
     bool native_allowed = false;
+    bool preview_allowed = false;
     HWND main_window = nullptr;
     reshade::api::swapchain *main_chain = nullptr;
 };
 Application &app() {
     static auto *value = new Application;
     return *value;
+}
+void configure_logging(bool enabled) {
+    std::lock_guard lock(app().log_mutex);
+    fg::diagnostics::set_enabled(enabled);
+    if (!enabled && app().logfile.is_open()) app().logfile.close();
 }
 std::filesystem::path module_path(HMODULE module) {
     std::wstring result(32768, L'\0');
@@ -70,6 +83,13 @@ void discover() {
     std::ifstream input(exe, std::ios::binary);
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
     const auto report = ffxiv::inspect_executable(bytes);
+    // The CharaView texture/camera offsets were audited for this exact game
+    // executable. Main DLSS controls can continue independently after updates.
+    std::array<unsigned char,32> digest{};
+    constexpr std::array<unsigned char,32> audited{0x46,0xa5,0x2a,0xb1,0xdb,0xe8,0x0b,0x9a,0x8d,0x6c,0x4d,0x45,0x31,0xbf,0x66,0x69,0x39,0x04,0x20,0x0c,0x51,0x35,0xfa,0xca,0xcd,0x05,0x3e,0xf2,0x8a,0x5d,0xe1,0x4a};
+    a.preview_allowed=report.previews && bytes.size()<ULONG_MAX &&
+        BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,bytes.data(),ULONG(bytes.size()),digest.data(),ULONG(digest.size()))>=0 && digest==audited;
+    log_message(a.preview_allowed?"Preview layout verified for the audited game executable":"Preview processing disabled: game layout needs verification");
     auto status = status_snapshot();
     status.signatures = report.quality && report.jitter ? "Quality and jitter signatures verified"
                                                         : "Required native signatures are unavailable";
@@ -167,6 +187,7 @@ void on_swapchain(reshade::api::swapchain *chain, bool) {
     });
 }
 void log_summary(const char *reason) {
+    if (!fg::diagnostics::enabled()) return;
     const auto s = status_snapshot();
     const auto nr = native_nr::snapshot();
     log_message(std::string("Session summary (") + reason + "): creates=" + std::to_string(s.creates) +
@@ -263,6 +284,7 @@ void destroy_swapchain(reshade::api::swapchain *chain, bool resize) {
         return;
     fg::diagnostics::Scope phase(resize ? "reshade.resize" : "shutdown.reshade_swapchain");
     ffxiv::finish_frame();
+    preview::tick();
     log_summary(resize ? "swapchain resize" : "main swapchain destroyed");
     if (!resize) {
         // Release our retained immediate context before ReShade releases its
@@ -304,8 +326,32 @@ void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, c
         log_summary("periodic");
     }
 }
+void rest_technique(reshade::api::effect_runtime *r, reshade::api::effect_technique technique,
+                    reshade::api::command_list *c, reshade::api::resource_view target,
+                    reshade::api::resource_view) {
+    if(preview::effects::private_call())return;
+    const auto frame = rest::frame();
+    if (!frame || r->get_device()->get_api() != reshade::api::device_api::d3d11) return;
+    char name[128]{};
+    r->get_technique_name(technique, name);
+    if (std::string_view(name) != "OptiScaler_Hudless" && std::string_view(name) != "XIVRender_Hudless") return;
+    auto context = reinterpret_cast<ID3D11DeviceContext *>(c->get_native());
+    // A deferred recording has not executed yet; copying it on the immediate
+    // context would capture an unrelated frame. Leave native isolation active.
+    if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+    const auto resource = r->get_device()->get_resource_from_view(target);
+    fg::rest_capture(reinterpret_cast<ID3D11Texture2D *>(resource.handle), frame);
+}
+void reload_effects(reshade::api::effect_runtime *r) {
+    if(preview::effects::private_call())return;
+    rest::begin(0);
+    depth::reload_runtime(r);
+}
+void init_effects(reshade::api::effect_runtime *r){if(!preview::effects::private_call())depth::initialize_runtime(r);}
+void destroy_effects(reshade::api::effect_runtime *r){if(!preview::effects::private_call())depth::forget_runtime(r);}
 void begin_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
                    reshade::api::resource_view v, reshade::api::resource_view s) {
+    if(preview::effects::private_call())return;
     mip::update(false, 0, 0);
     if (hdr::active() || fg::output_requested()) {
         const auto resource = r->get_device()->get_resource_from_view(v);
@@ -319,6 +365,7 @@ void begin_effects(reshade::api::effect_runtime *r, reshade::api::command_list *
 }
 void end_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
                  reshade::api::resource_view v, reshade::api::resource_view s) {
+    if(preview::effects::private_call())return;
     fg::diagnostics::event("reshade.effects.end");
     fg::diagnostics::SlowScope phase("reshade.effects_restore");
     depth::end_effects(r, c, v, s);
@@ -341,7 +388,15 @@ void request_settings(const Settings &desired) {
         previous = app().settings;
         app().settings = normalized;
     }
+    configure_logging(normalized.logging);
+    auto previous_rendering = previous;
+    previous_rendering.logging = normalized.logging;
+    if (previous_rendering == normalized) return;
     hdr::configure(normalized);
+    preview::configure(app().native_allowed && app().preview_allowed && normalized.preview.dlss,normalized.preview.nr_instance_limit);
+    preview::effects::configure(normalized.preview.dlss && normalized.preview.effects);
+    screenshots::configure(normalized.hdr.enabled && normalized.hdr.screenshot_enabled,
+                           normalized.hdr.screenshot_profile==ScreenshotProfile::IccOnlyPq);
     fg::configure(normalized);
     if (previous.dlss != normalized.dlss) {
         ffxiv::finish_frame();
@@ -381,10 +436,12 @@ Status modify_status(const std::function<void(Status &)> &change) {
     return app().status;
 }
 void log_message(const std::string &text) {
+    if (!fg::diagnostics::enabled()) return;
+    std::lock_guard lock(app().log_mutex);
+    if (!fg::diagnostics::enabled()) return;
     fg::diagnostics::event("application", 0, 0, 0, 0, 0, text.c_str());
     reshade::log::message(reshade::log::level::info, ("XIVRender: " + text).c_str());
     if (!app().root.empty()) {
-        std::lock_guard lock(app().log_mutex);
         if (!app().logfile.is_open())
             app().logfile.open(app().root / L"XIVRender.log", std::ios::app);
         LARGE_INTEGER qpc{};
@@ -416,6 +473,12 @@ bool save_requested_settings(std::string &error) {
 void request_rescan() {
     app().rescan = true;
 }
+void on_reshade_present(reshade::api::effect_runtime *runtime) {
+    if(app().stopping || preview::effects::private_call() || runtime->get_device()->get_api()!=reshade::api::device_api::d3d11)return;
+    preview::effects::observe(runtime);
+    depth::finish_frame(runtime);
+    screenshots::poll_key(runtime,[](auto*r,const char*s,const char*k,char*v,size_t*n){return reshade::get_config_value(r,s,k,v,n);},app().root);
+}
 } // namespace xivrender
 extern "C" __declspec(dllexport) const char *NAME = "XIVRender";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
@@ -431,12 +494,14 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
         return FALSE;
     }
     app().root = module_path(module).parent_path();
+    preview::effects::initialize(reshade_module,app().root);
     app().config = app().root / L"XIVRender.ini";
-    native_nr::set_root(app().root);
     auto loaded = load_settings(app().config);
     app().settings = loaded.settings;
-    log_message("0.4.16: FSR 3X/4X through DLSS Enabler with asynchronous presentation; "
-                "0.4.15 XeFG timing retained; MFG gameplay validation pending");
+    configure_logging(app().settings.logging);
+    native_nr::set_root(app().root);
+    log_message("0.4.45: PreSR, REST scene isolation, automatic RTX 20/30 compatibility and RTX 40 MFG unlock; "
+                "startup depth retry and Enabler pacing diagnostics; gameplay validation pending");
     for (const auto &warning : loaded.warnings)
         log_message(warning);
     if (MH_Initialize() != MH_OK) {
@@ -445,7 +510,12 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
         return FALSE;
     }
     discover();
+    ngx::before_native_shutdown(&preview::shutdown);
     hdr::configure(app().settings, true);
+    preview::configure(app().native_allowed && app().preview_allowed && app().settings.preview.dlss,app().settings.preview.nr_instance_limit);
+    preview::effects::configure(app().settings.preview.dlss && app().settings.preview.effects);
+    screenshots::configure(app().settings.hdr.enabled && app().settings.hdr.screenshot_enabled,
+                           app().settings.hdr.screenshot_profile==ScreenshotProfile::IccOnlyPq);
     fg::configure(app().settings, app().root / L"XIVRender" / L"runtime", true);
     if (hdr::active() && !app().native_allowed)
         hdr::disable("HDR unavailable: native FFXIV validation failed");
@@ -464,8 +534,11 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     reshade::register_event<reshade::addon_event::present>(&on_present);
     reshade::register_event<reshade::addon_event::reshade_begin_effects>(&begin_effects);
     reshade::register_event<reshade::addon_event::reshade_finish_effects>(&end_effects);
-    reshade::register_event<reshade::addon_event::destroy_effect_runtime>(&depth::forget_runtime);
-    reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(&depth::forget_runtime);
+    reshade::register_event<reshade::addon_event::reshade_present>(&on_reshade_present);
+    reshade::register_event<reshade::addon_event::reshade_render_technique>(&rest_technique);
+    reshade::register_event<reshade::addon_event::init_effect_runtime>(&init_effects);
+    reshade::register_event<reshade::addon_event::destroy_effect_runtime>(&destroy_effects);
+    reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(&reload_effects);
     reshade::register_overlay("XIVRender", &draw_overlay);
     return TRUE;
 }
@@ -473,6 +546,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE) {
     using namespace xivrender;
     fg::diagnostics::event("addon.shutdown.begin");
     app().stopping = true;
+    screenshots::shutdown();
     log_summary("addon uninit");
     reshade::unregister_overlay("XIVRender", &draw_overlay);
     reshade::unregister_event<reshade::addon_event::init_pipeline>(&on_pipeline);
@@ -483,9 +557,13 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE) {
     reshade::unregister_event<reshade::addon_event::present>(&on_present);
     reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(&begin_effects);
     reshade::unregister_event<reshade::addon_event::reshade_finish_effects>(&end_effects);
-    reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(&depth::forget_runtime);
-    reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(&depth::forget_runtime);
+    reshade::unregister_event<reshade::addon_event::reshade_present>(&on_reshade_present);
+    reshade::unregister_event<reshade::addon_event::reshade_render_technique>(&rest_technique);
+    reshade::unregister_event<reshade::addon_event::init_effect_runtime>(&init_effects);
+    reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(&destroy_effects);
+    reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(&reload_effects);
     ffxiv::remove_hooks();
+    preview::shutdown();
     native_dlss::shutdown();
     hdr::shutdown();
     hdr::remove_output();

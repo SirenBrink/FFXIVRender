@@ -1,3 +1,4 @@
+#include "xivrender/output_limit.hpp"
 #define ImTextureID ImU64
 #include <imgui.h>
 #include <reshade.hpp>
@@ -7,6 +8,9 @@
 #include "xivrender/overlay.hpp"
 #include "xivrender/native_nr.hpp"
 #include "xivrender/hdr.hpp"
+#include "xivrender/screenshots.hpp"
+#include "xivrender/preview.hpp"
+#include "xivrender/preview_effects.hpp"
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 
@@ -159,6 +163,10 @@ bool nr_controls(NeuralRenderingSettings &s) {
         changed |= nr_slider("Peripheral work fraction", s.work_fraction, s.central_fraction + .01f, 1.f);
         ImGui::TextDisabled("NR grid: %.1f%% of uniform pixels", s.work_fraction * s.work_fraction * 100);
     }
+    int reuse_interval=int(s.bottleneck_interval);
+    if(ImGui::SliderInt("NR bottleneck interval",&reuse_interval,1,4)) { s.bottleneck_interval=unsigned(reuse_interval); changed=true; }
+    tooltip("One computes every bottleneck. Two to four reuse verified coarse neural features between refreshes; NR still processes every frame. Unsupported kernels compute normally.");
+    changed |= ImGui::Checkbox("Reuse first NR pass only",&s.first_pass_reuse_only);
     ImGui::TextWrapped(
         "Pass and model-grid changes apply after editing ends. Save settings to retain all NR choices.");
     return changed;
@@ -216,28 +224,22 @@ bool hdr_controls(Settings &s) {
             "SDR model input while preserving the clean HDR scene. Applies live and resets NR history.");
     ImGui::TextDisabled(
         "HDR DLSS uses the native model with linear scene input and separate output/history.");
+    changed |= ImGui::Checkbox("HDR copy of ReShade screenshots", &s.hdr.screenshot_enabled);
+    tooltip("Use ReShade's configured screenshot key. Saves an additional -HDR.png in ReShade's screenshot "
+            "folder, including effects and UI from that real HDR frame. No separate hotkey.");
+    int profile=int(s.hdr.screenshot_profile);
+    if(ImGui::Combo("HDR screenshot colour profile", &profile,"Standard PQ (cICP)\0ICC PQ compatibility\0")) {
+        s.hdr.screenshot_profile=ScreenshotProfile(profile);changed=true;
+    }
+    ImGui::TextWrapped("%s",screenshots::status().c_str());
     return changed;
 }
 
-void staged_features() {
-    if (!ImGui::CollapsingHeader("Features being ported"))
-        return;
-    ImGui::TextWrapped("These features are not active in this test build. Their saved settings are "
-                       "retained for later tests.");
-
-    ImGui::BulletText("NR bottleneck reuse and PreSR");
-    ImGui::BulletText("DLSS-G model preset overrides and Ada MFG unlock");
-
-    ImGui::BulletText("HDR screenshots with ICC profiles");
-    ImGui::BulletText("REST HUD isolation");
-    ImGui::BulletText("Character-preview and portrait upscaling / NR");
-    ImGui::TextWrapped("Supported HDR buffer formats: 10-bit PQ and 16-bit floating point. A 12-bit output "
-                       "request is not an available buffer format in this build.");
-}
 
 } // namespace
 
 void draw_overlay(reshade::api::effect_runtime *runtime) {
+    if(preview::effects::private_call())return;
     (void)runtime;
     auto settings = settings_snapshot();
     const auto status = status_snapshot();
@@ -315,6 +317,20 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     } else
         ImGui::TextDisabled("Render resolution has not been measured yet.");
 
+    ImGui::SeparatorText("Character preview DLSS");
+    changed |= ImGui::Checkbox("Enable character preview DLSS", &settings.preview.dlss);
+    tooltip("Upscale character previews and portraits with separate DLSS histories. Turn off to use the game's native previews and retire preview DLSS resources. Main-scene DLSS is independent.");
+    ImGui::BeginDisabled(!settings.preview.dlss);
+    int preview_instances=int(settings.preview.nr_instance_limit);
+    if(ImGui::SliderInt("Maximum preview DLSS instances", &preview_instances,1,4)) {
+        settings.preview.nr_instance_limit=unsigned(preview_instances);changed=true;
+    }
+    tooltip("Limits preview DLSS instances only; the main scene is not included. One uses the least memory. Extra views use native rendering when the limit or memory budget is reached. Lowering the limit retires excess instances safely.");
+    changed |= ImGui::Checkbox("ReShade effects inside previews and portraits", &settings.preview.effects);
+    tooltip("Uses the active preset with separate preview guides and history. Only character textures are processed; surrounding HUD is untouched. Requires preview DLSS and uses additional memory. Preview NR is never used.");
+    ImGui::EndDisabled();
+    ImGui::TextWrapped("%s",preview::status().c_str());
+
     ImGui::SeparatorText("Frame Generation");
     const auto fg_state = fg::status();
     changed |= ImGui::Checkbox("Enable frame generation", &settings.fg.enabled);
@@ -322,9 +338,21 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     int fg_backend = std::clamp(int(settings.fg.backend), 0, 3);
     if (ImGui::Combo("Frame generation provider", &fg_backend, fg_names, IM_ARRAYSIZE(fg_names))) {
         settings.fg.backend = static_cast<FrameGeneration>(fg_backend);
-        settings.fg.factor = std::min(settings.fg.factor, fg_backend == 3 ? (settings.fg.fsr_mfg ? 4u : 2u) : fg_backend == 2 ? 4u : 6u);
+        settings.fg.factor = std::min(settings.fg.factor, fg_backend == 3 ? (settings.fg.fsr_mfg ? 6u : 2u) : 6u);
         changed = true;
     }
+    float output_limit=settings.fg.max_output_fps;
+    if(ImGui::SliderFloat("Max output FPS",&output_limit,0,500,output_limit>0?"%.1f FPS":"Unlimited")){
+        settings.fg.max_output_fps=output_limit>0?std::max(30.f,output_limit):0;changed=true;
+    }
+    tooltip("Caps the final output including generated frames. Zero is unlimited. Dynamic frame generation has a separate target.");
+    if(ImGui::Button("Auto VRR limit")){
+        const auto display=fg::display_timing();const auto limit=fg::vrr_output_cap(display.refresh_hz);
+        if(limit>0){settings.fg.max_output_fps=limit;settings.fg.vrr_presentation=true;changed=true;}
+    }
+    tooltip("Reads the game display's refresh rate and leaves 0.3 ms of headroom, as in OptiScaler. Enable VRR in your display and driver; this button does not change them.");
+    changed |= ImGui::Checkbox("VRR presentation", &settings.fg.vrr_presentation);
+    tooltip("Uses unsynchronised flip presentation when supported in windowed/borderless mode. Your display and driver must have VRR enabled.");
     const char *latency_names[]{"Automatic", "Off", "NVIDIA Reflex", "Intel XeLL", "AMD Anti-Lag 2"};
     int latency = std::clamp(int(settings.fg.latency), 0, 4);
     if (ImGui::Combo("Latency reduction", &latency, latency_names, IM_ARRAYSIZE(latency_names))) {
@@ -346,29 +374,47 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
             if (!settings.fg.fsr_mfg) settings.fg.factor = 2;
             changed = true;
         }
-        tooltip("Enables 2X, 3X and 4X using DLSS Enabler. Off keeps classic FidelityFX 2X. "
+        tooltip("Enables 2X through 6X when supported by DLSS Enabler. Off keeps classic FidelityFX 2X. "
                 "The provider is safely recreated when this changes. MFG supports SDR and 10-bit HDR/PQ.");
         if (settings.fg.fsr_mfg && settings.hdr.enabled && settings.hdr.output == HdrOutput::ScRgb16Float)
             ImGui::TextWrapped("FSR MFG needs 10-bit HDR/PQ. Classic FSR 2X also supports scRGB.");
     }
-    const int fg_limit = settings.fg.backend == FrameGeneration::FsrFG  ? (settings.fg.fsr_mfg ? 4 : 2)
-                         : settings.fg.backend == FrameGeneration::XeFG ? 4
+    int fg_limit = settings.fg.backend == FrameGeneration::FsrFG  ? (settings.fg.fsr_mfg ? 6 : 2)
+                         : settings.fg.backend == FrameGeneration::XeFG ? (settings.fg.xefg_unlock ? 6 : 2)
                                                                         : 6;
+    if(settings.fg.backend==FrameGeneration::FsrFG && settings.fg.fsr_mfg &&
+       fg_state.available && fg_state.provider==FrameGeneration::FsrFG && fg_state.maximum>=3)
+        fg_limit=std::min(fg_limit,int(fg_state.maximum));
+    if(settings.fg.backend==FrameGeneration::DlssG) {
+        const char *presets[]{"Automatic","Preset A","Preset B","Preset C"};
+        int preset=int(settings.fg.model_preset);
+        if(ImGui::Combo("DLSS-G model preset",&preset,presets,4)) { settings.fg.model_preset=FgModelPreset(preset); changed=true; }
+        tooltip("Applies at a drained presentation boundary using verified native runtime hooks. Unsupported compatibility runtimes retain their current preset.");
+        if(!fg_state.preset_status.empty()) ImGui::TextWrapped("%s",fg_state.preset_status.c_str());
+    }
     int fg_factor = std::clamp(int(settings.fg.factor), 2, fg_limit);
     if (ImGui::SliderInt("FG multiplier", &fg_factor, 2, fg_limit, "%dX")) {
         settings.fg.factor = unsigned(fg_factor);
+        settings.fg.dynamic = false;
         changed = true;
     }
-    if (settings.fg.backend != FrameGeneration::FsrFG) {
+    tooltip("Choosing a multiplier switches to manual control. Enable Dynamic frame generation to choose the multiplier automatically.");
+    if (settings.fg.backend != FrameGeneration::FsrFG || settings.fg.fsr_mfg) {
         changed |= ImGui::Checkbox("Dynamic frame generation", &settings.fg.dynamic);
+        tooltip("Automatically adjusts the multiplier to approach the target FPS. The manual slider is used after Dynamic frame generation is turned off.");
+        ImGui::BeginDisabled(!settings.fg.dynamic);
         int target = int(settings.fg.target_fps);
         if (ImGui::SliderInt("Target display FPS", &target, 30, 360)) {
             settings.fg.target_fps = unsigned(target);
             changed = true;
         }
+        ImGui::EndDisabled();
+        ImGui::Text("Multiplier control: %s", settings.fg.dynamic ? "Automatic" : "Manual");
+        if (fg_state.available && fg_state.provider == settings.fg.backend)
+            ImGui::Text("Active multiplier: %uX", fg_state.factor);
     }
     if (settings.fg.backend == FrameGeneration::XeFG) {
-        changed |= ImGui::Checkbox("Enable verified XeFG 4X unlock", &settings.fg.xefg_unlock);
+        changed |= ImGui::Checkbox("Enable verified XeFG 6X unlock", &settings.fg.xefg_unlock);
         tooltip("Uses the verified 1.3.1.78 provider and generated-frame pacing. Changes retire and recreate "
                 "the provider live.");
     }
@@ -383,6 +429,10 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         ImGui::TextWrapped("Last FG error: %s", fg_state.last_error.c_str());
     if (settings.fg.backend == FrameGeneration::DlssG && !fg_state.compatibility.empty())
         ImGui::TextWrapped("%s", fg_state.compatibility.c_str());
+    ImGui::TextUnformatted("HUD isolation: always enabled");
+    tooltip("Uses the OptiScaler_Hudless or XIVRender_Hudless marker after scene effects in REST's pre-UI group. "
+            "Late Present fallback and deferred captures are rejected. Native scene isolation remains the fallback.");
+    ImGui::Text("REST scene captures: %llu", static_cast<unsigned long long>(fg_state.rest_captures));
     if (fg_state.available) {
         if (fg_state.rate_measured) {
             ImGui::Text("Observed output: %.2fX; device limit: %uX", fg_state.observed_ratio,
@@ -398,6 +448,10 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     ImGui::BeginDisabled(status.conflict);
     changed |= ImGui::Checkbox("Enable Neural Rendering", &settings.nr.enabled);
     tooltip("Runs NR over the game scene after native DLSS, before HUD and ReShade effects.");
+    changed |= ImGui::Checkbox("PreSR: generate NR before DLSS, apply after", &settings.nr.generate_before_sr_apply_after);
+    tooltip("Processes a private copy at the native input resolution. Transfers the current-frame NR edit onto clean DLSS detail with matched jitter, preserving HDR and alpha. Model resolution is relative to input size in this mode.");
+    changed |= nr_slider("Temporal residual history",settings.nr.residual_history,0,.95f);
+    tooltip("Stabilizes only the neural edit using motion, depth and clean-scene history. Zero disables accumulation; higher values trade responsiveness for stability.");
     const char *nr_versions[]{"310.9.16 (compatibility)", "310.8 (compatibility)"};
     int nr_version = settings.nr.runtime_id == "310.8-compat" ? 1 : 0;
     if (ImGui::Combo("NR version", &nr_version, nr_versions, IM_ARRAYSIZE(nr_versions))) {
@@ -420,9 +474,15 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     if (!nr_status.active_runtime.empty())
         ImGui::Text("Loaded NR: %s | Model: %u x %u", nr_status.active_runtime.c_str(), nr_status.width,
                     nr_status.height);
+    if(nr_status.presr_storage_bytes) ImGui::Text("PreSR private images: %.1f MiB",double(nr_status.presr_storage_bytes)/(1024*1024));
     if (nr_status.failed && ImGui::Button("Retry NR"))
         native_nr::retry();
     changed |= nr_controls(settings.nr);
+    if(settings.nr.bottleneck_interval>1) {
+        ImGui::Text("NR bottlenecks: %llu computed, %llu reused",nr_status.bottleneck_computed,nr_status.bottleneck_reused);
+        if(nr_status.reuse_disabled) ImGui::TextWrapped("Reuse stopped after an unexpected kernel sequence; restart required.");
+        else if(!nr_status.bottleneck_computed) ImGui::TextWrapped("Waiting for a verified bottleneck; unsupported models keep full computation.");
+    }
     if (ImGui::TreeNode("Saved NR profiles")) {
         static int slot = 0;
         static std::string message;
@@ -475,10 +535,21 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         save_message = "Changes requested. Save settings to keep them.";
     }
     tooltip("Use the active game depth region automatically. Existing manual depth transforms are retained.");
+    if(ImGui::Checkbox("Automatic RTGI DLSS scale",&depth_settings.reshade.automatic_rtgi_scale)) {
+        request_settings(depth_settings);
+        save_message="Changes requested. Save settings to keep them.";
+    }
+    tooltip("Synchronizes RTGI and shared guides to the measured fixed DLSS ratio. Quality changes reload effects once. Native DRS uses a stable output-sized RTGI grid with automatic depth, avoiding per-frame recompilation.");
+    if (ImGui::Checkbox("Native guides for RTGI", &depth_settings.reshade.native_guides)) {
+        if(depth_settings.reshade.native_guides) depth_settings.reshade.automatic_depth=true;
+        request_settings(depth_settings);
+        save_message = "Changes requested. Save settings to keep them.";
+    }
+    tooltip("Requires native game DLSS. Enable XIVRender_Guides before RTGI in ReShade, replacing Launchpad. Supplies native motion and reconstructed surface guides without editing other shaders.");
     ImGui::Separator();
-    staged_features();
     if (ImGui::CollapsingHeader("Diagnostics")) {
-        ImGui::TextWrapped("FG recording: %s", fg::diagnostics::path().c_str());
+        ImGui::TextWrapped("%s",preview::effects::status().c_str());
+        ImGui::TextWrapped("FG recording: %s", fg::diagnostics::enabled() ? fg::diagnostics::path().c_str() : "Disabled");
         if (fg::diagnostics::error())
             ImGui::Text("FG log write error: %u", fg::diagnostics::error());
         ImGui::Text("State: %s", status.phase.c_str());
@@ -504,6 +575,13 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         if (!status.signatures.empty())
             ImGui::TextWrapped("%s", status.signatures.c_str());
     }
+    ImGui::Separator();
+    auto logging_settings = settings_snapshot();
+    if (ImGui::Checkbox("Enable logging", &logging_settings.logging)) {
+        request_settings(logging_settings);
+        save_message = "Changes requested. Save settings to keep them.";
+    }
+    tooltip("Write XIVRender.log and detailed frame-generation logs. Takes effect immediately; use Save settings to remember this choice. ReShade and other components manage their own logs.");
 }
 
 } // namespace xivrender

@@ -1,17 +1,90 @@
+#include "xivrender/output_limit.hpp"
+#include "xivrender/enabler_camera.hpp"
 #include "xivrender/fg_policy.hpp"
+#include "xivrender/fg_compatibility.hpp"
 #include "xivrender/fg_frame_tokens.hpp"
 #include "xivrender/fg_present_count.hpp"
 #include "xivrender/pointer_lease.hpp"
+#include "xivrender/enabler_pacing.hpp"
 #include <cassert>
 #include <iostream>
+#include <future>
+#include <thread>
 int main() {
+    assert(xivrender::fg::vrr_output_cap(144)>=138&&xivrender::fg::vrr_output_cap(144)<139);
+    assert(xivrender::fg::vrr_output_cap(59.94f)<59);
+    assert(xivrender::fg::vrr_output_cap(0)==0);
+    {
+        using namespace std::chrono;
+        xivrender::fg::OutputLimit limit;
+        limit.configure(90);
+        limit.wait(6);
+        const auto start=steady_clock::now();
+        limit.wait(6);
+        assert(steady_clock::now()-start>=milliseconds(65));
+        // A setting change must wake a 200 ms 6X/30 FPS wait immediately,
+        // instead of holding a backend lease through its old deadline.
+        limit.configure(30);limit.wait(6);
+        auto pending=std::async(std::launch::async,[&]{limit.wait(6);});
+        std::this_thread::sleep_for(milliseconds(10));
+        limit.configure(0);
+        assert(pending.wait_for(milliseconds(100))==std::future_status::ready);
+        pending.get();
+        limit.configure(120);limit.wait(2);
+        const auto resumed=steady_clock::now();limit.wait(2);
+        assert(steady_clock::now()-resumed>=milliseconds(16));
+        // Updating a GPU estimate must not erase the preceding Present and
+        // allow an immediate extra frame through the common output clock.
+        limit.configure(90);limit.wait(1);
+        const auto adjusted=steady_clock::now();
+        limit.configure(60,true);limit.wait(1);
+        assert(steady_clock::now()-adjusted>=milliseconds(16));
+    }
+    {
+        using namespace DirectX;
+        xivrender::fg::EnablerCameraHistory history;
+        XMFLOAT4X4 v{},p{};std::array<float,16> view{},projection{};
+        XMStoreFloat4x4(&v,XMMatrixIdentity());XMStoreFloat4x4(&p,XMMatrixPerspectiveFovRH(1.f,16.f/9,.1f,1000.f));
+        std::memcpy(view.data(),&v,64);std::memcpy(projection.data(),&p,64);
+        assert(history.prepare(view,projection,false));history.commit();
+        const auto old_clip=XMVector4Transform(XMVectorSet(1,2,-10,1),XMLoadFloat4x4(&p));
+        v._41=.25f;std::memcpy(view.data(),&v,64);
+        assert(history.prepare(view,projection,false));
+        const auto clip=XMVector4Transform(XMVectorSet(1,2,-10,1),XMMatrixMultiply(XMLoadFloat4x4(&v),XMLoadFloat4x4(&p)));
+        const auto restored=XMVector4Transform(clip,XMLoadFloat4x4(&history.clip_to_previous));
+        assert(XMVector4NearEqual(old_clip,restored,XMVectorReplicate(.0001f)));
+        assert(history.prepare(view,projection,true));assert(history.clip_to_previous._41==0);
+        projection.fill(0);assert(!history.prepare(view,projection,false));
+        std::memcpy(projection.data(),&p,64);assert(history.prepare(view,projection,false));
+        assert(history.clip_to_previous._41==0);
+    }
+
     using namespace xivrender;
     using namespace xivrender::fg;
+    EnablerCadence cadence;
+    for(unsigned i=0;i<16;++i)cadence.update(i%2?22:18,i==0);
+    assert(std::abs(cadence.update(18,false)-20)<.01);
+    assert(cadence.update(80,false)<21);
+    const auto beforePause=cadence.update(20,false);
+    assert(cadence.update(1500,false)==beforePause);
+    for(unsigned i=0;i<8;++i)cadence.update(40,false);
+    assert(cadence.update(40,false)==40);
+    assert(cadence.update(83,true)==40);
+    assert(cadence.update(28,false)==28); // GPU-ready period, no CPU wait subtraction
+    assert(cadence.update(57,true)==28);
+    assert(cadence.update(83,true)==28);
+    assert(cadence.update(15,false)==15);
+    for (const auto architecture : {std::pair{7,5}, {8,6}, {8,9}, {12,0}, {8,0}, {0,0}}) {
+        const auto [major, minor] = architecture;
+        assert(requires_sm_compatibility(major, minor) == (architecture == std::pair{7,5} || architecture == std::pair{8,6}));
+        assert(requires_ada_unlock(major, minor) == (architecture == std::pair{8,9}));
+        assert(!(requires_sm_compatibility(major, minor) && requires_ada_unlock(major, minor)));
+    }
     assert(presentation_flags(FrameGeneration::XeFG, 0, 0, true) == DXGI_PRESENT_ALLOW_TEARING);
     assert(presentation_flags(FrameGeneration::XeFG, 1, DXGI_PRESENT_ALLOW_TEARING, true) == 0);
     assert(presentation_flags(FrameGeneration::XeFG, 0, 0, false) == 0);
     for (auto provider : {FrameGeneration::DlssG, FrameGeneration::FsrFG, FrameGeneration::Off})
-        assert(presentation_flags(provider, 0, DXGI_PRESENT_DO_NOT_WAIT, true) == 0);
+        assert(presentation_flags(provider, 0, DXGI_PRESENT_DO_NOT_WAIT, true) == DXGI_PRESENT_ALLOW_TEARING);
     FrameGenerationSettings latency;
     for (const auto provider : {FrameGeneration::Off, FrameGeneration::DlssG, FrameGeneration::XeFG, FrameGeneration::FsrFG}) {
         latency.backend = provider;
@@ -37,7 +110,9 @@ int main() {
     assert(!supported_format(FrameGeneration::DlssG, DXGI_FORMAT_R16G16B16A16_FLOAT, true));
     assert(supported_format(FrameGeneration::FsrFG, DXGI_FORMAT_R16G16B16A16_FLOAT, true));
     assert(maximum_factor(FrameGeneration::FsrFG, 6, false) == 2);
-    assert(maximum_factor(FrameGeneration::FsrFG, 5, false, true) == 4);
+    assert(maximum_factor(FrameGeneration::FsrFG, 6, false, true) == 6);
+    assert(maximum_factor(FrameGeneration::FsrFG, 4, false, true) == 4);
+    assert(maximum_factor(FrameGeneration::FsrFG, 5, false, true) == 5);
     assert(maximum_factor(FrameGeneration::FsrFG, 2, false, true) == 2);
     assert(maximum_factor(FrameGeneration::DlssG, 2, false) == 2);
     assert(maximum_factor(FrameGeneration::DlssG, 9, false) == 6);

@@ -1,7 +1,11 @@
+#include "xivrender/output_limit.hpp"
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/fg_compatibility.hpp"
+#include "xivrender/rest_phase.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/hdr_composition.hpp"
+#include "xivrender/hdr.hpp"
+#include "xivrender/hdr_ui.hpp"
 #include "xivrender/fg_backend.hpp"
 #include "xivrender/fg_policy.hpp"
 #include "xivrender/fg_cohort.hpp"
@@ -45,9 +49,10 @@ void register_timing_provider() {
     });
 }
 bool trace_enabled() {
-    return TraceLoggingProviderEnabled(timing_provider, 5, 0);
+    return diagnostics::enabled() && TraceLoggingProviderEnabled(timing_provider, 5, 0);
 }
 void trace_stage(TraceStage stage, std::uint64_t frame, std::uint64_t source = 0, std::uint64_t detail = 0) {
+    if (!diagnostics::enabled()) return;
     TraceLoggingWrite(timing_provider, "Stage", TraceLoggingLevel(5),
                       TraceLoggingUInt32(static_cast<unsigned>(stage), "Stage"),
                       TraceLoggingUInt64(frame, "Frame"), TraceLoggingUInt64(source, "Source"),
@@ -57,6 +62,8 @@ struct Global {
     std::recursive_mutex presentation_mutex;
     std::mutex mutex, engine_mutex;
     Settings settings;
+    OutputLimit output_limit;
+    HWND window=nullptr;
     FrameGenerationSettings startup;
     std::filesystem::path root;
     bool output = false;
@@ -71,6 +78,7 @@ struct Global {
     struct Sink {
         virtual void capture_frame(const nr::FrameInput &) = 0;
         virtual void effects(ID3D11Texture2D *) = 0;
+        virtual void rest_capture(ID3D11Texture2D *, std::uint64_t) = 0;
         virtual bool retire_source(const void *, std::string &) = 0;
     };
     Sink *sink = nullptr;
@@ -132,13 +140,13 @@ struct Shared {
 constexpr char shader[] = XIVRENDER_HDR_COMPOSITION_HLSL R"(
 cbuffer Constants:register(b0){uint2 OutputSize;uint2 RenderSize;uint2 DepthOrigin;uint2 MotionOrigin;uint2 MotionSize;uint2 ColorOrigin;float2 MotionScale;float2 Jitter;float2 PrevJitter;uint MotionJittered;uint Mode;uint LinearInput;uint OutputMode;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint HasEffects;uint PreserveEffects;};
 Texture2D<float4> Colour:register(t0);Texture2D<float> Depth:register(t1);Texture2D<float2> Motion:register(t2);Texture2D<float4> Before:register(t3);Texture2D<float4> After:register(t4);
-RWTexture2D<float> OutDepth:register(u0);RWTexture2D<float2> OutMotion:register(u1);RWTexture2D<float4> Hudless:register(u2);RWTexture2D<float4> Final:register(u3);
+RWTexture2D<float> OutDepth:register(u0);RWTexture2D<float2> OutMotion:register(u1);RWTexture2D<float4> Hudless:register(u2);RWTexture2D<float4> Final:register(u3);RWTexture2D<float> UICoverage:register(u4);
 float3 decode(float3 x){x=max(x,0);return float3(x.r<=.04045?x.r/12.92:pow((x.r+.055)/1.055,2.4),x.g<=.04045?x.g/12.92:pow((x.g+.055)/1.055,2.4),x.b<=.04045?x.b/12.92:pow((x.b+.055)/1.055,2.4));}
 float3 encode(float3 x){x=max(x,0);return float3(x.r<=.0031308?12.92*x.r:1.055*pow(x.r,1/2.4)-.055,x.g<=.0031308?12.92*x.g:1.055*pow(x.g,1/2.4)-.055,x.b<=.0031308?12.92*x.b:1.055*pow(x.b,1/2.4)-.055);}
 float3 pq(float3 n){float3 p=pow(max(n,0)/10000,2610.0/16384);return pow((3424.0/4096+(2413.0/128)*p)/(1+(2392.0/128)*p),2523.0/32);}
 [numthreads(8,8,1)]void Main(uint3 p:SV_DispatchThreadID){
  if(Mode==0){if(any(p.xy>=RenderSize))return;float d=Depth.Load(int3(DepthOrigin+p.xy,0));float2 uv=(p.xy+.5)/RenderSize;uint2 mp=min(uint2(uv*MotionSize),MotionSize-1);float2 mv=Motion.Load(int3(MotionOrigin+mp,0))*MotionScale*RenderSize/OutputSize;if(MotionJittered)mv-=PrevJitter-Jitter;OutDepth[p.xy]=isfinite(d)?d:0;OutMotion[p.xy]=all(isfinite(mv))?mv:0;return;}
- if(any(p.xy>=OutputSize))return;if(Mode==2){Final[p.xy]=After.Load(int3(p.xy,0));return;}float4 sample=Colour.Load(int3(ColorOrigin+p.xy,0));float3 rgb=LinearInput?sample.rgb:decode(sample.rgb);
+ if(any(p.xy>=OutputSize))return;if(Mode==3||Mode==4){float transmittance=saturate(Depth.Load(int3(p.xy,0)));UICoverage[p.xy]=Mode==4?1-transmittance:transmittance;if(transmittance>=1)Hudless[p.xy]=Colour.Load(int3(p.xy,0));return;}if(Mode==2){Final[p.xy]=After.Load(int3(p.xy,0));return;}float4 sample=Colour.Load(int3(ColorOrigin+p.xy,0));float3 rgb=LinearInput?sample.rgb:decode(sample.rgb);
  float3 gain=1,b=0,a=0;if(HasEffects){b=decode(saturate(Before.Load(int3(p.xy,0)).rgb));a=decode(saturate(After.Load(int3(p.xy,0)).rgb));gain=b>1e-5?clamp(a/max(b,1e-5),0,8):0;}
  if(OutputMode){rgb=max(hdr_compose(a,rgb,b,1,b,HasEffects&&PreserveEffects,Paper,Peak),0);float y=dot(rgb,float3(.2126,.7152,.0722));if(y>0&&Contrast!=1)rgb*=pow(max(y/Paper,1e-6),Contrast-1);y=dot(rgb,float3(.2126,.7152,.0722));float high=max(rgb.r,max(rgb.g,rgb.b)),low=min(rgb.r,min(rgb.g,rgb.b));float amount=Saturation*(1+Vibrance*(1-saturate((high-low)/max(high,1e-6))));rgb=max(y+(rgb-y)*amount,0)+Black;high=max(rgb.r,max(rgb.g,rgb.b));if(high>Peak)rgb*=Peak/high;if(OutputMode==1){float3 wide=float3(dot(rgb,float3(.627404,.329282,.043314)),dot(rgb,float3(.069097,.919540,.011362)),dot(rgb,float3(.016391,.088013,.895595)));rgb=pq(wide);}else rgb/=80;
  }else rgb=saturate(encode(rgb*gain));Hudless[p.xy]=float4(rgb,1);
@@ -191,7 +199,7 @@ struct Presenter::Impl final : Global::Sink {
     std::shared_ptr<Backend> backend;
     Shared final;
     struct InputSet {
-        Shared hudless, depth, motion;
+        Shared hudless, depth, motion, ui_coverage;
         unsigned rw = 0, rh = 0;
         std::uint64_t done = 0;
         bool in_present = false;
@@ -199,6 +207,10 @@ struct Presenter::Impl final : Global::Sink {
     std::array<InputSet, 2> inputs;
     unsigned pending_input = 0;
     ComPtr<ID3D11Texture2D> scene, before;
+    ComPtr<ID3D11Texture2D> rest_scene, rest_before;
+    std::uint64_t rest_frame = 0;
+    bool have_rest = false;
+    unsigned colour_route = 0, logged_colour_route = ~0u;
     struct Slot {
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> commands;
@@ -214,6 +226,8 @@ struct Presenter::Impl final : Global::Sink {
     bool valid = false, reset = true, have_before = false, dead = false, colour_ready = false,
          retirement_unknown = false;
     Packet packet;
+    int processed_preset=-1;
+    bool preset_pending=false;
     std::uint64_t latency_frame = 0;
     std::uint64_t last_latency_present = 0;
     bool have_latency_capture = false;
@@ -359,12 +373,23 @@ struct Presenter::Impl final : Global::Sink {
     }
     bool retire_source(const void *source, std::string &error) override {
         if (!source || packet.source_feature != source) return true;
-        if (!retire(3000, error)) return false;
+        // Native DLSS owns none of the images tagged to the FG SDK: capture
+        // copied them into our retained private resources. Detach the source
+        // identity without stopping the presentation owner or flushing the
+        // game's immediate context from its feature-release thread. FFXIV
+        // calls release from the UI thread during renderer teardown; forcing
+        // a fresh D3D11 -> D3D12 drain there can block that teardown.
+        // The presentation lock excludes in-flight Present, while the context
+        // guard excludes native capture. Existing GPU retirement fences and
+        // both private input sets remain owned until reuse/output destruction.
+        (void)error;
+        cohort.invalidate();
         valid = false;
         packet.valid = false;
+        packet.source_feature = nullptr;
         reset = true;
         source_retired = provider == FrameGeneration::XeFG;
-        diagnostics::event("native_source.retired", packet.frame);
+        diagnostics::event("native_source.detached", packet.frame, double(submitted));
         return true;
     }
     bool close(std::string &error) {
@@ -374,6 +399,7 @@ struct Presenter::Impl final : Global::Sink {
         // old presentation resource alive while its SDK shuts down.
         slots = {};
         final = {}; inputs = {}; scene.Reset(); before.Reset();
+        rest_scene.Reset(); rest_before.Reset(); have_rest = false;
         state.Reset(); compute.Reset(); constants.Reset();
         swapchain.Reset();
         if (!backend->close(error)) {
@@ -393,6 +419,7 @@ struct Presenter::Impl final : Global::Sink {
         pending_input = 0;
         scene.Reset();
         before.Reset();
+        rest_scene.Reset(); rest_before.Reset(); have_rest = false;
         have_before = false;
         valid = false;
         reset = true;
@@ -457,17 +484,21 @@ struct Presenter::Impl final : Global::Sink {
         ID3D11UnorderedAccessView *uavs[]{retirement_unknown ? nullptr : input.depth.uav.Get(),
                                           retirement_unknown ? nullptr : input.motion.uav.Get(),
                                           retirement_unknown ? nullptr : input.hudless.uav.Get(),
-                                          final.uav.Get()};
+                                          mode==3 || mode==4 ? nullptr : final.uav.Get(),
+                                          mode==3 || mode==4 ? input.ui_coverage.uav.Get() : nullptr};
         context11->CSSetShader(compute.Get(), nullptr, 0);
         context11->CSSetConstantBuffers(0, 1, &cb);
         context11->CSSetShaderResources(0, 5, srvs);
-        context11->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
+        context11->CSSetUnorderedAccessViews(0, 5, uavs, nullptr);
         context11->Dispatch(((mode ? width : values.render[0]) + 7) / 8,
                             ((mode ? height : values.render[1]) + 7) / 8, 1);
         context11->ClearState();
         state_context->SwapDeviceContextState(prior.Get(), nullptr);
     }
     void capture_frame(const nr::FrameInput &f) override {
+        have_rest = false;
+        rest_frame = f.frame_id;
+        rest::begin(rest_frame);
         std::string error;
         valid = false;
         packet.valid = false;
@@ -676,7 +707,21 @@ struct Presenter::Impl final : Global::Sink {
         if (!error.empty())
             report(error);
     }
+    void rest_capture(ID3D11Texture2D *t, std::uint64_t frame) override {
+        if (!valid || !t || !frame || frame != rest_frame || have_rest || !have_before) return;
+        D3D11_TEXTURE2D_DESC desc{}; t->GetDesc(&desc);
+        ComPtr<ID3D11Device> owner; t->GetDevice(&owner);
+        owner = d3d11_identity::native_device(owner.Get());
+        if (owner.Get() != device11.Get() || desc.Width != width || desc.Height != height ||
+            desc.SampleDesc.Count != 1 || desc.ArraySize != 1) return;
+        std::string error;
+        have_rest = private_copy(t, rest_scene, width, height, 0, 0, error) &&
+            private_copy(before.Get(), rest_before, width, height, 0, 0, error);
+        if (have_rest) update([](Status &s) { ++s.rest_captures; });
+        else if (!error.empty()) report(error);
+    }
     bool prepare_colour(ID3D11Texture2D *sdr, std::string &error) {
+        colour_route = 0;
         if (!sdr) {
             error = "Missing SDR presentation image";
             return false;
@@ -696,18 +741,39 @@ struct Presenter::Impl final : Global::Sink {
         values.output[1] = height;
         settings.hdr = committed_output_settings(settings.hdr, format);
         if (valid) {
-            auto c = view(scene.Get()), b = view(before.Get());
-            const auto &h = settings.hdr;
-            values.output_mode = !h.enabled ? 0u : format == DXGI_FORMAT_R10G10B10A2_UNORM ? 1u : 2u;
-            values.paper = h.paper_white_nits;
-            values.peak = h.peak_nits;
-            values.contrast = h.contrast;
-            values.saturation = h.saturation;
-            values.vibrance = h.vibrance;
-            values.black = h.black_nits;
-            values.has_effects = have_before && b ? 1u : 0u;
-            values.preserve_effects = h.preserve_reshade_highlights ? 1u : 0u;
-            dispatch(1, c.Get(), nullptr, nullptr, b.Get(), a.Get());
+            const bool isolated = have_rest;
+            if (isolated && settings.hdr.enabled && !retirement_unknown && provider == FrameGeneration::FsrFG && creation.fsr_mfg) {
+                // Colour-difference HUD detection treats mismatched scene
+                // grading as UI and replaces generated motion with the real
+                // frame. Use exactly the real frame's HDR reconstruction,
+                // including its native SDR reference, on REST's clean scene.
+                if (!hdr::present(context11.Get(), rest_scene.Get(), inputs[pending_input].hudless.rtv.Get(),
+                                  width, height, format == DXGI_FORMAT_R10G10B10A2_UNORM,
+                                  rest_before.Get(), true)) {
+                    error = "FG HUDless HDR composition failed";
+                    return false;
+                }
+                colour_route = 2;
+            } else {
+                if (isolated && !settings.hdr.enabled) colour_route = 1;
+                auto c = view(isolated && !settings.hdr.enabled ? rest_scene.Get() : scene.Get());
+                auto b = view(isolated ? rest_before.Get() : before.Get());
+                auto effect_after = isolated ? view(rest_scene.Get()) : a;
+                const auto &h = settings.hdr;
+                values.output_mode = !h.enabled ? 0u : format == DXGI_FORMAT_R10G10B10A2_UNORM ? 1u : 2u;
+                values.paper = h.paper_white_nits;
+                values.peak = h.peak_nits;
+                values.contrast = h.contrast;
+                values.saturation = h.saturation;
+                values.vibrance = h.vibrance;
+                values.black = h.black_nits;
+                values.has_effects = have_before && b && !(isolated && !h.enabled) ? 1u : 0u;
+                values.preserve_effects = h.preserve_reshade_highlights ? 1u : 0u;
+                const auto native_linear = values.linear_input;
+                if (isolated && !h.enabled) values.linear_input = 0;
+                dispatch(1, c.Get(), nullptr, nullptr, b.Get(), effect_after.Get());
+                values.linear_input = native_linear;
+            }
         }
         if (!settings.hdr.enabled)
             dispatch(2, nullptr, nullptr, nullptr, nullptr, a.Get());
@@ -746,6 +812,25 @@ struct Presenter::Impl final : Global::Sink {
                            enabled ? 1 : 0, packet.reset ? 1 : 0);
         std::string error;
         auto &slot = slots[cursor++ % slots.size()];
+        if(processed_preset<0) {
+            processed_preset=int(backend->current_model_preset());
+            update([&](Status&s){s.applied_preset=backend->current_model_preset();});
+        }
+        if(preset_pending && backend->model_preset_confirmed()) {
+            preset_pending=false;
+            update([&](Status&s){s.applied_preset=backend->current_model_preset();s.preset_status="Preset read by NVIDIA; interpolation history reset";});
+        }
+        if(provider==FrameGeneration::DlssG && submitted && processed_preset!=int(cfg.model_preset)) {
+            processed_preset=int(cfg.model_preset);
+            if(!drain(3000,error)) { report_failure(error); return E_FAIL; }
+            const bool changed=backend->model_preset(cfg.model_preset,error);
+            preset_pending=changed;
+            update([&](Status&s) {
+                if(changed) { s.preset_status="Preset requested; waiting for NVIDIA feature creation"; }
+                else s.preset_status="Previous preset retained: "+error;
+            });
+            packet.reset=true; reset=true;
+        }
         if (!wait(slot.done, 1000, error)) {
             report(error);
             return DXGI_ERROR_WAS_STILL_DRAWING;
@@ -766,6 +851,29 @@ struct Presenter::Impl final : Global::Sink {
             values.black = h.black_nits;
             values.has_effects = 0;
             dispatch(1, c.Get(), nullptr, nullptr);
+        }
+        packet.ui_coverage = nullptr;
+        if (colour_ready && valid && !retirement_unknown && settings.hdr.enabled &&
+            ((provider == FrameGeneration::FsrFG && creation.fsr_mfg) || provider == FrameGeneration::DlssG)) {
+            // Even with REST, late scene effects or reconstruction rounding
+            // can differ from the finished frame. Enabler's colour-difference
+            // UI extraction then leaves real-frame fragments on moving objects.
+            // Exact native UI coverage proves which pixels are pure world:
+            // match those only, retaining clean reconstruction under any UI.
+            if (auto mask = hdr::ui::Mask(device11.Get(), width, height)) {
+                auto &coverage=inputs[pending_input].ui_coverage;
+                if(!coverage.image11 && !shared(coverage,width,height,DXGI_FORMAT_R8_UNORM,error)){
+                    report_failure(error);return E_FAIL;
+                }
+                dispatch(provider == FrameGeneration::DlssG ? 4u : 3u, final.srv.Get(), mask.Get(), nullptr);
+                packet.ui_coverage=coverage.image12.Get();
+                colour_route = have_rest ? 4 : 3;
+            }
+        }
+        if (valid && provider == FrameGeneration::FsrFG && creation.fsr_mfg && colour_route != logged_colour_route) {
+            diagnostics::event("enabler.colour_route", packet.frame, colour_route, settings.hdr.enabled ? 1 : 0,
+                               have_rest ? 1 : 0);
+            logged_colour_route = colour_route;
         }
         if (!ok(slot.allocator->Reset(), "FG allocator reset", error) ||
             !ok(slot.commands->Reset(slot.allocator.Get(), nullptr), "FG list reset", error)) {
@@ -803,10 +911,11 @@ struct Presenter::Impl final : Global::Sink {
         barrier(final.image12.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         packet.backbuffer = back.Get();
         packet.dynamic = cfg.dynamic && backend->native_dynamic_supported();
-        packet.target_fps = cfg.target_fps;
+        packet.max_output_fps = cfg.max_output_fps;
+        packet.target_fps = cfg.max_output_fps>0?std::min(cfg.target_fps,unsigned(cfg.max_output_fps)):cfg.target_fps;
         const auto factor = backend->maximum() <= 1 ? 1u
                             : packet.dynamic ? backend->maximum()
-                                             : dynamic.update(packet.milliseconds, cfg.target_fps,
+                                             : dynamic.update(packet.milliseconds, packet.target_fps,
                                                               backend->maximum(), cfg.dynamic, cfg.factor, GetTickCount64());
         if (!quarantined && !backend->prepare(slot.commands.Get(), packet, factor, enabled, error)) {
             backend->stop();
@@ -906,13 +1015,16 @@ struct Presenter::Impl final : Global::Sink {
             backend->marker(4, presenting_latency_frame);
         }
         BOOL exclusive = TRUE;
-        // All private provider chains are created with ALLOW_TEARING. Native
-        // DX11 flags do not describe this flip-model output. In XeFG's windowed
-        // unsynchronized mode, pass the matching flag so XeLL does not observe
-        // an unintended compositor-paced presentation mode.
-        const bool xefg_windowed = provider == FrameGeneration::XeFG && interval == 0 &&
+        // Native DX11 flags do not describe this private flip-model output.
+        // Apply VRR flags to every eligible provider, never exclusive or a
+        // swapchain that did not advertise tearing. Preserve VSync unless the
+        // user explicitly selected VRR presentation.
+        DXGI_SWAP_CHAIN_DESC actual_chain{};
+        const bool vrr_windowed = SUCCEEDED(swapchain->GetDesc(&actual_chain)) &&
+            (actual_chain.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) &&
             SUCCEEDED(swapchain->GetFullscreenState(&exclusive, nullptr)) && !exclusive;
-        const auto forwarded_flags = presentation_flags(provider, interval, flags, xefg_windowed);
+        if(cfg.vrr_presentation&&vrr_windowed)interval=0;
+        const auto forwarded_flags = presentation_flags(provider, interval, flags, vrr_windowed);
         const auto completed_at_entry = consumer->GetCompletedValue();
         const bool copy_ready_at_entry =
             completed_at_entry != std::numeric_limits<std::uint64_t>::max() && completed_at_entry >= copied;
@@ -1043,6 +1155,7 @@ void configure(const Settings &s, const std::filesystem::path &root, bool startu
     {
         std::lock_guard lock(g.mutex);
         g.settings = s;
+        g.output_limit.configure(s.fg.enabled&&s.fg.backend!=FrameGeneration::Off?s.fg.max_output_fps:0);
         g.output = presentation_requested(s.fg);
         if (!root.empty())
             g.root = root;
@@ -1086,6 +1199,7 @@ bool output_requested() {
     std::lock_guard lock(g.mutex);
     return g.output;
 }
+DisplayTiming display_timing(){auto &g=global();HWND window;{std::lock_guard lock(g.mutex);window=g.window;}return query_display_timing(window);}
 Status status() {
     auto &g = global();
     std::lock_guard lock(g.mutex);
@@ -1115,6 +1229,7 @@ void note_trace(TraceStage stage, std::uint64_t frame, std::uint64_t source, std
     trace_stage(stage, frame, source, detail);
 }
 void note_trace_text(const char *message) {
+    if (!diagnostics::enabled()) return;
     diagnostics::event("pacer", 0, 0, 0, 0, 0, message);
     TraceLoggingWrite(timing_provider, "Diagnostic", TraceLoggingLevel(5),
                       TraceLoggingString(message ? message : "", "Message"));
@@ -1194,6 +1309,10 @@ void camera(const Camera &c) {
 void simulation_begin() {
     LatencyCall call(0);
     trace_stage(TraceStage::SimulationTickEntry, call.id);
+    {auto &g=global();unsigned factor=1;bool native_limit=false;{std::lock_guard lock(g.mutex);factor=g.status.active?g.status.factor:1;
+     native_limit=g.status.active&&g.status.provider==FrameGeneration::DlssG;}
+     const auto began=TimingClock::now();if(!native_limit)g.output_limit.wait(factor);const auto ms=elapsed_ms(began);
+     if(ms>1)diagnostics::event("output_limit.wait",call.id,ms,factor);}
     // Sleep must never hold the render/Present lock: it may be waiting for the
     // preceding frame's render thread to submit work through capture().
     if (call.backend) {
@@ -1239,6 +1358,12 @@ void before_effects(ID3D11Texture2D *t) {
     std::lock_guard lock(g.engine_mutex);
     if (g.sink)
         g.sink->effects(t);
+}
+void rest_capture(ID3D11Texture2D *t, std::uint64_t frame) {
+    d3d11_work::Guard context_owner;
+    auto &g = global();
+    std::lock_guard lock(g.engine_mutex);
+    if (g.sink) g.sink->rest_capture(t, frame);
 }
 std::unique_lock<std::recursive_mutex> lock_native_source() {
     return std::unique_lock(global().presentation_mutex);
@@ -1497,6 +1622,7 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
     {
         std::lock_guard data(g.mutex);
         root = g.root;
+        g.window=window;
         next->displayed_before = g.status.displayed;
     }
     if (!supported_format(next->provider, format, cfg.hdr.enabled)) {
@@ -1559,6 +1685,8 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
         std::string compatibility;
         prepare_compatibility(adapter.Get(), root, compatibility);
         update([&](Status &s) { s.compatibility = compatibility; });
+        diagnostics::event("gpu.compatibility", 0, 0, 0, 0, 0, compatibility.c_str());
+        report("DLSS-G compatibility: " + compatibility);
         // Reflex remains useful when the optional compatibility module cannot
         // load. Let Streamline report its actual FG capability independently.
         streamline_ = make_backend(FrameGeneration::DlssG, root, cfg.fg.xefg_unlock, streamline_error_);

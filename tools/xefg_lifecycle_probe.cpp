@@ -14,6 +14,13 @@ void write_byte(unsigned char *at, unsigned char value) {
     FlushInstructionCache(GetCurrentProcess(), at, 1);
     require(VirtualProtect(at, 1, protection, &ignored) != FALSE, "Restore page protection");
 }
+DWORD WINAPI foreign_wait(HANDLE handle,DWORD timeout){return WaitForSingleObject(handle,timeout);}
+void write_pointer(void *volatile *at,void *value){
+    DWORD protection=0,ignored=0;
+    require(VirtualProtect(const_cast<void**>(at),sizeof(void*),PAGE_READWRITE,&protection)!=FALSE,"Test import protection");
+    InterlockedExchangePointer(at,value);
+    require(VirtualProtect(const_cast<void**>(at),sizeof(void*),protection,&ignored)!=FALSE,"Restore import protection");
+}
 }
 int wmain(int argc, wchar_t **argv) try {
     require(argc == 2, "Usage: xefg_lifecycle_probe full-path-to-libxess_fg.dll");
@@ -33,9 +40,13 @@ int wmain(int argc, wchar_t **argv) try {
                 pristine.push_back({offset, {base + offset, base + offset + sections[i].Misc.VirtualSize}});
             }
         require(!pristine.empty(), "No executable section to verify");
+        auto *wait_slot=reinterpret_cast<void *volatile *>(base+0x15d8178);
+        const auto original_wait=*wait_slot;
         std::string error;
         require(unlock_xefg(module, error), error);
         require(base[0x25c0] == 0xff && base[0x25c1] == 0x25, "Present hook not installed");
+        require(base[0xc4c0] == 0xff && base[0xc4c1] == 0x25, "Interpolation batch hook not installed");
+        require(*wait_slot!=original_wait,"Post-readiness pacing hook not installed");
         if (!cycle) {
             // A foreign edit must survive failed teardown. Restore the test's
             // byte afterwards, then verify the retry completes all restoration.
@@ -45,7 +56,22 @@ int wmain(int argc, wchar_t **argv) try {
                     "Teardown overwrote a hook it did not own");
             write_byte(base + 0x25c0, ours);
         }
+        if(cycle==1){
+            const auto ours=*wait_slot;
+            write_pointer(wait_slot,reinterpret_cast<void*>(&foreign_wait));
+            require(!restore_xefg(module,error)&&*wait_slot==reinterpret_cast<void*>(&foreign_wait),
+                    "Teardown overwrote a foreign wait-import hook");
+            write_pointer(wait_slot,ours);
+        }
+        if(cycle==2){
+            const auto ours=base[0xc4c0];
+            write_byte(base+0xc4c0,0xcc);
+            require(!restore_xefg(module,error)&&base[0xc4c0]==0xcc,
+                    "Teardown overwrote a foreign interpolation hook");
+            write_byte(base+0xc4c0,ours);
+        }
         require(restore_xefg(module, error), error);
+        require(*wait_slot==original_wait,"Wait import did not return to its original target");
         for (const auto &s : pristine)
             require(std::memcmp(base + s.offset, s.bytes.data(), s.bytes.size()) == 0,
                     "XeFG executable bytes did not return to their original state");

@@ -6,10 +6,48 @@
 #include <thread>
 #include <vector>
 #include <iostream>
+#include <atomic>
+#include <set>
 using namespace xivrender::fg;
 int main() {
     const auto directory = std::filesystem::temp_directory_path() /
                            (L"xivrender-diagnostics-" + std::to_wstring(GetCurrentProcessId()));
+    const auto optional = directory / L"optional";
+    diagnostics::set_enabled(false);
+    diagnostics::start(optional);
+    diagnostics::event("must_not_write");
+    diagnostics::flush();
+    assert(!diagnostics::enabled() && !std::filesystem::exists(optional));
+    std::atomic<bool> producing{true};
+    std::thread producer([&] {
+        while (producing) {
+            diagnostics::event("toggle.concurrent");
+            std::this_thread::yield();
+        }
+    });
+    std::set<std::string> sessions;
+    for (unsigned i = 0; i < 8; ++i) {
+        diagnostics::set_enabled(true);
+        diagnostics::event("before_disable", i);
+        const auto file = diagnostics::path();
+        assert(sessions.insert(file).second);
+        diagnostics::set_enabled(false);
+        const auto bytes = std::filesystem::file_size(file);
+        diagnostics::start(optional);
+        diagnostics::event("must_not_write");
+        diagnostics::flush();
+        assert(std::filesystem::file_size(file) == bytes);
+        std::ifstream input(file);
+        const std::string text((std::istreambuf_iterator<char>(input)), {});
+        assert(text.find("before_disable") != std::string::npos);
+        assert(text.find("session.end") != std::string::npos && text.find("logging disabled") != std::string::npos);
+        assert(text.find("must_not_write") == std::string::npos);
+    }
+    producing = false;
+    producer.join();
+    diagnostics::shutdown();
+    diagnostics::set_enabled(true);
+    std::cout << "PASS: disabled startup creates no logs; live toggles drain/close, reject writes and preserve prior sessions under concurrent logging\n";
     diagnostics::start(directory);
     diagnostics::context(2, 17);
     diagnostics::event("sdk.warning", 42, 1, 2, 3, 4, "warning \"quoted\"\nC:\\runtime");

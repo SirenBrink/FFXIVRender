@@ -1,11 +1,14 @@
 // Test executable only: observe the SDK's native output, never the desktop.
-// The window is deliberately never shown or activated. Readback is batched,
+// Hidden by default; --display-test opts into a temporary foreground window.
+// Readback is batched,
 // so this checks ordering without serializing every frame on the CPU.
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/hdr.hpp"
+#include "xivrender/fg_diagnostics.hpp"
 #include <MinHook.h>
 #include <DirectXMath.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -15,17 +18,20 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "gpu_cadence_gate.hpp"
 
 using Microsoft::WRL::ComPtr;
 namespace {
-constexpr unsigned foreground_origin = 32, foreground_step = 4, foreground_width = 16;
-constexpr double foreground_half_width = (foreground_width - 1) * .5;
+constexpr unsigned foreground_origin = 32;
+unsigned foreground_step = 4, foreground_width = 16;
+double foreground_half_width = (foreground_width - 1) * .5;
 constexpr double position_tolerance = .25;
 thread_local unsigned source_frame_hint = 0;
 std::atomic<unsigned> latest_source_frame{0};
@@ -101,6 +107,10 @@ struct Audit {
     std::mutex mutex;
     bool enabled = true;
     bool timing_only = false;
+    float limit=0;
+    bool uniform=false;
+    bool factor_cycle=false,gpu_vary=false;
+    unsigned initial_factor=0,gpu_period=0;
     std::string error;
     ComPtr<IDXGISwapChain4> chain;
     ComPtr<ID3D12CommandQueue> queue;
@@ -288,6 +298,71 @@ struct Audit {
                   << ", submitting-thread changes=" << changing_threads << '\n';
         timing_statistics("Native Present submission interval (after source10)", native_intervals);
         timing_statistics("Native Present CPU duration (after source10)", native_durations);
+        if(factor_cycle||gpu_vary){
+            std::array<double,3> phase_medians{};
+            for(unsigned phase=0;phase<3;++phase){
+                const auto start=phase*(submitted/3),end=(phase+1)*(submitted/3);
+                std::vector<double> intervals,present_cost;
+                for(size_t n=1;n<ordered.size();++n){
+                    const auto id=ordered[n]->source_hint;
+                    if(id>start+30&&id<end-3){
+                        intervals.push_back(qpc_ms(ordered[n]->entered-ordered[n-1]->entered));
+                        present_cost.push_back(qpc_ms(ordered[n]->returned-ordered[n]->entered));
+                    }
+                }
+                require(intervals.size()>60,"Insufficient settled transition samples");
+                std::sort(intervals.begin(),intervals.end());
+                const auto median=intervals[intervals.size()/2];
+                phase_medians[phase]=median;
+                std::sort(present_cost.begin(),present_cost.end());
+                const auto native_block=present_cost[present_cost.size()/2];
+                const auto multiplier=factor_cycle&&phase==1?2u:initial_factor;
+                const auto period=gpu_vary&&phase==1?28u:gpu_period;
+                // Native DXGI Present may itself block (including hidden
+                // test windows); a requested GPU delay cannot bypass that.
+                const auto expected=std::max({double(period)/multiplier,limit>0?1000.0/limit:0.0,native_block});
+                std::cout<<"Transition phase "<<phase<<": factor="<<multiplier<<", GPU period="<<period
+                         <<", native p50/p95="<<median<<"/"<<intervals[intervals.size()*95/100]
+                         <<", native Present blocking="<<native_block<<" ms\n";
+                require(median>expected*.8&&median<expected*1.2,"Cadence did not recover after factor/load transition");
+                require(intervals[intervals.size()*95/100]<median*1.6,"Transition leaves uneven native phase spacing");
+                require(intervals[intervals.size()/100]>median*.5,"Transition leaves bunched native frames");
+            }
+            if(gpu_vary)require(phase_medians[1]<phase_medians[0]*.85,"Output clock did not accelerate when load fell");
+            require(phase_medians[2]<phase_medians[0]*1.2,"Output clock remained slow after returning to original load/factor");
+            std::cout<<"PASS: native cadence recovered after both transitions\n";
+        }
+        if(uniform&&!factor_cycle&&!gpu_vary){
+            auto sorted=native_intervals;std::sort(sorted.begin(),sorted.end());
+            require(sorted.size()>100,"Insufficient cadence samples");
+            const auto median=sorted[sorted.size()/2];
+            require(sorted[sorted.size()*95/100]<median*1.6,"Native cadence still contains long inter-group gaps");
+            require(sorted[sorted.size()/100]>median*.5,"Native cadence still contains bunched frames");
+            const auto quarter=native_intervals.size()/4;double early=0,late=0;
+            for(size_t n=0;n<quarter;++n){early+=native_intervals[n];late+=native_intervals[native_intervals.size()-quarter+n];}
+            require(late<early*1.10,"Native cadence drifts slower during steady rendering");
+            std::cout<<"PASS: all native phase spacing and steady-run drift; last/first quarter="<<late/early<<"\n";
+            if(gpu_period==60){
+                double elapsed=0;for(auto ms:native_intervals)elapsed+=ms;
+                const auto fps=1000*native_intervals.size()/elapsed;
+                const auto expected=std::min(1000.0*initial_factor/gpu_period,limit>0?double(limit):1000.0);
+                require(fps>=expected*.85,"Steady pacing sacrifices too much producer throughput");
+                std::cout<<"PASS: GPU-limited throughput "<<fps<<" FPS >= "<<expected*.85<<"\n";
+            }
+        }
+        if(limit>0){double total=0;for(auto ms:native_intervals)total+=ms;const auto fps=1000*native_intervals.size()/total;
+            require(!native_intervals.empty()&&fps<=limit*1.03,"Actual output exceeds selected FPS cap");
+            auto spacing=native_intervals;std::sort(spacing.begin(),spacing.end());
+            const auto step=1000.0/limit;
+            const auto bursts=std::count_if(spacing.begin(),spacing.end(),[&](double ms){return ms<step*.5;});
+            // DLSS-G batches CPU submissions and schedules their display in
+            // the driver. Its individual intervals require a displayed-frame
+            // capture (PresentMon/FrameView), not this submission-only gate.
+            if(status.provider!=xivrender::FrameGeneration::DlssG)
+                require(bursts<=static_cast<std::ptrdiff_t>(spacing.size()/100),"Capped output still arrives in bursts");
+            if(status.provider!=xivrender::FrameGeneration::DlssG&&!factor_cycle&&!gpu_vary)
+                require(spacing[spacing.size()*95/100]<std::max(step,spacing[spacing.size()/2])*2,"Capped output has excessive spacing variation");
+            std::cout<<"PASS: measured native output "<<fps<<" FPS <= cap "<<limit<<"\n";}
         timing_statistics("Spacing between >=100ms native gaps", long_gap_spacing);
         timing_statistics("Source start interval (includes intentional16ms sleep)", source_intervals);
         timing_statistics("Source prepare CPU", preparation);
@@ -316,7 +391,7 @@ struct Audit {
         std::cout << "PASS: bounded timing audit completed without GPU audit copies. These are native "
                      "Present submissions/CPU timings, not scanout times or interpolation-quality proof. "
                      "Async source IDs are thread hints only; cold source1-10 is excluded from summaries. "
-                     "No target framerate or gap threshold is asserted.\n";
+                     "The selected output cap is checked when supplied; scanout timing is not measured.\n";
     }
     bool stop_and_wait() {
         {
@@ -352,6 +427,7 @@ struct Audit {
         unsigned motion_advances = 0;
         double minimum_advance = std::numeric_limits<double>::infinity(), maximum_advance = 0;
         double previous_centroid = -1;
+        double excess_mass=0, partial_pixels=0;unsigned quality_samples=0;
         std::vector<double> centroid_positions;
         std::vector<bool> seen(submitted + 1);
         for (auto &sample : samples) {
@@ -378,10 +454,11 @@ struct Audit {
                 if (difference > 0)
                     code |= 1u << bit;
             }
-            double weight = 0, centroid = 0;
+            double weight = 0, centroid = 0;unsigned partial=0;
             for (unsigned x = 0; x < sample->width; ++x) {
                 const auto pixel = rgb(x, 1);
                 const auto value = std::max(0, int(pixel[1]) - 40);
+                if(value>3&&value<187)++partial;
                 weight += value;
                 centroid += double(x) * value;
             }
@@ -405,6 +482,7 @@ struct Audit {
             }
             if (weight > 100) {
                 ++motion_samples;
+                if(observations>20){excess_mass+=std::abs(weight-190.*foreground_width);partial_pixels+=partial;++quality_samples;}
                 centroid /= weight;
                 centroid_positions.push_back(centroid);
                 const double frame_position =
@@ -437,6 +515,19 @@ struct Audit {
             }
         }
         auto distinct_positions = centroid_positions;
+        if(foreground_step==16){
+            std::ofstream report("build/motion-"+std::to_string(backend)+"-"+std::to_string(initial_factor)+".csv");
+            report<<"ordinal,source_position,expected_position,error\n";
+            std::vector<double> errors(initial_factor),squared(initial_factor);std::vector<unsigned> counts(initial_factor);
+            for(size_t n=2;n<centroid_positions.size();++n){
+                const auto position=(centroid_positions[n]-foreground_origin-foreground_half_width)/foreground_step;
+                const auto expected=2.+double(n-1)/initial_factor;
+                const auto phase=(n-2)%initial_factor;
+                report<<n<<','<<position<<','<<expected<<','<<position-expected<<'\n';
+                if(n>initial_factor*10){errors[phase]+=position-expected;squared[phase]+=(position-expected)*(position-expected);++counts[phase];}
+            }
+            for(unsigned i=0;i<initial_factor;++i)if(counts[i])std::cout<<"Motion phase "<<i<<" mean/RMS source-frame position error="<<errors[i]/counts[i]<<'/'<<std::sqrt(squared[i]/counts[i])<<'\n';
+        }
         std::sort(distinct_positions.begin(), distinct_positions.end());
         unsigned distinct = 0;
         double cluster_start = -1;
@@ -461,6 +552,7 @@ struct Audit {
                   << ", forward advances=" << motion_advances
                   << ", min/max forward step=" << (motion_advances ? minimum_advance : 0) << "/"
                   << maximum_advance << '\n';
+        std::cout << "Foreground quality: mean area error=" << excess_mass/std::max(quality_samples,1u) << ", partial pixels=" << partial_pixels/std::max(quality_samples,1u) << "\n";
         std::cout << "First foreground centroids:";
         for (std::size_t index = 0; index < std::min<std::size_t>(16, centroid_positions.size()); ++index)
             std::cout << " " << centroid_positions[index];
@@ -478,8 +570,8 @@ struct Audit {
         require(!regressions && !motion_regressions, "Actual native output reverted to an older frame");
         require(!status.failures, "The provider reported a frame-generation failure");
         if (backend == unsigned(xivrender::FrameGeneration::DlssG)) {
-            std::cout << "DLSS-G is intentionally unfocused: this proves native real-output sequence only, "
-                         "not visible interpolation or generated-frame throughput.\n";
+            std::cout << "DLSS-G output rows advance; this readback test alone does not establish "
+                         "displayed cadence or visible interpolation quality.\n";
         } else {
             require(status.displayed > status.real_frames + 3,
                     "No sustained SDK-generated frames; output ordering alone is insufficient");
@@ -581,7 +673,7 @@ void Audit::attach(IUnknown *creating_device, IDXGISwapChain *created) {
             install_hook(present1_address, reinterpret_cast<void *>(intercepted_present1),
                          reinterpret_cast<void **>(&native_present1), "Native Present1");
         }
-        std::cout << "Captured native D3D12 chain and creating queue for the hidden probe HWND\n";
+        std::cout << "Captured native D3D12 chain and creating queue for the probe HWND\n";
     } catch (const std::exception &failure) {
         std::lock_guard lock(mutex);
         error = failure.what();
@@ -620,7 +712,17 @@ struct Hooks {
         MH_Uninitialize();
     }
 };
+bool test_cancelled=false;
+void pump_test_window(){
+    MSG message{};
+    while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){
+        if(message.message==WM_QUIT)test_cancelled=true;
+        TranslateMessage(&message);DispatchMessageW(&message);
+    }
+    require(!test_cancelled,"Frame presentation test was cancelled");
+}
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if(message==WM_CLOSE){test_cancelled=true;return 0;}
     return DefWindowProcW(window, message, wparam, lparam);
 }
 ComPtr<ID3D11Texture2D> texture(ID3D11Device *device, unsigned width, unsigned height, DXGI_FORMAT format) {
@@ -649,18 +751,35 @@ int wmain(int argc, wchar_t **argv) {
         const unsigned frames = argc > 4 ? unsigned(_wtoi(argv[4])) : 120;
         const unsigned width = argc > 5 ? unsigned(_wtoi(argv[5])) : 1280;
         const unsigned height = argc > 6 ? unsigned(_wtoi(argv[6])) : 720;
-        bool dynamic = false, timing_only = false;
+        bool dynamic = false, timing_only = false, enabler = false, camera_pan = false;
+        float limit=0;
+        bool gpu_cadence=false,uniform=false,factor_cycle=false,gpu_vary=false,record_timing=false;
+        unsigned gpu_period=28;
+        bool display_test=false;
         for (int index = 7; index < argc; ++index) {
             const std::wstring_view flag(argv[index]);
-            require(flag == L"--dynamic" || flag == L"--timing-only", "Unknown sequence probe option");
+            if(flag==L"--display-test"){display_test=true;continue;}
+            if(flag==L"--fast-motion"){foreground_step=16;foreground_width=96;foreground_half_width=47.5;continue;}
+            if(flag==L"--gpu-cadence"){gpu_cadence=true;continue;}
+            if(flag==L"--cadence-check"){uniform=true;continue;}
+            if(flag==L"--record-timing"){record_timing=true;continue;}
+            if(flag==L"--factor-cycle"){factor_cycle=true;continue;}
+            if(flag==L"--gpu-vary"){gpu_vary=true;continue;}
+            if(flag.starts_with(L"--gpu-period=")){gpu_cadence=true;gpu_period=std::clamp(unsigned(std::stoul(std::wstring(flag.substr(13)))),1u,100u);continue;}
+            if(flag.starts_with(L"--limit=")){limit=std::stof(std::wstring(flag.substr(8)));continue;}
+            require(flag == L"--dynamic" || flag == L"--timing-only" || flag == L"--enabler" || flag == L"--camera-pan", "Unknown sequence probe option");
+            camera_pan |= flag == L"--camera-pan";
+            enabler |= flag == L"--enabler";
             dynamic |= flag == L"--dynamic";
             timing_only |= flag == L"--timing-only";
         }
         require(backend >= 1 && backend <= 3 && factor >= 2 && factor <= 6,
                 "Invalid provider or requested FG multiplier");
-        require(backend != 3 || factor == 2, "FSR FG currently supports 2X only");
-        require(frames >= 30 && frames <= (timing_only ? 3600u : 240u) && width >= 640 && width <= 1920 &&
-                    height >= 360 && height <= 1080 &&
+        require(backend != 3 || factor == 2 || enabler, "FSR FG currently supports 2X only");
+        require(!(factor_cycle||gpu_vary)||(timing_only&&gpu_cadence&&frames>=240&&factor==6&&backend==2),
+                "Transition audit requires Xe6, GPU cadence and at least 240 timing-only frames");
+        require(frames >= 30 && frames <= (timing_only ? 3600u : 240u) && width >= 640 && width <= (timing_only ? 3840u : 1920u) &&
+                    height >= 360 && height <= (timing_only ? 2160u : 1080u) &&
                     (timing_only || foreground_origin + foreground_step * frames + foreground_width < width),
                 "Invalid sequence dimensions/count; the foreground stripe must remain onscreen");
         WNDCLASSW wc{};
@@ -669,20 +788,34 @@ int wmain(int argc, wchar_t **argv) {
         wc.lpszClassName = L"XIVRender hidden native output sequence audit";
         RegisterClassW(&wc);
         window =
-            CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, wc.lpszClassName, WS_POPUP,
-                            -32000, -32000, int(width), int(height), nullptr, nullptr, wc.hInstance, nullptr);
+            CreateWindowExW(display_test ? WS_EX_TOOLWINDOW : WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"XIVRender frame presentation test", WS_POPUP,
+                            display_test ? 0 : -32000, display_test ? 0 : -32000, int(width), int(height), nullptr, nullptr, wc.hInstance, nullptr);
         require(window != nullptr, "Hidden sequence probe window creation failed");
-        require(!IsWindowVisible(window), "The sequence probe must never show its window");
+        if(display_test){ShowWindow(window,SW_SHOWNORMAL);ShowWindow(window,SW_SHOW);SetForegroundWindow(window);
+            const auto foreground_thread=GetWindowThreadProcessId(GetForegroundWindow(),nullptr);
+            const auto current_thread=GetCurrentThreadId();
+            if(GetForegroundWindow()!=window&&foreground_thread&&foreground_thread!=current_thread&&
+               AttachThreadInput(current_thread,foreground_thread,TRUE)){
+                BringWindowToTop(window);SetForegroundWindow(window);
+                AttachThreadInput(current_thread,foreground_thread,FALSE);
+            }
+            std::cout<<"Display window visible="<<IsWindowVisible(window)<<", foreground="<<(GetForegroundWindow()==window)<<", foreground HWND="<<GetForegroundWindow()<<"\n";
+            require(GetForegroundWindow()==window,"Display comparison requires the test window in foreground");}
+        else require(!IsWindowVisible(window), "Hidden sequence probe unexpectedly visible");
         ComPtr<ID3D11Device> device;
         ComPtr<ID3D11DeviceContext> context;
         checked(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
                                   D3D11_SDK_VERSION, &device, nullptr, &context),
                 "Sequence probe D3D11 device");
+        std::unique_ptr<GpuCadenceGate> gpu_gate;
+        if(gpu_cadence)gpu_gate=std::make_unique<GpuCadenceGate>(device.Get(),context.Get(),gpu_period);
         ComPtr<IDXGIFactory2> factory;
         checked(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Sequence probe DXGI factory");
         Audit observer;
         observer.window = window;
-        observer.timing_only = timing_only;
+        observer.timing_only = timing_only;observer.limit=limit;observer.uniform=uniform;
+        observer.factor_cycle=factor_cycle;observer.gpu_vary=gpu_vary;
+        observer.initial_factor=factor;observer.gpu_period=gpu_period;
         observer.sample_limit = timing_only ? frames * 6 + 64 : Audit::maximum_samples;
         if (timing_only) {
             observer.samples.reserve(observer.sample_limit);
@@ -693,9 +826,15 @@ int wmain(int argc, wchar_t **argv) {
         audit = &observer;
         Hooks hooks(factory.Get());
         xivrender::Settings settings;
+        if(record_timing){
+            xivrender::fg::diagnostics::start(std::filesystem::current_path()/L"build/xefg-sequence-logs");
+            std::cout<<"Recording: "<<xivrender::fg::diagnostics::path()<<std::endl;
+        }
         settings.fg.enabled = true;
         settings.fg.backend = static_cast<xivrender::FrameGeneration>(backend);
         settings.fg.factor = factor;
+        settings.fg.max_output_fps=limit;settings.fg.vrr_presentation=limit>0;
+        settings.fg.fsr_mfg = enabler;
         settings.fg.dynamic = dynamic;
         settings.fg.target_fps = 138;
         settings.hdr.enabled = false;
@@ -753,7 +892,20 @@ int wmain(int argc, wchar_t **argv) {
             std::memcpy(camera.view.data(), &view, sizeof(view));
             std::memcpy(camera.projection.data(), &projection, sizeof(projection));
             unsigned previous_position = foreground_origin;
+            unsigned unfocused_frames=0;
             for (unsigned frame = 1; frame <= frames; ++frame) {
+                // Foreground timing runs must keep Windows' message queue
+                // responsive; a ghost window invalidates display-mode data.
+                pump_test_window();
+                if(display_test&&GetForegroundWindow()!=window)++unfocused_frames;
+                if((factor_cycle||gpu_vary)&&(frame==frames/3+1||frame==2*(frames/3)+1)){
+                    const bool middle=frame==frames/3+1;
+                    if(gpu_vary)gpu_gate->set_period(middle?28:gpu_period);
+                    if(factor_cycle){
+                        settings.fg.factor=middle?2:factor;
+                        xivrender::fg::configure(settings,std::filesystem::absolute(argv[1]),true);
+                    }
+                }
                 SourceTiming timing;
                 if (timing_only) {
                     timing.frame = frame;
@@ -762,6 +914,7 @@ int wmain(int argc, wchar_t **argv) {
                     latest_source_frame = frame;
                 }
                 require(output.synchronize(error), error);
+                if(gpu_gate)gpu_gate->enqueue();
                 unsigned position = foreground_origin + foreground_step * frame;
                 if (timing_only) {
                     // Long timing runs smoothly reverse direction at the edge;
@@ -772,6 +925,16 @@ int wmain(int argc, wchar_t **argv) {
                         foreground_origin + foreground_step * (phase <= travel ? phase : 2 * travel - phase);
                 }
                 std::fill(pixels.begin(), pixels.end(), std::array<unsigned char, 4>{13, 13, 13, 255});
+                if(camera_pan){
+                    // Camera translates left by two background pixels per real
+                    // frame. At foreground depth that contributes -8px; the
+                    // independent object contributes +12px, leaving +4px net.
+                    view._41=-2.f*frame/(projection._11*float(width));
+                    std::memcpy(camera.view.data(),&view,sizeof(view));
+                    for(unsigned y=24;y<height;++y)for(unsigned x=0;x<width;++x)
+                        pixels[std::size_t(y)*width+x]=((x+2*frame)/16+y/16)%2?
+                            std::array<unsigned char,4>{130,24,80,255}:std::array<unsigned char,4>{13,13,13,255};
+                }
                 for (unsigned y = 24; y < height; ++y)
                     std::fill_n(pixels.data() + std::size_t(y) * width + position, foreground_width,
                                 std::array<unsigned char, 4>{40, 230, 40, 255});
@@ -784,9 +947,9 @@ int wmain(int argc, wchar_t **argv) {
                             output_x >= float(position) && output_x < float(position + foreground_width);
                         depths[std::size_t(depth_y + y) * padded_width + depth_x + x] =
                             foreground ? .8f : .2f;
-                        if (foreground && frame > 1)
+                        if (frame > 1)
                             vectors[std::size_t(motion_y + y) * padded_width + motion_x + x] = {
-                                float(int(previous_position) - int(position)) / float(width), 0};
+                                (foreground ? float(int(previous_position) - int(position)) : camera_pan ? 2.f : 0.f) / float(width), 0};
                     }
                 previous_position = position;
                 context->UpdateSubresource(scene.Get(), 0, nullptr, pixels.data(), width * 4, 0);
@@ -841,7 +1004,11 @@ int wmain(int argc, wchar_t **argv) {
                     std::cout << "Submitted " << frame << ", SDK displayed=" << status.displayed
                               << ", factor=" << status.factor << ", failures=" << status.failures << '\n';
                 }
-                Sleep(16);
+                if(!gpu_gate)Sleep(16);
+            }
+            if(display_test){
+                std::cout<<"Foreground source frames: "<<frames-unfocused_frames<<"/"<<frames<<'\n';
+                require(!unfocused_frames&&GetForegroundWindow()==window,"Foreground display test lost focus during rendering");
             }
             require(output.drain(5000, error), error);
             // Allow an asynchronous SDK pacer to finish its final present. Do
@@ -849,24 +1016,32 @@ int wmain(int argc, wchar_t **argv) {
             std::size_t previous = 0;
             unsigned stable = 0;
             for (unsigned wait = 0; wait < 30 && stable < 3; ++wait) {
+                pump_test_window();
                 Sleep(40);
                 std::lock_guard lock(observer.mutex);
                 const auto count = observer.samples.size();
                 stable = count == previous ? stable + 1 : 0;
                 previous = count;
             }
-            observer.finish(frames, backend, xivrender::fg::status());
+            const auto final_status=xivrender::fg::status();
+            if(display_test){
+                require(final_status.displayed>final_status.real_frames+frames/2,
+                        "Foreground display test did not sustain frame generation");
+            }
+            observer.finish(frames, backend, final_status);
             context->ClearState();
             context->Flush();
         }
         audit = nullptr;
         DestroyWindow(window);
+        xivrender::fg::diagnostics::shutdown();
         return 0;
     } catch (const std::exception &failure) {
         std::cerr << "FAIL: " << failure.what() << "; provider=" << xivrender::fg::status().message << '\n';
         audit = nullptr;
         if (window)
             DestroyWindow(window);
+        xivrender::fg::diagnostics::shutdown();
         return 1;
     }
 }

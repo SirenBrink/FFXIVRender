@@ -1,4 +1,5 @@
 #include "xivrender/hdr.hpp"
+#include "xivrender/preview.hpp"
 #include "xivrender/hdr_composition.hpp"
 #include "xivrender/d3d11_identity.hpp"
 #include "xivrender/hdr_scene.hpp"
@@ -40,6 +41,8 @@ using Execute = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11CommandLi
 using Clear = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11RenderTargetView *, const FLOAT *);
 using Indirect = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11Buffer *, UINT);
 using Auto = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *);
+using ClearDepth = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *,ID3D11DepthStencilView *,UINT,FLOAT,UINT8);
+using QueryEvent = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *,ID3D11Asynchronous *);
 struct Functions {
     Draw draw = nullptr;
     DrawIndexed indexed = nullptr;
@@ -51,6 +54,8 @@ struct Functions {
     Execute execute = nullptr;
     Clear clear = nullptr;
     Auto automatic = nullptr;
+    ClearDepth clear_depth=nullptr;
+    QueryEvent begin_query=nullptr,end_query=nullptr;
     Indirect indirect = nullptr, indexed_indirect = nullptr;
 };
 Functions functions[2];
@@ -114,18 +119,19 @@ bool tracked(ID3D11DeviceContext *c, const ComPtr<Recording> &record) {
 }
 template <class F> void route(ID3D11DeviceContext *c, F &&original) {
     Call call;
-    if (inside || !active()) {
+    if (inside) {
         original();
         return;
     }
+    const auto preview_draw=[&]{preview::draw(c,original);};
+    if(!active()){Entry guard;preview_draw();return;}
     auto record = recording(c);
     if (!tracked(c, record)) {
         original();
         return;
     }
     Entry guard;
-    ui::BeforeDraw(c, original, record ? &record->graph.masks : nullptr);
-    original();
+    ui::DrawWithPreview(c,original,record ? &record->graph.masks : nullptr);
     scene::AfterDraw(c, original, record ? &record->graph : nullptr);
 }
 void STDMETHODCALLTYPE on_draw(ID3D11DeviceContext *c, UINT a, UINT b) {
@@ -152,6 +158,7 @@ void STDMETHODCALLTYPE on_indexed_indirect(ID3D11DeviceContext *c, ID3D11Buffer 
 void STDMETHODCALLTYPE on_copy(ID3D11DeviceContext *c, ID3D11Resource *d, ID3D11Resource *s) {
     Call call;
     originals(c).copy(c, d, s);
+    if(!inside){Entry guard;preview::copy(c,d,s,true);}
     if (inside || !active())
         return;
     auto record = recording(c);
@@ -164,6 +171,7 @@ void STDMETHODCALLTYPE on_region(ID3D11DeviceContext *c, ID3D11Resource *d, UINT
                                  ID3D11Resource *s, UINT from, const D3D11_BOX *b) {
     Call call;
     originals(c).region(c, d, sub, x, y, z, s, from, b);
+    if(!inside){Entry guard;preview::copy(c,d,s,!sub && !from && !x && !y && !z && !b);}
     if (inside || !active())
         return;
     auto record = recording(c);
@@ -171,6 +179,16 @@ void STDMETHODCALLTYPE on_region(ID3D11DeviceContext *c, ID3D11Resource *d, UINT
         return;
     Entry guard;
     scene::Copy(d, s, !sub && !from && !x && !y && !z && !b, c, record ? &record->graph : nullptr);
+}
+void STDMETHODCALLTYPE on_depth_clear(ID3D11DeviceContext*c,ID3D11DepthStencilView*v,UINT flags,FLOAT depth,UINT8 stencil){
+    Call call;originals(c).clear_depth(c,v,flags,depth,stencil);
+    if(!inside){Entry guard;preview::clear_depth(c,v,flags);}
+}
+void STDMETHODCALLTYPE on_begin_query(ID3D11DeviceContext*c,ID3D11Asynchronous*a){
+    Call call;preview::query(a,true);originals(c).begin_query(c,a);
+}
+void STDMETHODCALLTYPE on_end_query(ID3D11DeviceContext*c,ID3D11Asynchronous*a){
+    Call call;originals(c).end_query(c,a);preview::query(a,false);
 }
 void STDMETHODCALLTYPE on_clear(ID3D11DeviceContext *c, ID3D11RenderTargetView *v, const FLOAT *color) {
     Call call;
@@ -462,6 +480,7 @@ void tag(ID3D11PixelShader *ps, const void *data, size_t size) {
             crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
     }
     scene::Tag(ps, ~crc);
+    preview::tag(ps,~crc);
 }
 bool attach(ID3D11DeviceContext *c, std::string &error) {
     auto native = d3d11_identity::unwrap_context(c);
@@ -526,6 +545,9 @@ bool attach(ID3D11DeviceContext *c, std::string &error) {
         add(47, reinterpret_cast<void *>(on_copy), reinterpret_cast<void **>(&f.copy)) &&
         add(46, reinterpret_cast<void *>(on_region), reinterpret_cast<void **>(&f.region)) &&
         add(50, reinterpret_cast<void *>(on_clear), reinterpret_cast<void **>(&f.clear)) &&
+        add(53, reinterpret_cast<void *>(on_depth_clear), reinterpret_cast<void **>(&f.clear_depth)) &&
+        add(27, reinterpret_cast<void *>(on_begin_query), reinterpret_cast<void **>(&f.begin_query)) &&
+        add(28, reinterpret_cast<void *>(on_end_query), reinterpret_cast<void **>(&f.end_query)) &&
         add(114, reinterpret_cast<void *>(on_finish), reinterpret_cast<void **>(&f.finish)) &&
         add(58, reinterpret_cast<void *>(on_execute), reinterpret_cast<void **>(&f.execute));
     if (!created) {
@@ -670,7 +692,7 @@ void begin_effects(ID3D11Texture2D *t) {
     s.effects_valid = true;
 }
 bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTargetView *target, unsigned w,
-             unsigned h, bool pq) {
+             unsigned h, bool pq, ID3D11Texture2D *effects_before, bool hudless) {
     if (!source || !target)
         return false;
     auto &s = core();
@@ -680,18 +702,20 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
     auto src = view(s, source);
     if (!src)
         return false;
-    auto mask = ui::Mask(s.device.Get(), w, h);
+    auto mask = hudless ? ComPtr<ID3D11ShaderResourceView>{} : ui::Mask(s.device.Get(), w, h);
+    auto effects = effects_before ? view(s, effects_before) : s.effects.srv;
     auto b = constants(w, h);
     b.pq = pq ? 1u : 0u;
     b.has_scene = s.scene_valid && s.scene_w == w && s.scene_h == h;
     b.has_mask = mask ? 1u : 0u;
-    b.has_effects = s.effects_valid ? 1u : 0u;
+    b.has_effects = effects_before ? (effects && options().preserve_reshade_highlights ? 1u : 0u)
+                                  : (s.effects_valid ? 1u : 0u);
     Guard guard(s);
     s.context->UpdateSubresource(s.constants.Get(), 0, nullptr, &b, 0, 0);
     ID3D11Buffer *buf = s.constants.Get();
     ID3D11ShaderResourceView *inputs[]{src.Get(), b.has_scene ? s.scene.srv.Get() : nullptr,
                                        b.has_scene ? s.reference.srv.Get() : nullptr, mask.Get(),
-                                       b.has_effects ? s.effects.srv.Get() : nullptr};
+                                       b.has_effects ? effects.Get() : nullptr};
     s.context->PSSetShaderResources(0, 5, inputs);
     s.context->PSSetConstantBuffers(0, 1, &buf);
     s.context->VSSetShader(s.vertex.Get(), nullptr, 0);

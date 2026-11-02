@@ -14,17 +14,25 @@ namespace xivrender::depth {
 template <class Texture, class Uniform> struct EffectMetadata {
     Texture texture{};
     std::vector<Uniform> ready_uniforms;
-    bool manual = false, loaded = false;
+    std::vector<Uniform> guide_uniforms;
+    std::vector<Uniform> guide_jitter_uniforms;
+    bool manual = false, loaded = false, output_sized = false;
 
     template <class Runtime> void load(Runtime *runtime) {
         if (loaded)
             return;
-        loaded = true;
         texture = runtime->find_texture_variable(nullptr, "ReShade::DepthBufferTex");
         if (!texture.handle)
             texture = runtime->find_texture_variable(nullptr, "DepthBufferTex");
+        const auto modern = runtime->find_texture_variable(nullptr, "DepthInputTex");
+        output_sized = modern.handle != 0;
+        if (!texture.handle) texture = modern;
         if (!texture.handle)
             return;
+        // Effects can compile after the first callback. A negative lookup is
+        // not a completed epoch; retry these cheap lookups until ready. Modern
+        // iMMERSE can optimize away the unused ReShade.fxh depth declaration.
+        loaded = true;
         const auto changed = [&](const char *effect) {
             for (const char *name : {"RESHADE_DEPTH_INPUT_X_SCALE", "RESHADE_DEPTH_INPUT_Y_SCALE"})
                 if (!default_transform(runtime, effect, name, 1))
@@ -54,8 +62,11 @@ template <class Texture, class Uniform> struct EffectMetadata {
         runtime->enumerate_uniform_variables(nullptr, [&](auto *current, Uniform uniform) {
             char source[64]{};
             if (current->get_annotation_string_from_uniform_variable(uniform, "source", source) &&
-                !std::strcmp(source, "bufready_depth") && seen.emplace(uniform.handle).second)
-                ready_uniforms.push_back(uniform);
+                (!std::strcmp(source, "bufready_depth") || !std::strcmp(source,"xivrender_guides_ready") ||
+                 !std::strcmp(source,"xivrender_guide_jitter")) && seen.emplace(uniform.handle).second) {
+                if(!std::strcmp(source,"xivrender_guide_jitter")) guide_jitter_uniforms.push_back(uniform);
+                else (!std::strcmp(source,"xivrender_guides_ready")?guide_uniforms:ready_uniforms).push_back(uniform);
+            }
         });
     }
 

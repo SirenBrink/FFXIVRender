@@ -1,6 +1,9 @@
 #include "xivrender/fg_backend.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/ngx_parameters.hpp"
+#include "xivrender/enabler_pacing.hpp"
+#include "xivrender/enabler_camera.hpp"
+#include "xivrender/enabler_ui.hpp"
 #include <nvsdk_ngx.h>
 #include <algorithm>
 #include <array>
@@ -55,7 +58,7 @@ class Enabler final : public Backend {
     Release release = nullptr;
     Shutdown shutdown = nullptr;
     ComPtr<ID3D12Device> device;
-    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandQueue> queue, display_queue;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
     ComPtr<ID3D12Fence> fence;
@@ -65,22 +68,38 @@ class Enabler final : public Backend {
     NVSDK_NGX_Handle *feature = nullptr;
     NgxParameters parameters;
     std::filesystem::path cache;
-    std::array<ComPtr<ID3D12Resource>, 3> generated;
+    std::array<ComPtr<ID3D12Resource>, 5> generated;
     ComPtr<ID3D12Resource> real;
-    unsigned width = 0, height = 0, ready = 0;
+    unsigned width = 0, height = 0, ready = 0, maximum_factor = 2;
     std::atomic<unsigned> last{1};
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     bool initialized = false, reset_next = true;
     double frame_ms = 16.67;
+    float max_output_fps=0;
+    double previous_queue_wait_ms = 0;
+    EnablerCadence cadence;
+    EnablerCameraHistory camera_history;
+    EnablerUi ui_compositor;
+    bool ui_mode_known=false,previous_ui_mode=false;
+    ComPtr<ID3D12QueryHeap> timing_heap;
+    ComPtr<ID3D12Resource> timing_readback;
+    UINT64 timing_frequency=0, previous_tick=0;
     struct Group {
-        std::array<ComPtr<ID3D12Resource>, 3> generated;
+        std::array<ComPtr<ID3D12Resource>, 5> generated;
         ComPtr<ID3D12Resource> real;
         unsigned count = 0, interval = 0, flags = 0;
         std::uint64_t frame = 0;
+        std::uint64_t produced = 0;
         double milliseconds = 16.67;
+        float max_output_fps=0;
         bool busy = false;
+        bool reset = true;
+        bool timed = false;
     };
-    std::array<Group, 3> groups;
+    // One group may be displayed while the next is produced. A third group
+    // adds a whole real-frame interval of input age without adding overlap.
+    // The consumer fence and busy flag still protect every group's images.
+    std::array<Group, 2> groups;
     unsigned current = 0;
     ComPtr<ID3D12Resource> carrier;
     ComPtr<IDXGISwapChain4> output;
@@ -92,6 +111,7 @@ class Enabler final : public Backend {
     std::deque<unsigned> pending;
     std::thread worker;
     bool quitting = false;
+    bool input_throttle = false; // guarded by mutex; stop cancels sleeping input calls
     std::atomic<HRESULT> worker_result{S_OK};
     std::uint64_t current_frame = 0;
     std::function<void(unsigned, std::uint64_t)> present_markers;
@@ -157,26 +177,49 @@ class Enabler final : public Backend {
         D3D12_RANGE untouched{}; data->Unmap(0, &untouched);
         return true;
     }
-    bool display_drain() {
+    HRESULT display_drain(std::uint64_t frame, unsigned stage) {
         const auto value = ++display_serial;
-        if (FAILED(queue->Signal(display_fence.Get(), value))) return false;
+        auto result = display_queue->Signal(display_fence.Get(), value);
+        if (FAILED(result)) return result;
         auto done = display_fence->GetCompletedValue();
-        if (done == UINT64_MAX) return false;
+        if (done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
         if (done < value) {
-            if (FAILED(display_fence->SetEventOnCompletion(value, display_event)) ||
-                WaitForSingleObject(display_event, 3000) != WAIT_OBJECT_0) return false;
-            done = display_fence->GetCompletedValue();
+            result = display_fence->SetEventOnCompletion(value, display_event);
+            if (FAILED(result)) return result;
+            const auto started = GetTickCount64();
+            bool slow = false;
+            while (done < value) {
+                const auto waited = WaitForSingleObject(display_event, 100);
+                if (waited == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
+                done = display_fence->GetCompletedValue();
+                const auto removed = device->GetDeviceRemovedReason();
+                if (FAILED(removed)) return removed;
+                if (done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+                const auto elapsed = GetTickCount64() - started;
+                if (!slow && elapsed >= 3000) {
+                    slow = true;
+                    diagnostics::event("enabler.gpu_wait", frame, stage, double(elapsed), double(done), double(value));
+                }
+                // Model startup and residency can stall a healthy device.
+                // Keep ownership until the fence completes; a CPU deadline
+                // is not evidence that Windows removed the GPU device.
+                if (done < value && elapsed >= 10000) return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+            }
+            if (slow) diagnostics::event("enabler.gpu_wait_recovered", frame, stage, double(GetTickCount64()-started));
         }
-        return done != UINT64_MAX && done >= value;
+        return S_OK;
     }
     void wait_until(std::chrono::steady_clock::time_point deadline) {
-        const auto us = std::chrono::duration<double, std::micro>(deadline - std::chrono::steady_clock::now()).count();
-        if (us > 0) {
-            LARGE_INTEGER due{}; due.QuadPart = -std::max<LONGLONG>(1, static_cast<LONGLONG>(us * 10));
-            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, 1000);
-        }
+        enabler_wait_until(timer,deadline);
+    }
+    void record_completion(ID3D12GraphicsCommandList *cmd) {
+        cmd->EndQuery(timing_heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,current);
+        cmd->ResolveQueryData(timing_heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,current,1,
+                              timing_readback.Get(),current*sizeof(UINT64));
+        groups[current].timed=true;
     }
     void display_loop() {
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         auto next_start = std::chrono::steady_clock::now();
         for (;;) {
             unsigned index;
@@ -188,15 +231,34 @@ class Enabler final : public Backend {
             }
             auto &group = groups[index];
             auto result = worker_result.load();
-            if (SUCCEEDED(result) && group.count && !group.interval) wait_until(next_start);
-            const auto start = std::chrono::steady_clock::now();
-            const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::duration<double, std::milli>(group.count ? group.milliseconds : 0.0));
+            // Only this group's production may delay presentation. Sharing
+            // the producer queue let the following interpolation sit between
+            // display copies, producing long gaps followed by catch-up bursts.
+            if(SUCCEEDED(result))result=display_queue->Wait(fence.Get(),group.produced);
+            if(SUCCEEDED(result))result=display_drain(group.frame,0);
+            // Measure completed producer work, not CPU capture minus our ring
+            // wait. That subtraction compressed a 27 ms source period into
+            // ~14 ms of generated frames followed by a long empty interval.
+            if(SUCCEEDED(result)&&group.timed){
+                D3D12_RANGE range{index*sizeof(UINT64),(index+1)*sizeof(UINT64)};
+                void *mapped=nullptr;result=timing_readback->Map(0,&range,&mapped);
+                if(SUCCEEDED(result)){
+                    UINT64 tick=0;memcpy(&tick,static_cast<const unsigned char*>(mapped)+range.Begin,sizeof(tick));
+                    D3D12_RANGE untouched{};timing_readback->Unmap(0,&untouched);
+                    const double gpu_ms=previous_tick&&tick>previous_tick?double(tick-previous_tick)*1000.0/double(timing_frequency):0.0;
+                    group.milliseconds=cadence.update(gpu_ms,group.reset);
+                    previous_tick=tick;
+                    diagnostics::event("enabler.gpu_cadence",group.frame,gpu_ms,group.milliseconds,group.count+1,group.reset?1:0);
+                }
+            }
+            else {previous_tick=0;group.milliseconds=cadence.update(0,true);}
+            auto due = std::max(next_start,std::chrono::steady_clock::now());
+            const auto spacing = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double, std::milli>(std::max(group.count ? group.milliseconds/(group.count+1) : 0.0,group.max_output_fps>0?1000.0/group.max_output_fps:0.0)));
             const bool marked = group.frame && present_markers && SUCCEEDED(result);
             if (marked) present_markers(4, group.frame);
             unsigned completed = 0;
             for (unsigned i = 0; i <= group.count && SUCCEEDED(result); ++i) {
-                if (i && !group.interval) wait_until(start + period * i / (group.count + 1));
                 ComPtr<ID3D12Resource> back;
                 result = output->GetBuffer(output->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back));
                 if (SUCCEEDED(result)) result = allocator->Reset();
@@ -210,20 +272,34 @@ class Enabler final : public Backend {
                 transition(commands.Get(), back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
                 result = commands->Close();
                 if (FAILED(result)) break;
-                ID3D12CommandList *list = commands.Get(); queue->ExecuteCommandLists(1, &list);
+                ID3D12CommandList *list = commands.Get(); display_queue->ExecuteCommandLists(1, &list);
+                // Finish the copy before its presentation deadline. If the GPU
+                // or Present was late, space later frames from the actual call
+                // instead of submitting a burst to catch up with old deadlines.
+                result=display_drain(group.frame,1);
+                if(FAILED(result))break;
+                if((group.count||group.max_output_fps>0)&&!group.interval)wait_until(due);
+                const auto presented_at=std::chrono::steady_clock::now();
                 diagnostics::event("enabler.display_begin", group.frame, i, group.count + 1);
                 result = output->Present(group.interval, group.flags);
                 diagnostics::event("enabler.display_end", group.frame, i, group.count + 1, unsigned(result));
                 if (SUCCEEDED(result)) { ++completed; ++total; }
-                if (!display_drain()) result = DXGI_ERROR_DEVICE_REMOVED;
+                due=presented_at+spacing;
             }
-            next_start = start + period;
+            if(SUCCEEDED(result))result=display_drain(group.frame,2);
+            next_start = due;
             if (marked) present_markers(5, group.frame);
             last.store(std::max(1u, completed));
-            if (FAILED(result)) worker_result.store(result);
+            if (FAILED(result)) {
+                diagnostics::event("enabler.display_failure", group.frame, unsigned(result),
+                                   unsigned(device->GetDeviceRemovedReason()), completed, group.count+1);
+                worker_result.store(result);
+            }
             {
                 std::lock_guard lock(mutex);
-                group.busy = false;
+                // Failure does not prove GPU retirement. Never hand these
+                // images back to prepare() while their copies may still run.
+                if (SUCCEEDED(result)) group.busy = false;
             }
             available.notify_all();
         }
@@ -251,8 +327,7 @@ class Enabler final : public Backend {
         }
         return true;
     }
-    bool images(const Packet &p, std::string &error) {
-        if (real && width == p.width && height == p.height) return true;
+    bool images(const Packet &p, unsigned count, std::string &error) {
         if (width != p.width || height != p.height) {
             if (!drain(error)) return false;
             if (feature && !ngx_checked(release(feature), "Enabler resize release", error)) return false;
@@ -262,13 +337,23 @@ class Enabler final : public Backend {
         auto desc = p.backbuffer->GetDesc();
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-        if (!checked(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                       D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&real)), "Enabler real image", error))
-            return false;
-        for (auto &r : generated)
-            if (!checked(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                           D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)), "Enabler generated image", error))
-                return false;
+        // Only the retired producer group is touched. Keep other groups alive
+        // until their display fence completes; allocate extra phases on demand.
+        auto next_real = real;
+        auto next_generated = generated;
+        const auto ensure = [&](ComPtr<ID3D12Resource> &r) {
+            if (r && r->GetDesc().Width == desc.Width && r->GetDesc().Height == desc.Height &&
+                r->GetDesc().Format == desc.Format) return true;
+            r.Reset();
+            return checked(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)), "Enabler output image", error);
+        };
+        if (!ensure(next_real)) return false;
+        for (unsigned n=0;n<next_generated.size();++n) {
+            if (n<count) { if (!ensure(next_generated[n])) return false; }
+            else next_generated[n].Reset();
+        }
+        real=std::move(next_real);generated=std::move(next_generated);
         width = p.width; height = p.height;
         groups[current].real = real;
         groups[current].generated = generated;
@@ -297,8 +382,9 @@ class Enabler final : public Backend {
             { std::lock_guard lock(mutex); quitting = true; }
             available.notify_all();
             if (worker.joinable()) worker.join();
-            device.Detach(); queue.Detach(); allocator.Detach(); commands.Detach();
+            device.Detach(); queue.Detach(); display_queue.Detach(); allocator.Detach(); commands.Detach();
             fence.Detach(); display_fence.Detach(); carrier.Detach(); output.Detach(); real.Detach();
+            timing_heap.Detach();timing_readback.Detach();ui_compositor.abandon();
             for (auto &r : generated) r.Detach();
             for (auto &g : groups) { g.real.Detach(); for (auto &r : g.generated) r.Detach(); }
             report_failure(error); return;
@@ -324,14 +410,29 @@ class Enabler final : public Backend {
         unsigned maximum = 0;
         parameters.Get("DLSSG.MultiFrameCountMax", &maximum);
         diagnostics::event("enabler.capabilities", 0, maximum);
+        maximum_factor = std::min(maximum, 5u) + 1;
         if (maximum < 3) { error = "DLSS Enabler does not advertise 4X support"; return false; }
         D3D12_COMMAND_QUEUE_DESC q{};
-        if (!checked(d->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)), "Enabler queue", error) ||
-            !checked(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "Enabler allocator", error) ||
+        if (!checked(d->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)), "Enabler queue", error)) return false;
+        // The addon coordinates separate NR/FG devices. Keep the previously
+        // stable queue scheduling while those devices exchange fenced work.
+        auto display_result = d->CreateCommandQueue(&q, IID_PPV_ARGS(&display_queue));
+        if (!checked(display_result, "Enabler display queue", error)) return false;
+        diagnostics::event("enabler.display_priority", 0, q.Priority);
+        if (!checked(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "Enabler allocator", error) ||
             !checked(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&commands)), "Enabler commands", error) ||
             !checked(commands->Close(), "Enabler commands close", error) ||
             !checked(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "Enabler fence", error) ||
             !checked(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&display_fence)), "Enabler display fence", error)) return false;
+        D3D12_QUERY_HEAP_DESC timing_desc{};timing_desc.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;timing_desc.Count=unsigned(groups.size());
+        D3D12_RESOURCE_DESC timing_buffer{};timing_buffer.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+        timing_buffer.Width=groups.size()*sizeof(UINT64);timing_buffer.Height=1;timing_buffer.DepthOrArraySize=1;
+        timing_buffer.MipLevels=1;timing_buffer.SampleDesc.Count=1;timing_buffer.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES timing_memory{};timing_memory.Type=D3D12_HEAP_TYPE_READBACK;
+        if(!checked(queue->GetTimestampFrequency(&timing_frequency),"Enabler timestamp frequency",error)||!timing_frequency||
+           !checked(d->CreateQueryHeap(&timing_desc,IID_PPV_ARGS(&timing_heap)),"Enabler timestamp heap",error)||
+           !checked(d->CreateCommittedResource(&timing_memory,D3D12_HEAP_FLAG_NONE,&timing_buffer,
+                    D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&timing_readback)),"Enabler timestamp readback",error))return false;
         event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         display_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -342,9 +443,10 @@ class Enabler final : public Backend {
         DXGI_SWAP_CHAIN_DESC1 n{};
         n.Width = desc.BufferDesc.Width; n.Height = desc.BufferDesc.Height; n.Format = fmt;
         n.SampleDesc.Count = 1; n.BufferCount = 3; n.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        n.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; n.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        n.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        n.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
         ComPtr<IDXGISwapChain1> chain;
-        if (!checked(factory->CreateSwapChainForHwnd(queue.Get(), window, &n, nullptr, nullptr, &chain), "Enabler swapchain", error) ||
+        if (!checked(factory->CreateSwapChainForHwnd(display_queue.Get(), window, &n, nullptr, nullptr, &chain), "Enabler swapchain", error) ||
             !checked(chain.As(&out), "Enabler swapchain interface", error)) return false;
         out_queue = queue;
         output = out;
@@ -371,31 +473,55 @@ class Enabler final : public Backend {
     }
     bool prepare(ID3D12GraphicsCommandList *cmd, const Packet &p, unsigned factor, bool active, std::string &error) override {
         ready = 0;
+        const unsigned count = std::clamp(factor, 2u, maximum_factor) - 1;
         current_frame = p.frame;
+        const auto wait_started = TimingClock::now();
+        const auto prior_wait = previous_queue_wait_ms;
         {
             std::unique_lock lock(mutex);
-            if (!available.wait_for(lock, std::chrono::seconds(3), [&] {
-                    return std::any_of(groups.begin(), groups.end(), [](const Group &g) { return !g.busy; });
+            input_throttle = active;
+            if (!available.wait_for(lock, std::chrono::seconds(11), [&] {
+                    return FAILED(worker_result.load()) ||
+                           std::any_of(groups.begin(), groups.end(), [](const Group &g) { return !g.busy; });
                 })) { error = "Enabler output queue did not retire"; return false; }
+            if (!checked(worker_result.load(), "Enabler presentation worker", error)) return false;
+            // Prune every retired group, including one the producer no
+            // longer selects. Never release an image still being displayed.
+            for(auto &g:groups)if(!g.busy)
+                for(unsigned n=active?count:0;n<g.generated.size();++n)g.generated[n].Reset();
             current = 0;
             while (groups[current].busy) ++current;
             real = groups[current].real; generated = groups[current].generated;
+            groups[current].timed=false;
         }
+        previous_queue_wait_ms = elapsed_ms(wait_started);
+        frame_ms = p.milliseconds;max_output_fps=p.max_output_fps;
+        diagnostics::event("enabler.queue_wait", p.frame, previous_queue_wait_ms,
+                           p.milliseconds, frame_ms, prior_wait);
         auto image_packet = p;
         image_packet.width = unsigned(p.backbuffer->GetDesc().Width);
         image_packet.height = p.backbuffer->GetDesc().Height;
-        if (!images(image_packet, error)) return false;
+        if (!images(image_packet, active ? count : 0, error)) return false;
+        groups[current].reset=p.reset||reset_next;
         parameters.Set("DLSSG.BackbufferWidth", p.width);
         parameters.Set("DLSSG.BackbufferHeight", p.height);
         parameters.Set("Width", p.width); parameters.Set("Height", p.height);
         parameters.Set("DLSSG.CmdQueue", static_cast<void *>(queue.Get()));
-        transition(cmd, p.backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const bool owned_ui=active&&p.ui_coverage;
+        if(ui_mode_known&&previous_ui_mode!=owned_ui)reset_next=true;
+        previous_ui_mode=owned_ui;ui_mode_known=true;
+        groups[current].reset=p.reset||reset_next;
+        if(owned_ui&&!ui_compositor.initialize(device.Get(),error))return false;
+        auto *source=owned_ui?p.hudless:p.backbuffer;
+        const auto source_state=owned_ui?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_PRESENT;
+        transition(cmd, source, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
         transition(cmd, real.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        cmd->CopyResource(real.Get(), p.backbuffer);
-        transition(cmd, p.backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+        cmd->CopyResource(real.Get(), source);
+        transition(cmd, source, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state);
         transition(cmd, real.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (!active) {
             transition(cmd, real.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            groups[current].reset=true;record_completion(cmd);
             reset_next = true; return true;
         }
         if (!feature) {
@@ -418,6 +544,9 @@ class Enabler final : public Backend {
         parameters.Set("DLSSG.CameraFOV", p.camera.fov);
         parameters.Set("DLSSG.CameraAspectRatio", p.camera.aspect);
         parameters.Set("DLSSG.CameraViewToClip", const_cast<float *>(p.camera.projection.data()));
+        const bool camera_valid=camera_history.prepare(p.camera.view,p.camera.projection,p.reset||reset_next);
+        if(!camera_valid)reset_next=true;
+        parameters.Set("DLSSG.ClipToPrevClip", static_cast<void *>(&camera_history.clip_to_previous));
         parameters.Set("DLSSG.MvecScaleX", 1.f); parameters.Set("DLSSG.MvecScaleY", 1.f);
         parameters.Set("DLSSG.MvecDilated", 0u); parameters.Set("DLSSG.MvecJittered", 0u);
         parameters.Set("DLSSG.JitterOffsetX", p.jitter_x); parameters.Set("DLSSG.JitterOffsetY", p.jitter_y);
@@ -427,7 +556,6 @@ class Enabler final : public Backend {
         // This list is already recording and is submitted by our transport.
         parameters.Set("DLSSG.IsRecording", 1u);
         parameters.Set("DLSSG.FrameIndex", static_cast<unsigned>(real_frames++));
-        const unsigned count = std::clamp(factor, 2u, 4u) - 1;
         parameters.Set("DLSSG.MultiFrameCount", count);
         parameters.Set("DLSSG.NumFramesToGenerate", count);
         for (const auto *prefix : {"Backbuffer", "HUDLess", "Depth", "MVecs"}) {
@@ -442,19 +570,36 @@ class Enabler final : public Backend {
             transition(cmd, generated[i].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             parameters.Set("DLSSG.MultiFrameIndex", i + 1);
             parameters.Set("DLSSG.OutputInterpolated", static_cast<void *>(generated[i].Get()));
+            const auto evaluation_started = TimingClock::now();
             const auto result = evaluate(cmd, feature, &parameters, nullptr);
-            diagnostics::event("enabler.evaluate", p.frame, i + 1, count, unsigned(result));
+            diagnostics::event("enabler.evaluate", p.frame, i + 1, count, unsigned(result), elapsed_ms(evaluation_started));
             success = ngx_checked(result, "Enabler interpolation", error);
+            if(success&&owned_ui){
+                transition(cmd,p.backbuffer,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition(cmd,p.hudless,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition(cmd,p.ui_coverage,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                ui_compositor.dispatch(device.Get(),cmd,current,i,p.backbuffer,p.hudless,p.ui_coverage,generated[i].Get());
+                transition(cmd,p.ui_coverage,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+                transition(cmd,p.hudless,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+                transition(cmd,p.backbuffer,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_PRESENT);
+            }
             transition(cmd, generated[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         }
-        transition(cmd, real.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if(owned_ui){
+            transition(cmd,real.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+            transition(cmd,p.backbuffer,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmd->CopyResource(real.Get(),p.backbuffer);
+            transition(cmd,p.backbuffer,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PRESENT);
+            transition(cmd,real.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
+        }else transition(cmd, real.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         transition(cmd, p.depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         transition(cmd, p.motion, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         transition(cmd, p.hudless, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         if (!success) { reset_next = true; return false; }
         ready = (p.reset || reset_next) ? 0u : count;
+        record_completion(cmd);
+        if(camera_valid)camera_history.commit();
         reset_next = false;
-        frame_ms = std::clamp(double(p.milliseconds), 1.0, 100.0);
         return true;
     }
     HRESULT present(IDXGISwapChain4 *chain, unsigned interval, unsigned flags) override {
@@ -466,6 +611,9 @@ class Enabler final : public Backend {
             std::lock_guard lock(mutex);
             auto &group = groups[current];
             if (!group.real || group.busy) return E_FAIL;
+            group.produced=++serial;
+            const auto produced_result=queue->Signal(fence.Get(),group.produced);
+            if(FAILED(produced_result))return produced_result;
             group.count = ready; group.interval = interval; group.flags = flags;
             group.frame = current_frame;
             if (!interval) {
@@ -473,7 +621,7 @@ class Enabler final : public Backend {
                 if (SUCCEEDED(chain->GetFullscreenState(&fullscreen, nullptr)) && !fullscreen)
                     group.flags |= DXGI_PRESENT_ALLOW_TEARING;
             } else group.flags &= ~DXGI_PRESENT_ALLOW_TEARING;
-            group.milliseconds = frame_ms;
+            group.milliseconds = frame_ms;group.max_output_fps=max_output_fps;
             group.busy = true;
             pending.push_back(current);
         }
@@ -484,7 +632,8 @@ class Enabler final : public Backend {
     bool drain_output(unsigned timeout, std::string &error) override {
         std::unique_lock lock(mutex);
         if (!available.wait_for(lock, std::chrono::milliseconds(timeout), [&] {
-                return std::none_of(groups.begin(), groups.end(), [](const Group &g) { return g.busy; });
+                return FAILED(worker_result.load()) ||
+                       std::none_of(groups.begin(), groups.end(), [](const Group &g) { return g.busy; });
             })) { error = "Enabler presentation worker retirement timed out"; return false; }
         if (FAILED(worker_result.load())) { error = "Enabler presentation worker failed"; return false; }
         return true;
@@ -505,7 +654,11 @@ class Enabler final : public Backend {
     }
     bool after_present(ID3D12CommandQueue *, std::string &error) override {
         if (FAILED(worker_result.load())) { error = "Enabler asynchronous Present failed"; return false; }
-        return drain(error);
+        // IsRecording places all interpolation commands on the caller's
+        // producer list. Its consumer fence protects input reuse, while each
+        // output group has its own produced fence. Do not CPU-drain that GPU
+        // work here; resize/shutdown and bounded ring reuse still retire it.
+        return true;
     }
     void marker(unsigned, std::uint64_t) override {}
     bool asynchronous_presentation() const override { return true; }
@@ -513,7 +666,22 @@ class Enabler final : public Backend {
         present_markers = std::move(callback);
     }
     void sleep(std::uint64_t) override {}
-    void stop() override { ready = 0; reset_next = true; }
+    void wait_for_input_slot() override {
+        std::unique_lock lock(mutex);
+        const auto begin = TimingClock::now();
+        const bool retired = available.wait_for(lock, std::chrono::seconds(1), [&] {
+            return !input_throttle || quitting || FAILED(worker_result.load()) ||
+                   std::any_of(groups.begin(), groups.end(), [](const Group &g) { return !g.busy; });
+        });
+        diagnostics::event("enabler.input_wait", 0, elapsed_ms(begin), retired ? 1 : 0);
+        // A timeout does not release any images or bypass the protected
+        // producer slot. prepare() still enforces the retirement fence.
+    }
+    void stop() override {
+        { std::lock_guard lock(mutex); input_throttle = false; }
+        available.notify_all();
+        ready = 0; reset_next = true; camera_history.clear();
+    }
     bool close(std::string &error) override {
         stop();
         if (!drain_output(3000, error)) return false;
@@ -525,11 +693,12 @@ class Enabler final : public Backend {
         initialized = false;
         for (auto &r : generated) r.Reset();
         for (auto &g : groups) { g.real.Reset(); for (auto &r : g.generated) r.Reset(); }
-        carrier.Reset(); real.Reset(); commands.Reset(); allocator.Reset(); fence.Reset(); display_fence.Reset(); queue.Reset(); device.Reset();
+        carrier.Reset(); real.Reset(); commands.Reset(); allocator.Reset(); fence.Reset(); display_fence.Reset(); display_queue.Reset(); queue.Reset(); device.Reset();
+        timing_readback.Reset();timing_heap.Reset();previous_tick=0;ui_compositor.reset();
         return true;
     }
     bool latency_available() const override { return false; }
-    unsigned maximum() const override { return 4; }
+    unsigned maximum() const override { return maximum_factor; }
     unsigned last_presented() const override { return last; }
     std::uint64_t displayed() const override { return total; }
     std::string latency_name() const override { return "Disabled"; }

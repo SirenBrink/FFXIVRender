@@ -3,12 +3,9 @@ from pathlib import Path
 import hashlib
 import json
 import struct
-import argparse
 
 root = Path(__file__).resolve().parents[1]
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--source', type=Path, required=True, help='Locally supplied DLSS Enabler 4.9.0.15 version.dll')
-source = parser.parse_args().source.resolve()
+source = root / 'research/dlss-enabler-integration/4.9.0/version.dll'
 target = root / 'runtime/fg/dlss-enabler-headless.dll'
 data = bytearray(source.read_bytes())
 original = hashlib.sha256(data).hexdigest().upper()
@@ -34,7 +31,6 @@ before = bytes.fromhex('85 d2 0f 84 ba 00 00 00')
 after = b'\xe9' + struct.pack('<i', 0x1bff6 - (rva+5)) + b'\x90'*3
 assert data[offset:offset+8] == before
 data[offset:offset+8] = after
-target.parent.mkdir(parents=True, exist_ok=True)
 target.write_bytes(data)
 result = hashlib.sha256(data).hexdigest().upper()
 manifest = {
@@ -42,7 +38,7 @@ manifest = {
     'version': '4.9.0.15', 'source_sha256': original, 'sha256': result,
     'adaptation': 'Local private API adapter; proxy callback bypass after module-handle setup. Original CRT entry and DLSSG APIs retained. Not an official headless distribution.',
     'patch': {'rva': hex(rva), 'before': before.hex(), 'after': after.hex()},
-    'maximum_factor': 4, 'formats': ['SDR', 'HDR10/PQ'],
+    'maximum_factor': 6, 'advertised_generated_frames': 5, 'formats': ['SDR', 'HDR10/PQ'],
     'scope': 'Private addon runtime only; never install as a game proxy'
 }
 (target.parent/'enabler-manifest.json').write_text(json.dumps(manifest, indent=2)+'\n', encoding='utf-8')

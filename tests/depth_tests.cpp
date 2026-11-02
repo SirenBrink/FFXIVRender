@@ -43,10 +43,12 @@ struct EffectRuntimeMock {
     std::unordered_map<std::string, std::string> global_definitions, effect_definitions;
     std::uint64_t texture = 100;
     bool have_texture = true, fallback_name = false;
+    bool immerse_only = false;
 
     EffectHandle find_texture_variable(const char *, const char *name) {
         ++calls.texture_lookups;
-        return {have_texture && (!fallback_name || !std::strcmp(name, "DepthBufferTex")) ? texture : 0};
+        return {have_texture && (immerse_only ? !std::strcmp(name,"DepthInputTex") :
+            (!fallback_name || !std::strcmp(name, "DepthBufferTex"))) ? texture : 0};
     }
     template <class F> void enumerate_techniques(const char *, F callback) {
         ++calls.techniques;
@@ -100,7 +102,7 @@ void cached_effect_metadata() {
     assert(cache.loaded && !cache.manual && cache.texture.handle == 100);
     assert(cache.ready_uniforms.size() == 2 && cache.ready_uniforms[0].handle == 1 &&
            cache.ready_uniforms[1].handle == 3);
-    assert(runtime.calls.texture_lookups == 1 && runtime.calls.techniques == 1 &&
+    assert(runtime.calls.texture_lookups == 2 && runtime.calls.techniques == 1 &&
            runtime.calls.effect_names == 5 && runtime.calls.global_definitions == 6 &&
            runtime.calls.effect_definitions == 12 && runtime.calls.uniforms == 1 &&
            runtime.calls.annotations == 4);
@@ -140,22 +142,33 @@ void cached_effect_metadata() {
     cache.load(&runtime);
     assert(cache.manual);
 
-    // A runtime without a depth effect is also cached until effect reload.
+    // A late-compiled startup depth effect must become visible without a toggle.
     EffectRuntimeMock absent;
     absent.have_texture = false;
     Cache missing;
     for (unsigned frame = 0; frame < 1000; ++frame)
         missing.load(&absent);
-    assert(!missing.texture.handle && absent.calls.texture_lookups == 2 && !absent.calls.techniques &&
+    assert(!missing.texture.handle && absent.calls.texture_lookups == 3000 && !absent.calls.techniques &&
            !absent.calls.uniforms);
     absent.have_texture = true;
     absent.fallback_name = true;
-    missing = {};
     missing.load(&absent);
-    assert(missing.texture.handle == 100 && absent.calls.texture_lookups == 4);
+    assert(missing.texture.handle == 100 && absent.calls.texture_lookups == 3003);
+    EffectRuntimeMock immerse;
+    immerse.immerse_only=true;
+    Cache modern;
+    modern.load(&immerse);
+    assert(modern.loaded && modern.texture.handle==100 && modern.output_sized);
 
     // Each runtime owns independent handles and manual-transform policy.
     assert(cache.manual && !missing.manual && missing.ready_uniforms.size() == 2);
+    runtime.global_definitions.clear();
+    runtime.uniforms={{{9},"xivrender_normalized_depth"},{{9},"xivrender_normalized_depth"},{{10},"bufready_depth"}};
+    cache={}; cache.load(&runtime);
+    assert(!cache.manual && cache.ready_uniforms.size()==1); // Unknown legacy sources are ignored.
+    runtime.effect_definitions["A.fx:RESHADE_DEPTH_INPUT_X_SCALE"]=".5";
+    cache={}; cache.load(&runtime);
+    assert(cache.manual && cache.ready_uniforms.empty());
 }
 } // namespace
 int main() {

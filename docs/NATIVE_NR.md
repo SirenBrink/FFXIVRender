@@ -1,5 +1,7 @@
 # Native NR compatibility boundary
 
+0.4.17 adds an opt-in PreSR path: a private native-input copy is processed before game DLSS, then the matched edit is reconstructed onto the clean upscale. The model grid uses the feature's nominal native-input size and stays stable during DRS changes; only the active crop is sampled. Guide jitter, motion-history alignment, multipass controls, HDR energy and native alpha are handled explicitly. The original game input is never edited. 0.4.19 adds temporal residual history, edge-aware PreSR correction, and verified bottleneck reuse. See REPAIR_STATUS.md for current validation and limitations.
+
 The requested production selections are both user-supplied compatibility models:
 
 | Runtime ID | Role | File version | SHA256 |
@@ -97,4 +99,13 @@ Peripheral compression uses a symmetric rational map with continuous first deriv
 
 Eight NR-only profile slots are atomic files. Loads validate before applying and retain the current runtime, enabled state and focus policy. Main settings include all active pass/profile/strength/compression controls. Per-pass preset hints are explicitly marked unverified, and no native-FP8 guarantee is made for compatibility-patched model DLLs.
 
-Remaining NR migration: kernel-observed bottleneck reuse and unverified-kernel safeguards, PreSR/trailing controls, and scene-HDR mapping/input. These depend on their own native processing contracts and are not exposed as functioning switches yet. Alternating whole-frame NR and approximate FG guides remain deliberately absent.
+Current implemented controls include verified bottleneck reuse, residual history, PreSR and scene-HDR input mapping. Unverified-kernel bypass and the remaining trailing/screenshot/portrait paths are not exposed as functioning switches. Alternating whole-frame NR and approximate FG guides remain deliberately absent.
+
+
+## Residual history and bottleneck reuse (0.4.19)
+
+The history slider controls the reprojected edit contribution (0–0.95). Zero removes temporal blending; PreSR retains spatial edge protection. Lighting/depth rejection, neighborhood clamping, motion-dependent blending, and resets prevent stale edits from replacing native detail. Post-SR history decodes the model proxy before forming HDR gains. PreSR uses the already-linear private references.
+
+Bottleneck interval 1 computes every frame; 2–4 refresh the verified ViT range periodically. First-pass-only avoids stacking stale coarse features across multipass NR. Counters in the overlay report actual computed/reused ranges; unsupported models retain full computation. This is an experimental quality/performance tradeoff, not a guaranteed frame-rate gain.
+
+The 310.9.16 compatibility module audit found a contiguous 42-launch ViT range (indices 19–60 in the local 512x512 capture). Its synchronization counters do not occur outside the range. The final repack writes the persistent decoder input, which the next decoder launch reads; no outside kernel in the capture overwrites that binding. Repacks were checked with NVIDIA cuobjdump. Module size 1417240, SHA256 `2A05B056783F74C602B7A7A53D48629547054CD9B23A4C75A92BC2CE77D6D9C3`. Both original OptiScaler and this exact profile are allowlisted; different binaries are not inferred compatible from names or sizes.

@@ -40,6 +40,8 @@ struct FrameGenerationSettings {
     unsigned factor = 2;
     bool dynamic = false;
     unsigned target_fps = 120;
+    float max_output_fps = 0;
+    bool vrr_presentation = false;
     FgModelPreset model_preset = FgModelPreset::Automatic;
     bool hdr_input = false;
     bool experimental_xefg_5x_6x = false;
@@ -87,7 +89,7 @@ struct NeuralRenderingSettings {
     bool first_pass_reuse_only = true;
     bool unverified_kernels = false;
     bool generate_before_sr_apply_after = false;
-    float residual_history = 0.0f;
+    float residual_history = .85f;
     bool hdr_input = false;
     bool operator==(const NeuralRenderingSettings &) const = default;
 };
@@ -120,13 +122,15 @@ struct HdrSettings {
 };
 
 struct ReShadeSettings {
+    bool native_guides = false;
     bool automatic_depth = true;
-    bool rest_hud_isolation = true;
+    bool automatic_rtgi_scale = true;
     bool operator==(const ReShadeSettings &) const = default;
 };
 
 struct PreviewSettings {
     bool dlss = false;
+    bool effects = false;
     bool nr = false;
     unsigned nr_instance_limit = 1;
     // The output is always twice each native extent, not a fixed 576x960 target.
@@ -134,6 +138,7 @@ struct PreviewSettings {
 };
 
 struct Settings {
+    bool logging = true;
     DlssSettings dlss;
     FrameGenerationSettings fg;
     NeuralRenderingSettings nr;

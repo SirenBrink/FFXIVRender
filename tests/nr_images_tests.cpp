@@ -167,6 +167,271 @@ void compressed_guides_and_strength() {
     }
 }
 
+void presr_residual() {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                           D3D11_SDK_VERSION, &device, nullptr, &context));
+    using Pixel = std::array<float, 4>;
+    std::array<Pixel, 24> pixels;
+    for (auto &p : pixels) p = {2.f, 4.f, -.125f, .375f};
+    const std::array<Pixel, 4> reference{{{1, 1, 1, 1}, {1, 1, 1, 1},
+                                         {1, 1, 1, 1}, {1, 1, 1, 1}}};
+    const std::array<Pixel, 4> edit{{{1, 1, 1, 0}, {2, 2, 2, 0},
+                                    {1, 1, 1, 0}, {2, 2, 2, 0}}};
+    auto output = image(device.Get(), 6, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 6 * 16, pixels.data(), false);
+    auto clean = image(device.Get(), 2, 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 2 * 16, reference.data(), false);
+    auto edited = image(device.Get(), 2, 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 2 * 16, edit.data(), false);
+    xivrender::nr::SourceFrame f;
+    f.color = output.texture.Get();
+    f.output_x = f.output_y = 1;
+    f.output_width = 4; f.output_height = 2;
+    f.guide_width = f.guide_height = 2;
+    f.jitter_x = .5f;
+    f.presr_residual = true;
+    xivrender::nr::Images images;
+    std::string error;
+    for (bool hdr : {false, true}) {
+        f.linear_hdr = hdr;
+        context->UpdateSubresource(output.texture.Get(), 0, nullptr, pixels.data(), 6 * 16, 0);
+        if (!images.Composite(device.Get(), f, 2, 2, clean.srv.Get(), clean.srv.Get(), error))
+            throw std::runtime_error(error);
+        auto bytes = read(device.Get(), context.Get(), output.texture.Get(), 16);
+        assert(bytes.size() == sizeof(pixels) && !std::memcmp(bytes.data(), pixels.data(), bytes.size()));
+        if (!images.Composite(device.Get(), f, 2, 2, clean.srv.Get(), edited.srv.Get(), error))
+            throw std::runtime_error(error);
+        bytes = read(device.Get(), context.Get(), output.texture.Get(), 16);
+        for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 6; ++x) {
+            Pixel actual;
+            std::memcpy(actual.data(), bytes.data() + (y * 6 + x) * 16, 16);
+            auto expected = pixels[y * 6 + x];
+            if (y >= 1 && y < 3 && x >= 1 && x < 5) {
+                // Half a low-resolution pixel shifts the ramp a full output pixel.
+                const float delta = std::min(1.f, .25f + .5f * float(x - 1));
+                for (unsigned c = 0; c < 3; ++c)
+                    expected[c] = hdr ? expected[c] * (1 + delta) : expected[c] + delta;
+            }
+            for (unsigned c = 0; c < 4; ++c) assert(std::abs(actual[c] - expected[c]) < .00001f);
+        }
+    }
+    f.guide_width = 0;
+    assert(!images.Composite(device.Get(), f, 2, 2, clean.srv.Get(), edited.srv.Get(), error));
+}
+
+void temporal_residual() {
+    ComPtr<ID3D11Device> d; ComPtr<ID3D11DeviceContext> c;
+    check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&d,nullptr,&c));
+    using Pixel=std::array<float,4>;
+    constexpr unsigned n=16;
+    std::vector<Pixel> base(n*n,{2,4,.5f,.375f}), ref(n*n,{1,1,1,1}), edit(n*n);
+    std::vector<float> depth(n*n,.5f);
+    std::vector<std::array<float,2>> mv(n*n,{0,0});
+    auto out=image(d.Get(),n,n,DXGI_FORMAT_R32G32B32A32_FLOAT,n*16,base.data(),false);
+    auto a=image(d.Get(),n,n,DXGI_FORMAT_R32G32B32A32_FLOAT,n*16,ref.data(),false);
+    auto b=image(d.Get(),n,n,DXGI_FORMAT_R32G32B32A32_FLOAT,n*16,ref.data(),false);
+    auto z=image(d.Get(),n,n,DXGI_FORMAT_R32_FLOAT,n*4,depth.data(),false);
+    auto m=image(d.Get(),n,n,DXGI_FORMAT_R32G32_FLOAT,n*8,mv.data(),false);
+    xivrender::nr::SourceFrame f;
+    f.color=out.texture.Get(); f.depth=z.texture.Get(); f.motion=m.texture.Get();
+    f.output_width=f.output_height=f.guide_width=f.guide_height=f.motion_width=f.motion_height=n;
+    f.motion_scale_x=f.motion_scale_y=n;
+    f.presr_residual=f.temporal_residual=true;
+    std::string error;
+    xivrender::nr::Images images;
+    const D3D11_VIEWPORT expectedViewport{3,5,127,93,.1f,.9f};
+    const D3D11_RECT expectedScissor{7,9,111,87};
+    c->RSSetViewports(1,&expectedViewport); c->RSSetScissorRects(1,&expectedScissor);
+    auto apply=[&](bool reset) {
+        f.reset_residual=reset;
+        c->UpdateSubresource(out.texture.Get(),0,nullptr,base.data(),n*16,0);
+        c->UpdateSubresource(b.texture.Get(),0,nullptr,edit.data(),n*16,0);
+        c->UpdateSubresource(z.texture.Get(),0,nullptr,depth.data(),n*4,0);
+        c->UpdateSubresource(m.texture.Get(),0,nullptr,mv.data(),n*8,0);
+        if(!images.Composite(d.Get(),f,n,n,a.srv.Get(),b.srv.Get(),error)) throw std::runtime_error(error);
+        D3D11_VIEWPORT viewport{};D3D11_RECT scissor{};UINT count=1;
+        c->RSGetViewports(&count,&viewport);assert(count==1 && !memcmp(&viewport,&expectedViewport,sizeof(viewport)));
+        count=1;c->RSGetScissorRects(&count,&scissor);assert(count==1 && !memcmp(&scissor,&expectedScissor,sizeof(scissor)));
+        const auto bytes=read(d.Get(),c.Get(),out.texture.Get(),16);
+        std::vector<Pixel> result(n*n); std::memcpy(result.data(),bytes.data(),bytes.size());
+        for(const auto &p:result) { assert(p[3]==.375f); for(float v:p) assert(std::isfinite(v)); }
+        return result;
+    };
+    for(bool hdr:{false,true}) {
+        f.linear_hdr=hdr; images.Reset();
+        std::fill(depth.begin(),depth.end(),.5f);
+        std::fill(mv.begin(),mv.end(),std::array<float,2>{0,0});
+        double temporal_change=0, spatial_change=0; float last=0,last_spatial=0;
+        // Alternating raster phases of fine, static detail. Compare temporal
+        // history to the same spatial footprint with a reset every frame.
+        xivrender::nr::Images spatial;
+        for(unsigned frame=0;frame<40;++frame) {
+            f.jitter_x=(frame&1)?.25f:-.25f;
+            for(unsigned y=0;y<n;++y) for(unsigned x=0;x<n;++x) {
+                float delta=.15f+.1f*std::sin(float(x)*1.7f+((frame&1)?.6f:-.6f));
+                edit[y*n+x]={1+delta,1+delta,1+delta,1};
+            }
+            const auto result=apply(frame==0);
+            const float current=result[8*n+8][0];
+            c->UpdateSubresource(out.texture.Get(),0,nullptr,base.data(),n*16,0);
+            f.reset_residual=true;
+            if(!spatial.Composite(d.Get(),f,n,n,a.srv.Get(),b.srv.Get(),error)) throw std::runtime_error(error);
+            D3D11_VIEWPORT viewport{};D3D11_RECT scissor{};UINT count=1;
+        c->RSGetViewports(&count,&viewport);assert(count==1 && !memcmp(&viewport,&expectedViewport,sizeof(viewport)));
+        count=1;c->RSGetScissorRects(&count,&scissor);assert(count==1 && !memcmp(&scissor,&expectedScissor,sizeof(scissor)));
+        const auto bytes=read(d.Get(),c.Get(),out.texture.Get(),16);
+            float current_spatial; std::memcpy(&current_spatial,bytes.data()+(8*n+8)*16,4);
+            if(frame>10) { temporal_change+=std::abs(current-last); spatial_change+=std::abs(current_spatial-last_spatial); }
+            last=current; last_spatial=current_spatial;
+        }
+        std::cerr<<"PreSR HDR="<<hdr<<" temporal variation="<<temporal_change<<" spatial variation="<<spatial_change<<'\n';
+        assert(spatial_change>.01 && temporal_change<spatial_change*.4);
+        f.jitter_x=0;
+        // High-contrast rasterized edges: the reference changes coverage,
+        // while native DLSS has already reconstructed a stable bright pixel.
+        // Subpixel detail can change an entire low-resolution neural footprint
+        // together even with a stationary camera. A zero-width spatial clamp
+        // must not turn off temporal filtering in these flat neighborhoods.
+        images.Reset(); spatial.Reset(); temporal_change=spatial_change=0;
+        for(unsigned frame=0;frame<40;++frame) {
+            f.jitter_x=(frame&1)?.25f:-.25f;
+            const float delta=(frame&1)?.3f:.1f;
+            std::fill(edit.begin(),edit.end(),Pixel{1+delta,1+delta,1+delta,1});
+            const float current=apply(frame==0)[8*n+8][0];
+            c->UpdateSubresource(out.texture.Get(),0,nullptr,base.data(),n*16,0);
+            f.reset_residual=true;
+            if(!spatial.Composite(d.Get(),f,n,n,a.srv.Get(),b.srv.Get(),error)) throw std::runtime_error(error);
+            const auto pixels=read(d.Get(),c.Get(),out.texture.Get(),16);
+            float current_spatial;std::memcpy(&current_spatial,pixels.data()+(8*n+8)*16,4);
+            if(frame>10){temporal_change+=std::abs(current-last);spatial_change+=std::abs(current_spatial-last_spatial);}
+            last=current;last_spatial=current_spatial;
+        }
+        std::cerr<<"PreSR flat-footprint variation="<<temporal_change<<" spatial="<<spatial_change<<'\n';
+        assert(spatial_change>.01 && temporal_change<spatial_change*.4);
+        f.jitter_x=0;
+        if(hdr) {
+            // HDR neural gain can vary across an entire stationary footprint
+            // by more than the old fixed .1 clamp margin. Scene and guides are
+            // stable: the edit history must still attenuate the raster phase.
+            images.Reset(); spatial.Reset(); temporal_change=spatial_change=0;
+            for(unsigned frame=0;frame<50;++frame) {
+                const float gain=(frame&1)?.8f:.1f;
+                std::fill(edit.begin(),edit.end(),Pixel{1+gain,1+gain,1+gain,1});
+                const float current=apply(frame==0)[8*n+8][0];
+                c->UpdateSubresource(out.texture.Get(),0,nullptr,base.data(),n*16,0);
+                f.reset_residual=true;
+                if(!spatial.Composite(d.Get(),f,n,n,a.srv.Get(),b.srv.Get(),error)) throw std::runtime_error(error);
+                const auto pixels=read(d.Get(),c.Get(),out.texture.Get(),16);
+                float raw;std::memcpy(&raw,pixels.data()+(8*n+8)*16,4);
+                if(frame>20){temporal_change+=std::abs(current-last);spatial_change+=std::abs(raw-last_spatial);}
+                last=current;last_spatial=raw;
+            }
+            std::cerr<<"PreSR coherent HDR gain variation="<<temporal_change<<" spatial="<<spatial_change<<'\n';
+            assert(temporal_change<spatial_change*.2);
+            images.Reset(); spatial.Reset(); temporal_change=spatial_change=0;
+            for(unsigned frame=0;frame<40;++frame) {
+                f.jitter_x=(frame&1)?.25f:-.25f;
+                for(unsigned y=0;y<n;++y) for(unsigned x=0;x<n;++x) {
+                    const float clean=x<8?.01f:x==8?((frame&1)?.05f:1.f):1.f;
+                    ref[y*n+x]={clean,clean,clean,1};
+                    edit[y*n+x]={clean*1.2f,clean*1.2f,clean*1.2f,1};
+                    base[y*n+x]={x<8?.01f:32.f,x<8?.01f:32.f,x<8?.01f:32.f,.375f};
+                    depth[y*n+x]=x<8?.001f:x==8?((frame&1)?.001f:.8f):.8f;
+                }
+                c->UpdateSubresource(a.texture.Get(),0,nullptr,ref.data(),n*16,0);
+                const float current=apply(frame==0)[8*n+8][0];
+                c->UpdateSubresource(out.texture.Get(),0,nullptr,base.data(),n*16,0);
+                f.reset_residual=true;
+                if(!spatial.Composite(d.Get(),f,n,n,a.srv.Get(),b.srv.Get(),error)) throw std::runtime_error(error);
+                const auto pixels=read(d.Get(),c.Get(),out.texture.Get(),16);
+                float current_spatial;std::memcpy(&current_spatial,pixels.data()+(8*n+8)*16,4);
+                if(frame>10){temporal_change+=std::abs(current-last);spatial_change+=std::abs(current_spatial-last_spatial);}
+                last=current;last_spatial=current_spatial;
+            }
+            std::cerr<<"PreSR high-contrast variation="<<temporal_change<<" spatial="<<spatial_change<<'\n';
+            assert(temporal_change<spatial_change*.4);
+            std::fill(base.begin(),base.end(),Pixel{2,4,.5f,.375f});
+            std::fill(ref.begin(),ref.end(),Pixel{1,1,1,1});
+            std::fill(depth.begin(),depth.end(),.5f);
+            c->UpdateSubresource(a.texture.Get(),0,nullptr,ref.data(),n*16,0);
+            f.jitter_x=0;
+        }
+        for(unsigned i=0;i<n*n;++i) edit[i]={1.1f+float(i%n)*.02f,1.2f,1.3f,1};
+        apply(true);
+        for(unsigned i=0;i<n*n;++i) edit[i]={1.1f+float(int(i%n)-4)*.02f,1.2f,1.3f,1};
+        std::fill(mv.begin(),mv.end(),std::array<float,2>{-4.f/n,0});
+        auto moved=apply(false), moved_fresh=apply(true);
+        for(unsigned y=1;y<n-1;++y) for(unsigned x=6;x<n-1;++x)
+            assert(std::abs(moved[y*n+x][0]-moved_fresh[y*n+x][0])<.001f);
+        std::fill(mv.begin(),mv.end(),std::array<float,2>{0,0});
+        // A new surface, cut, or offscreen reprojection must match a fresh
+        // resolve, rather than dragging the previous edit onto that surface.
+        f.jitter_x=0;
+        for(unsigned x=0;x<n*n;++x) edit[x]={1.1f+float(x%n)*.02f,1.2f,1.3f,1};
+        for(unsigned mode=0;mode<3;++mode) {
+            if(mode==0) std::fill(depth.begin(),depth.end(),.1f);
+            if(mode==1) std::fill(mv.begin(),mv.end(),std::array<float,2>{2,0});
+            auto actual=apply(mode==2);
+            auto fresh=apply(true);
+            for(unsigned i=0;i<n*n;++i) for(unsigned channel=0;channel<4;++channel)
+                assert(std::abs(actual[i][channel]-fresh[i][channel])<.0001f);
+        }
+        // A lighting change on an unchanged surface must discard the old edit.
+        std::fill(mv.begin(),mv.end(),std::array<float,2>{0,0});
+        for(unsigned i=0;i<n*n;++i) edit[i]={1.2f+float(i%n)*.02f,1.2f,1.3f,1};
+        apply(true);
+        for(auto &pixel:base) {pixel[0]*=3;pixel[1]*=3;pixel[2]*=3;}
+        for(auto &pixel:edit) pixel[0]-=.05f;
+        auto lit=apply(false), lit_fresh=apply(true);
+        for(unsigned i=0;i<n*n;++i) assert(std::abs(lit[i][0]-lit_fresh[i][0])<.0001f);
+        for(auto &pixel:base) {pixel[0]/=3;pixel[1]/=3;pixel[2]/=3;}
+        apply(true); for(auto &pixel:edit) pixel[0]-=.05f;
+        f.history_weight=0;
+        auto off=apply(false), off_fresh=apply(true); assert(off==off_fresh);
+        f.history_weight=.85f;
+        // A sharp native highlight should keep its native edge, attenuating
+        // the correction rather than amplifying a model's coarse edge.
+        for(unsigned y=0;y<n;++y) for(unsigned x=0;x<n;++x)
+            base[y*n+x]={x<n/2?.01f:32.f,x<n/2?.01f:32.f,x<n/2?.01f:32.f,.375f};
+        std::fill(edit.begin(),edit.end(),Pixel{1.5f,1.5f,1.5f,1});
+        auto edge=apply(true);
+        const unsigned at=8*n+n/2;
+        const float raw=hdr?16.f:.5f;
+        if(hdr) assert(std::abs(edge[at][0]-base[at][0])<raw*.4f);
+        else assert(std::abs(edge[at][0]-base[at][0]-.5f)<.0001f);
+        std::fill(base.begin(),base.end(),Pixel{2,4,.5f,.375f});
+        // Identity must immediately remove any previous correction.
+        edit=ref; auto identity=apply(false); assert(identity==base);
+    }
+    // A tiny edit in a dark low-resolution sample must not be multiplied
+    // into a bright native DLSS edge. The previous per-texel gain transfer
+    // turned .001 -> .02 into a 4x bright highlight here.
+    f.presr_residual=true; f.linear_hdr=true; f.jitter_x=.25f;
+    std::fill(base.begin(),base.end(),Pixel{32,32,32,.375f});
+    for(unsigned i=0;i<n*n;++i){
+        const bool dark=(i%n)<n/2;
+        ref[i]=dark?Pixel{.001f,.001f,.001f,1}:Pixel{32,32,32,1};
+        edit[i]=dark?Pixel{.02f,.02f,.02f,1}:ref[i];
+    }
+    c->UpdateSubresource(a.texture.Get(),0,nullptr,ref.data(),n*16,0);
+    auto halo=apply(true);
+    for(const auto &pixel:halo) assert(pixel[0]>=32 && pixel[0]<32.1f);
+    std::fill(base.begin(),base.end(),Pixel{2,4,.5f,.375f});
+    std::fill(ref.begin(),ref.end(),Pixel{1,1,1,1});
+    c->UpdateSubresource(a.texture.Get(),0,nullptr,ref.data(),n*16,0);
+    // Ordinary post-SR NR uses the same history with an unjittered model.
+    f.presr_residual=false;f.linear_hdr=false;f.jitter_x=0;images.Reset();
+    for(unsigned i=0;i<n*n;++i) edit[i]={1.2f+float(i%n)*.02f,1.2f,1.3f,1};
+    apply(true); for(auto &pixel:edit) pixel[0]+=.01f;
+    const auto remembered=apply(false), fresh=apply(true);
+    assert(remembered[8*n+8][0]<fresh[8*n+8][0]);
+    edit=ref;assert(apply(false)==base);
+    assert(images.StorageBytes()==std::uint64_t(n)*n*36); // RGBA32 resolve + two 10-byte history pairs.
+    f.temporal_residual=false; apply(false);
+    assert(images.StorageBytes()==std::uint64_t(n)*n*16);
+    images.Reset();assert(images.StorageBytes()==0);
+    std::cout<<"PASS: PreSR temporal shimmer attenuation, disocclusion/offscreen/cut rejection, HDR identity and alpha\n";
+}
+
 void run() {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -238,6 +503,18 @@ void run() {
     std::memcpy(&vx, mv_bytes.data(), 2);
     std::memcpy(&vy, mv_bytes.data() + 2, 2);
     assert(vx == 0x3400 && vy == 0xb000);
+    f.color_jittered = true;
+    f.motion_jitter_uv_x = -.125f;
+    if (!images.Prepare(device.Get(), f, 2, 2, prepared.uav.Get(), pdepth.uav.Get(), pmotion.uav.Get(), error))
+        throw std::runtime_error(error);
+    const auto jitter_depth = read(device.Get(), context.Get(), pdepth.texture.Get(), 4);
+    std::memcpy(&first_depth, jitter_depth.data(), sizeof(first_depth));
+    assert(std::abs(first_depth - .23f) < .00001f);
+    const auto jitter_motion = read(device.Get(), context.Get(), pmotion.texture.Get(), 4);
+    std::memcpy(&vx, jitter_motion.data(), 2);
+    assert(vx == 0x3000); // Raster-jitter delta is part of the pre-SR motion field.
+    f.color_jittered = false;
+    f.motion_jitter_uv_x = 0;
     std::vector<std::uint16_t> edited(2 * 2 * 4);
     for (unsigned p = 0; p < 4; ++p) {
         edited[p * 4] = 0x3900;
@@ -317,6 +594,8 @@ int main() {
     try {
         run();
         compressed_guides_and_strength();
+        presr_residual();
+        temporal_residual();
         std::cout << "PASS: NR active subrects, guide unjittering/motion units, residual detail, alpha, NaN "
                      "fallback and caller state\n";
         return 0;

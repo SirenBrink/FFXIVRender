@@ -1,5 +1,6 @@
 #include "xivrender/native_nr.hpp"
 #include "xivrender/app.hpp"
+#include "xivrender/nr_presr.hpp"
 #include <windows.h>
 #include <mutex>
 #include <atomic>
@@ -9,6 +10,8 @@ namespace {
 struct Host {
     std::mutex mutex;
     nr::Pipeline pipeline;
+    nr::PreSr presr;
+    std::uint64_t presr_applied = 0;
     std::filesystem::path root;
     std::atomic<ID3D11Device *> native_device{nullptr};
     ULONGLONG last_log = 0, last_applied = 0;
@@ -50,8 +53,9 @@ void attach_device(ID3D11Device *device) {
         s.native_device.store(device, std::memory_order_release);
     }
 }
-void after_upscale(const nr::FrameInput &input) {
+void process(const nr::FrameInput &input, bool before) {
     const auto cfg = settings_snapshot();
+    if (before && (!cfg.nr.enabled || !cfg.nr.generate_before_sr_apply_after)) return;
     const bool has_focus = focused();
     auto &s = host();
     std::lock_guard lock(s.mutex);
@@ -68,6 +72,7 @@ void after_upscale(const nr::FrameInput &input) {
             // immediate-context retirement remain beside native SR evaluation.
             // A quick off/on cycle must still retire the previous generation.
             s.pipeline.Retry();
+            s.presr.Reset();
             log_message("NR control applied on render thread=" + std::to_string(thread) +
                         ", enabled=" + std::to_string(cfg.nr.enabled) +
                         ", disable_requested=" + std::to_string(s.disable_requested) +
@@ -99,8 +104,19 @@ void after_upscale(const nr::FrameInput &input) {
             s.source_width = f.guide_width;
             s.source_height = f.guide_height;
         }
-        if (s.pipeline.Process(input, cfg.nr, has_focus))
-            s.last_applied = GetTickCount64();
+        if (before) {
+            std::string error;
+            if (!s.presr.Generate(s.native_device.load(),s.pipeline,input,cfg.nr,has_focus,error))
+                s.control_message = error;
+        } else if (cfg.nr.enabled && cfg.nr.generate_before_sr_apply_after) {
+            std::string error;
+            if (s.presr.Apply(s.native_device.load(),input,cfg.nr,error)) {
+                s.last_applied=GetTickCount64(); ++s.presr_applied;
+            } else s.control_message=error;
+        } else {
+            s.presr.Reset();
+            if (s.pipeline.Process(input, cfg.nr, has_focus)) s.last_applied = GetTickCount64();
+        }
         s.needs_service = s.pipeline.NeedsService();
         const auto status = s.pipeline.Status();
         const auto now = GetTickCount64();
@@ -131,6 +147,11 @@ void after_upscale(const nr::FrameInput &input) {
         log_message("NR frame exception; clean native DLSS retained");
     }
 }
+void before_upscale(const nr::FrameInput &input) { process(input,true); }
+void after_upscale(const nr::FrameInput &input) { process(input,false); }
+void cancel_presr() {
+    auto &s=host(); std::lock_guard lock(s.mutex); s.presr.Cancel();
+}
 bool needs_service() {
     return host().needs_service.load(std::memory_order_acquire);
 }
@@ -152,9 +173,15 @@ void enabled_changed(bool enabled) {
     s.needs_service = true;
 }
 nr::PipelineStatus snapshot() {
+    const bool presr = settings_snapshot().nr.generate_before_sr_apply_after;
     auto &s = host();
     std::lock_guard lock(s.mutex);
     auto status = s.pipeline.Status();
+    status.presr_storage_bytes=s.presr.StorageBytes();
+    if (presr) {
+        status.applied=s.presr_applied;
+        if (status.active) status.message="PreSR active: NR before DLSS, matched edit after DLSS";
+    }
     if (!s.control_message.empty()) {
         status.active = false;
         status.message = s.control_message;
@@ -180,8 +207,10 @@ void shutdown(unsigned timeout_ms) {
     std::string error;
     if (!s.pipeline.Shutdown(timeout_ms, error))
         log_message("NR teardown pending safe GPU retirement: " + error);
-    else
+    else {
+        s.presr.Reset();
         s.native_device.store(nullptr, std::memory_order_release);
+    }
     if (!s.pipeline.NeedsService()) {
         s.render_thread = 0;
         s.disable_requested = s.retry_requested = false;

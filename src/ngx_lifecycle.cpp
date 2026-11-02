@@ -4,8 +4,10 @@
 #include <MinHook.h>
 #include <wrl/client.h>
 #include <mutex>
+#include <atomic>
 namespace xivrender::ngx {
 namespace {
+std::atomic<void(*)()> before_shutdown{nullptr};
 using Legacy = NVSDK_NGX_Result(NVSDK_CONV *)();
 // Driver export ABI (also used by the local OptiScaler NVNGXProxy): the
 // static SDK's public one-argument wrapper supplies this optional counter.
@@ -16,14 +18,14 @@ struct State {
     Legacy legacy = nullptr;
     Specific specific = nullptr;
     void *legacy_target = nullptr, *specific_target = nullptr;
-    bool installed = false, managed = false, completed = false;
+    bool installed = false, managed = false, completed = false, preparing = false;
     unsigned remaining = 0;
     ID3D11Device *identity = nullptr;
 };
 State &state() { static auto *s = new State; return *s; }
 NVSDK_NGX_Result finish(ID3D11Device *requested, unsigned *remaining) {
     auto &s = state();
-    std::lock_guard lock(s.mutex);
+    std::unique_lock lock(s.mutex);
     if (requested && requested != s.identity)
         return s.specific(requested, remaining);
     if (s.completed) {
@@ -31,6 +33,15 @@ NVSDK_NGX_Result finish(ID3D11Device *requested, unsigned *remaining) {
         return NVSDK_NGX_Result_Success;
     }
     if (!s.device) return NVSDK_NGX_Result_FAIL_PlatformError;
+    // Never let another caller (or recursive driver callback) overtake the
+    // preview drain. Waiting here could invert the native graphics lock.
+    if(s.preparing){if(remaining)*remaining=0;return NVSDK_NGX_Result_FAIL_PlatformError;}
+    if(auto callback=before_shutdown.exchange(nullptr)){
+        s.preparing=true;lock.unlock();
+        try{callback();}catch(...){lock.lock();s.preparing=false;before_shutdown=callback;return NVSDK_NGX_Result_FAIL_PlatformError;}
+        lock.lock();s.preparing=false;
+        if(s.completed){if(remaining)*remaining=s.remaining;return NVSDK_NGX_Result_Success;}
+    }
     unsigned count = 0;
     const auto result = s.specific(s.device.Get(), &count);
     fg::diagnostics::event("ngx.native_device_shutdown", 0, unsigned(result), count);
@@ -49,6 +60,7 @@ NVSDK_NGX_Result NVSDK_CONV specific_shutdown(ID3D11Device *device, unsigned *re
     return finish(device, remaining);
 }
 }
+void before_native_shutdown(void (*callback)()){before_shutdown=callback;}
 bool guard_native_shutdown(ID3D11Device *device, std::string &error, HMODULE runtime) {
     auto &s = state();
     std::lock_guard lock(s.mutex);

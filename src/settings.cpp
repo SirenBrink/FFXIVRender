@@ -111,6 +111,7 @@ const std::vector<Field> &fields() {
     }
     static const std::vector<Field> list = [] {
         std::vector<Field> result = {
+            FIELD("general", "logging", logging),
             FIELD("dlss", "enabled", dlss.enabled),
             FIELD("dlss", "quality", dlss.quality),
             FIELD("dlss", "model_preset", dlss.model_preset),
@@ -121,6 +122,8 @@ const std::vector<Field> &fields() {
             FIELD("frame_generation", "factor", fg.factor),
             FIELD("frame_generation", "dynamic", fg.dynamic),
             FIELD("frame_generation", "target_fps", fg.target_fps),
+            FIELD("frame_generation", "max_output_fps", fg.max_output_fps),
+            FIELD("frame_generation", "vrr_presentation", fg.vrr_presentation),
             FIELD("frame_generation", "model_preset", fg.model_preset),
             FIELD("frame_generation", "hdr_input", fg.hdr_input),
             FIELD("frame_generation", "experimental_xefg_5x_6x", fg.experimental_xefg_5x_6x),
@@ -167,8 +170,10 @@ const std::vector<Field> &fields() {
             FIELD("hdr", "screenshot_key", hdr.screenshot_key),
             FIELD("hdr", "upgrade_game_screenshots", hdr.upgrade_game_screenshots),
             FIELD("reshade", "automatic_depth", reshade.automatic_depth),
-            FIELD("reshade", "rest_hud_isolation", reshade.rest_hud_isolation),
+            FIELD("reshade", "automatic_rtgi_scale", reshade.automatic_rtgi_scale),
+            FIELD("reshade", "native_guides", reshade.native_guides),
             FIELD("preview", "dlss", preview.dlss),
+            FIELD("preview", "effects", preview.effects),
             FIELD("preview", "nr", preview.nr),
             FIELD("preview", "nr_instance_limit", preview.nr_instance_limit),
         };
@@ -302,6 +307,8 @@ std::vector<std::string> normalize_settings(Settings &settings) {
     range(settings.hdr.screenshot_key, 1u, 255u, defaults.hdr.screenshot_key, "hdr.screenshot_key");
     range(settings.preview.nr_instance_limit, 1u, 4u, defaults.preview.nr_instance_limit,
           "preview.nr_instance_limit");
+    range(settings.fg.max_output_fps,0.f,1000.f,0.f,"frame_generation.max_output_fps");
+    if(settings.fg.max_output_fps>0&&settings.fg.max_output_fps<30)settings.fg.max_output_fps=30;
     return warnings;
 }
 

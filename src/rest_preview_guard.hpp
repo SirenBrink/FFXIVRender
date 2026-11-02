@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <MinHook.h>
+#include <array>
+#include <mutex>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace preview_guard {
+thread_local unsigned private_depth=0;
+inline std::atomic<bool> ready{false};
+inline std::atomic<uint64_t> suppressed{0};
+inline std::atomic<uint64_t> forwarded{0};
+inline std::atomic<HMODULE> owner{nullptr};
+inline std::mutex mutex;
+inline std::vector<void*> callbacks;
+inline std::array<void*,3> exports{};
+using Register=void(*)(reshade::addon_event,void*);
+using Overlay=void(*)(const char*,void(*)(reshade::api::effect_runtime*));
+using Unregister=void(*)(void*);
+inline Register original_register=nullptr;
+inline Overlay original_overlay=nullptr;
+inline Unregister original_unregister=nullptr;
+
+bool from_rest(void* address){
+    HMODULE module=nullptr;wchar_t path[32768]{};
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(address),&module)||!GetModuleFileNameW(module,path,32768))return false;
+    auto name=wcsrchr(path,L'\\');name=name?name+1:path;
+    if(_wcsicmp(name,L"ReshadeEffectShaderToggler.addon64")&&_wcsicmp(name,L"ReshadeEffectShaderToggler.addon"))return false;
+    owner=module;return true;
+}
+
+// Detour the registered function itself: ReShade keeps its original callback
+// pointer, owner attribution, ordering and unregister behavior. Only callbacks
+// from REST are guarded, and only inside an addon-owned preview operation.
+template<class> struct Bank;
+template<class R,class... A> struct Bank<R(*)(A...)>{
+    using Fn=R(*)(A...);
+    inline static std::array<std::atomic<Fn>,32> originals{};
+    inline static size_t count=0;
+    template<size_t I> static R call(A... args){
+        if(private_depth){++suppressed;if constexpr(!std::is_void_v<R>)return R{};else return;}
+        if(auto fn=originals[I].load()){++forwarded;return fn(std::forward<A>(args)...);}
+        if constexpr(!std::is_void_v<R>)return R{};
+    }
+    template<size_t... I>static constexpr auto entries(std::index_sequence<I...>){return std::array<Fn,sizeof...(I)>{&call<I>...};}
+    static bool attach(void* address){
+        constexpr auto wrappers=entries(std::make_index_sequence<32>{});
+        if(count==wrappers.size())return false;
+        void* trampoline=nullptr;
+        if(MH_CreateHook(address,reinterpret_cast<void*>(wrappers[count]),&trampoline)!=MH_OK)return false;
+        originals[count]=reinterpret_cast<Fn>(trampoline);
+        if(MH_EnableHook(address)!=MH_OK){originals[count]=nullptr;MH_RemoveHook(address);return false;}
+        ++count;callbacks.push_back(address);return true;
+    }
+};
+template<class Fn>void protect(void* callback){
+    std::lock_guard lock(mutex);
+    if(std::find(callbacks.begin(),callbacks.end(),callback)!=callbacks.end())return;
+    if(!Bank<Fn>::attach(callback)){
+        ready=false;reshade::log::message(reshade::log::level::error,"Preview REST guard could not protect a callback; private preview runtime creation blocked.");
+    }
+}
+void register_event(reshade::addon_event event,void* callback){
+    if(from_rest(callback))switch(event){
+#define GUARD(e) case reshade::addon_event::e:protect<reshade::addon_event_traits<reshade::addon_event::e>::decl>(callback);break
+        GUARD(init_effect_runtime);GUARD(destroy_effect_runtime);
+        GUARD(reshade_present);GUARD(reshade_begin_effects);GUARD(reshade_finish_effects);
+        GUARD(reshade_reloaded_effects);GUARD(reshade_set_uniform_value);GUARD(reshade_set_technique_state);
+        GUARD(reshade_overlay);GUARD(reshade_screenshot);GUARD(reshade_render_technique);
+        GUARD(reshade_set_effects_state);GUARD(reshade_set_current_preset_path);GUARD(reshade_reorder_techniques);
+        GUARD(reshade_open_overlay);GUARD(reshade_overlay_uniform_variable);GUARD(reshade_overlay_technique);
+#undef GUARD
+        default:break;
+    }
+    original_register(event,callback);
+}
+void register_overlay(const char* name,void(*callback)(reshade::api::effect_runtime*)){
+    if(from_rest(reinterpret_cast<void*>(callback)))protect<decltype(callback)>(reinterpret_cast<void*>(callback));
+    original_overlay(name,callback);
+}
+void remove_callbacks(){
+    std::lock_guard lock(mutex);
+    for(auto target:callbacks){MH_DisableHook(target);MH_RemoveHook(target);}callbacks.clear();owner=nullptr;
+}
+void unregister_addon(void* module){
+    original_unregister(module);
+    if(module==owner.load())remove_callbacks();
+}
+bool available(){
+    const auto rest=GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64");
+    const auto other=GetModuleHandleW(L"ReshadeEffectShaderToggler.addon");
+    return ready&&(!rest||owner==rest)&&(!other||owner==other);
+}
+bool initialize(HMODULE host){
+    const auto status=MH_Initialize();if(status!=MH_OK&&status!=MH_ERROR_ALREADY_INITIALIZED)return false;
+    exports={reinterpret_cast<void*>(GetProcAddress(host,"ReShadeRegisterEvent")),
+        reinterpret_cast<void*>(GetProcAddress(host,"ReShadeRegisterOverlay")),
+        reinterpret_cast<void*>(GetProcAddress(host,"ReShadeUnregisterAddon"))};
+    if(!exports[0]||!exports[1]||!exports[2])return false;
+    if(MH_CreateHook(exports[0],reinterpret_cast<void*>(&register_event),reinterpret_cast<void**>(&original_register))!=MH_OK ||
+       MH_CreateHook(exports[1],reinterpret_cast<void*>(&register_overlay),reinterpret_cast<void**>(&original_overlay))!=MH_OK ||
+       MH_CreateHook(exports[2],reinterpret_cast<void*>(&unregister_addon),reinterpret_cast<void**>(&original_unregister))!=MH_OK)return false;
+    for(auto target:exports)if(MH_EnableHook(target)!=MH_OK)return false;
+    ready=true;return true;
+}
+void shutdown(){
+    ready=false;remove_callbacks();
+    for(auto target:exports)if(target){MH_DisableHook(target);MH_RemoveHook(target);}
+}
+}

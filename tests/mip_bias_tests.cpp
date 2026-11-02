@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include <xivrender/mip_bias.hpp>
+#include <d3d11_1.h>
 #include <MinHook.h>
 #include <cassert>
 #include <cmath>
@@ -120,6 +121,26 @@ int main() {
     context->PSGetSamplers(0, 1, &observed);
     assert(observed == world);
     assert(std::abs(current() - expected) < .0001f);
+    // A preview swaps native state, binds its own samplers, then restores the
+    // world state. The logical game binding must survive that entire cycle.
+    ComPtr<ID3D11Device1> d1;ComPtr<ID3D11DeviceContext1> c1;
+    check(device.As(&d1));check(context.As(&c1));
+    ComPtr<ID3DDeviceContextState> privateState,worldState;
+    D3D_FEATURE_LEVEL level=D3D_FEATURE_LEVEL_11_0,chosen{};
+    check(d1->CreateDeviceContextState(0,&level,1,D3D11_SDK_VERSION,__uuidof(ID3D11Device),&chosen,&privateState));
+    {
+        PrivateBindings privateBindings;
+        c1->SwapDeviceContextState(privateState.Get(),&worldState);
+        auto* privateSampler=zero.Get();context->PSSetSamplers(0,1,&privateSampler);
+        ComPtr<ID3D11SamplerState> own;context->PSGetSamplers(0,1,&own);assert(own==zero);
+        {PrivateBindings nested;context->PSSetSamplers(0,1,&privateSampler);}
+        c1->SwapDeviceContextState(worldState.Get(),nullptr);
+    }
+    observed.Reset();context->PSGetSamplers(0,1,&observed);
+    assert(observed==world);
+    update(false,0,0);
+    observed.Reset();context->PSGetSamplers(0,1,&observed);assert(observed==world);
+    update(true,2560,3840);
     ComPtr<ID3D11Device> other;
     ComPtr<ID3D11DeviceContext> otherContext;
     check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &other,

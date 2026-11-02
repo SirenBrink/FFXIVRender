@@ -14,8 +14,14 @@ struct SourceFrame {
     unsigned motion_width = 0, motion_height = 0, motion_x = 0, motion_y = 0;
     float jitter_x = 0, jitter_y = 0;
     float motion_scale_x = 1, motion_scale_y = 1;
+    float motion_jitter_uv_x = 0, motion_jitter_uv_y = 0;
     bool depth_inverted = true;
     bool linear_hdr = false;
+    // PreSR input and guides share the raster jitter. Its reconstructed
+    // clean/edit pair is sampled together when transferring to native SR.
+    bool color_jittered = false, presr_residual = false;
+    bool temporal_residual = false, reset_residual = true;
+    float history_weight = .85f;
 };
 
 // Uses a private D3D11 context-state object and restores the caller's complete
@@ -36,6 +42,7 @@ class Images {
                    ID3D11ShaderResourceView *model_output, std::string &error,
                    const NeuralRenderingSettings *settings = nullptr);
     void Reset();
+    std::uint64_t StorageBytes() const;
 
   private:
     struct Impl;

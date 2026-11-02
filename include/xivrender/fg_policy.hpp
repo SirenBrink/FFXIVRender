@@ -5,12 +5,13 @@
 #include <algorithm>
 #include <cmath>
 namespace xivrender::fg {
-inline unsigned presentation_flags(FrameGeneration provider, unsigned interval, unsigned flags,
+inline unsigned presentation_flags(FrameGeneration, unsigned interval, unsigned flags,
                                    bool windowed_tearing_supported) {
     flags &= ~DXGI_PRESENT_DO_NOT_WAIT;
     if (interval) return flags & ~DXGI_PRESENT_ALLOW_TEARING;
-    if (provider == FrameGeneration::XeFG && windowed_tearing_supported)
+    if (windowed_tearing_supported)
         flags |= DXGI_PRESENT_ALLOW_TEARING;
+    else flags &= ~DXGI_PRESENT_ALLOW_TEARING;
     return flags;
 }
 // Latency reduction also benefits ordinary real frames. The legacy INI key
@@ -39,9 +40,9 @@ inline unsigned maximum_factor(FrameGeneration backend, unsigned runtime_max, bo
     if (backend == FrameGeneration::Off)
         return 1;
     if (backend == FrameGeneration::FsrFG)
-        return std::min(fsr_mfg ? 4u : 2u, runtime_max);
+        return std::min(fsr_mfg ? 6u : 2u, runtime_max);
     if (backend == FrameGeneration::XeFG)
-        return std::min(unlock ? 4u : runtime_max, std::max(2u, runtime_max));
+        return std::min(unlock ? 6u : runtime_max, std::max(2u, runtime_max));
     return std::min(6u, runtime_max);
 }
 inline bool supported_format(FrameGeneration backend, DXGI_FORMAT format, bool hdr) {

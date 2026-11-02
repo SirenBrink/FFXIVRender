@@ -1,8 +1,9 @@
 param(
-    [string]$GameDirectory = 'C:\Program Files (x86)\Steam\steamapps\common\FINAL FANTASY XIV Online\game',
+    [string]$GameDirectory = 'F:\GamesSSD\Steam\steamapps\common\FINAL FANTASY XIV Online\game',
     [switch]$EnableHdrTest,
     [switch]$EnableFgTest,
     [switch]$EnableFsrMfgTest,
+    [switch]$EnablePreSrTest,
     [switch]$PreflightOnly,
     # Explicit development install when the user chooses gameplay validation
     # instead of desktop FG probes. Never manufacture passing test receipts.
@@ -22,6 +23,26 @@ if (-not (Test-Path -LiteralPath (Join-Path $taskGame 'dxgi.dll'))) { throw 'Ins
 if ((Get-Item -LiteralPath (Join-Path $taskGame 'dxgi.dll')).VersionInfo.ProductName -ne 'ReShade') { throw 'The existing DXGI loader is not identified as ReShade.' }
 if (-not (Test-Path -LiteralPath (Join-Path $taskRoot 'build/tests-passed.stamp'))) { throw 'Build and pass the test suite before installing.' }
 $taskAddon = Join-Path $taskRoot 'build/XIVRender.addon64'
+$taskXePacing=Get-Content -LiteralPath (Join-Path $taskRoot 'build/xefg-pacing-passed.json') -Raw | ConvertFrom-Json
+if($taskXePacing.schema -ne 1 -or -not $taskXePacing.passed){throw 'Run tools/test-xefg-pacing.ps1 before installation.'}
+foreach($taskInput in $taskXePacing.sha256.PSObject.Properties){
+    if((Get-FileHash -LiteralPath $taskInput.Name).Hash -ne $taskInput.Value){throw 'XeFG pacing validation inputs changed; repeat the test.'}
+}
+$taskLimits=Get-Content -LiteralPath (Join-Path $taskRoot 'build/fg-limits-passed.json') -Raw | ConvertFrom-Json
+if($taskLimits.schema -ne 1 -or -not $taskLimits.passed){throw 'Run tools/test-fg-limits.ps1 before installation.'}
+foreach($taskInput in $taskLimits.sha256.PSObject.Properties){
+    if((Get-FileHash -LiteralPath $taskInput.Name).Hash -ne $taskInput.Value){throw 'FG output limit validation inputs changed; repeat the test.'}
+}
+$taskAda=Get-Content -LiteralPath (Join-Path $taskRoot 'build/ada-runtime-passed.json') -Raw | ConvertFrom-Json
+if(-not $taskAda.passed){throw 'Run tools/test-ada-runtime.ps1 before installation.'}
+foreach($taskInput in $taskAda.sha256.PSObject.Properties){
+    if((Get-FileHash -LiteralPath $taskInput.Name).Hash -ne $taskInput.Value){throw 'Ada runtime validation inputs changed; repeat the test.'}
+}
+$taskGuides=Get-Content -LiteralPath (Join-Path $taskRoot 'build/native-guides-passed.json') -Raw | ConvertFrom-Json
+if(-not $taskGuides.passed -or -not $taskGuides.rtgi_scale_passed){throw 'Run native guide integration with RtgiScaleTest before installation.'}
+foreach($taskInput in $taskGuides.sha256.PSObject.Properties){
+    if((Get-FileHash -LiteralPath $taskInput.Name).Hash -ne $taskInput.Value){throw 'Native guide validation inputs changed; repeat the test.'}
+}
 $taskEnabler = Join-Path $taskRoot 'runtime/fg/dlss-enabler-headless.dll'
 if ((Get-FileHash -LiteralPath $taskEnabler).Hash -ne '1A2807D50C13BC4FABC19EED3B50680E2FF49BCF2B35D3505B359E944BC7DFA4') {
     throw 'The private DLSS Enabler adaptation does not match its validated hash; use tools/prepare-enabler-headless.py.'
@@ -34,7 +55,12 @@ foreach ($taskInput in $taskMfgReShade.sha256.PSObject.Properties) {
         throw 'Enabler ReShade validation inputs changed; repeat the test.'
     }
 }
-if (-not $taskMfg.passed -or -not $taskMfg.pixel_interpolation_passed -or -not $taskMfg.live_pq_passed -or
+if ($taskMfg.schema -ne 9 -or -not $taskMfg.ui_coverage_passed -or -not $taskMfg.extended_mfg_passed -or -not $taskMfg.object_composition_passed -or -not $taskMfg.composed_motion_passed -or -not $taskMfg.native_ui_motion_passed -or -not $taskMfg.cold_nr_startup_passed -or -not $taskMfg.startup_stall_passed -or -not $taskMfg.timeout_ownership_passed -or -not $taskMfg.early_queue_wait_passed -or -not $taskMfg.sharp_edges_passed -or -not $taskMfg.gpu_cadence_passed -or -not $taskMfg.queue_isolation_passed -or -not $taskMfg.pacing_passed -or
+    -not $taskMfg.nonblocking_retirement_passed -or -not $taskMfg.precision_wait_passed -or
+    $taskMfg.sha256.sequence_probe -ne (Get-FileHash (Join-Path $taskRoot 'build/fg_sequence_probe.exe')).Hash -or
+    $taskMfg.sha256.timer_probe -ne (Get-FileHash (Join-Path $taskRoot 'build/enabler_timer_probe.exe')).Hash -or
+    $taskMfg.sha256.queue_probe -ne (Get-FileHash (Join-Path $taskRoot 'build/enabler_queue_probe.exe')).Hash -or
+    -not $taskMfg.passed -or -not $taskMfg.pixel_interpolation_passed -or -not $taskMfg.live_pq_passed -or
     -not $taskMfg.nr_pq_passed -or $taskMfg.sha256.addon -ne (Get-FileHash $taskAddon).Hash -or
     $taskMfg.sha256.runtime -ne (Get-FileHash $taskEnabler).Hash -or
     $taskMfg.sha256.probe -ne (Get-FileHash (Join-Path $taskRoot 'build/fg_probe.exe')).Hash) {
@@ -47,6 +73,7 @@ if (-not (Test-Path -LiteralPath $taskNrAcceptance)) { throw $taskNrTestHint }
 try { $taskNrPassed = Get-Content -LiteralPath $taskNrAcceptance -Raw | ConvertFrom-Json } catch { throw $taskNrTestHint }
 if ($taskNrPassed.schema -ne 2 -or $taskNrPassed.passed -ne $true -or $taskNrPassed.host_controls_passed -ne $true -or $taskNrPassed.private_device_passed -ne $true) { throw $taskNrTestHint }
 $taskNrExpected = [ordered]@{
+    phase = Join-Path $taskRoot 'build/00_XIVRenderPhase.addon64'
     addon = $taskAddon
     shim = Join-Path $taskRoot 'build/runtime/XIVRender_nvngx.dll_nr.dll'
     model_default = Join-Path $taskRoot 'runtime/nr/310.9.16-compat/nvngx_dlssnr.dll'
@@ -69,7 +96,29 @@ $taskHdrAcceptance = Join-Path $taskRoot 'build/hdr-reshade-passed.json'
 $taskHdrHint = 'Run tools/test-hdr-with-reshade.ps1 against this build and the installed ReShade/REST before installing.'
 if (-not (Test-Path -LiteralPath $taskHdrAcceptance)) { throw $taskHdrHint }
 $taskHdrPassed = Get-Content -LiteralPath $taskHdrAcceptance -Raw | ConvertFrom-Json
-if ($taskHdrPassed.schema -ne 2 -or $taskHdrPassed.deferred_passed -ne $true -or $taskHdrPassed.passed -ne $true -or $taskHdrPassed.effects_initialized -ne $true) { throw $taskHdrHint }
+if ($taskHdrPassed.schema -ne 2 -or $taskHdrPassed.screenshots_passed -ne $true -or $taskHdrPassed.deferred_passed -ne $true -or $taskHdrPassed.passed -ne $true -or $taskHdrPassed.effects_initialized -ne $true) { throw $taskHdrHint }
+$taskPreviewReceipt=Join-Path $taskRoot 'build/preview-passed.json'
+$taskPreviewDepthPath=Join-Path $taskRoot 'build/preview-depth-passed.json'
+if(-not(Test-Path -LiteralPath $taskPreviewDepthPath)){throw 'Run tools/test-preview-depth.ps1 against the final build.'}
+$taskPreviewDepth=Get-Content -LiteralPath $taskPreviewDepthPath -Raw|ConvertFrom-Json
+if($taskPreviewDepth.schema -ne 1 -or $taskPreviewDepth.passed -ne $true -or
+   $taskPreviewDepth.sha256.addon -ne (Get-FileHash -LiteralPath $taskAddon).Hash -or
+   $taskPreviewDepth.sha256.probe -ne (Get-FileHash -LiteralPath (Join-Path $taskRoot 'build/preview_effects_probe.exe')).Hash -or
+   $taskPreviewDepth.sha256.glamayre -ne (Get-FileHash -LiteralPath (Join-Path $GameDirectory 'reshade-shaders/Shaders/Glamayre_Fast_Effects.fx')).Hash){throw 'Preview depth acceptance does not match final inputs.'}
+$taskPreviewEffectsPath=Join-Path $taskRoot 'build/preview-effects-passed.json'
+if(-not(Test-Path -LiteralPath $taskPreviewEffectsPath)){throw 'Run tools/test-preview-effects.ps1 against the final build.'}
+$taskPreviewEffects=Get-Content -LiteralPath $taskPreviewEffectsPath -Raw|ConvertFrom-Json
+if($taskPreviewEffects.schema -ne 5 -or $taskPreviewEffects.disabled_storage_passed -ne $true -or $taskPreviewEffects.unicode_paths_passed -ne $true -or $taskPreviewEffects.toggle_retirement_passed -ne $true -or $taskPreviewEffects.sampler_isolation_passed -ne $true -or $taskPreviewEffects.rest_lifetime_passed -ne $true -or $taskPreviewEffects.passed -ne $true -or
+   $taskPreviewEffects.sha256.phase -ne (Get-FileHash -LiteralPath (Join-Path $taskRoot 'build/00_XIVRenderPhase.addon64')).Hash -or
+   $taskPreviewEffects.sha256.addon -ne (Get-FileHash -LiteralPath $taskAddon).Hash -or
+   $taskPreviewEffects.sha256.probe -ne (Get-FileHash -LiteralPath (Join-Path $taskRoot 'build/preview_effects_probe.exe')).Hash -or
+   $taskPreviewEffects.sha256.reshade -ne (Get-FileHash -LiteralPath (Join-Path $GameDirectory 'dxgi.dll')).Hash -or
+   $taskPreviewEffects.sha256.guides -ne (Get-FileHash -LiteralPath (Join-Path $taskRoot 'shaders/XIVRender_Guides.fx')).Hash){throw 'Preview effect acceptance does not match final inputs.'}
+if(-not(Test-Path -LiteralPath $taskPreviewReceipt)){throw 'Run tools/test-preview.ps1 against the final build.'}
+$taskPreview=Get-Content -LiteralPath $taskPreviewReceipt -Raw|ConvertFrom-Json
+if($taskPreview.schema -ne 3 -or $taskPreview.hdr_temporal_passed -ne $true -or $taskPreview.regression_reproduced -ne $true -or $taskPreview.main_temporal_passed -ne $true -or $taskPreview.passed -ne $true -or $taskPreview.sha256.addon -ne (Get-FileHash -LiteralPath $taskAddon).Hash -or
+   $taskPreview.sha256.probe -ne (Get-FileHash -LiteralPath (Join-Path $taskRoot 'build/diagnostics/XIVRenderPreview_nvngx.dll_sr.dll')).Hash -or
+   $taskPreview.sha256.native -ne (Get-FileHash -LiteralPath (Join-Path $GameDirectory 'nvngx_dlss.dll')).Hash){throw 'Preview acceptance does not match final inputs.'}
 $taskHdrExpected = [ordered]@{
  addon=$taskAddon
  probe=Join-Path $taskRoot 'build/hdr_output_probe.exe'
@@ -126,7 +175,7 @@ foreach ($taskRelative in $taskRuntimeFiles) {
 }
 foreach ($taskRelative in @('LICENSE','THIRD_PARTY_NOTICES.md','docs/NATIVE_NR.md','docs/NATIVE_HDR.md',
     'docs/FRAME_GENERATION.md','docs/FIRST_TEST.md','docs/FG_DIAGNOSTICS.md','docs/REPAIR_STATUS.md',
-    'tools/analyze_fg_recording.py','include/xivrender/renodx/LICENSE','include/xivrender/renodx/NOTICE.md')) {
+    'tools/analyze_fg_recording.py','shaders/XIVRender_Guides.fx','include/xivrender/renodx/LICENSE','include/xivrender/renodx/NOTICE.md')) {
     if (-not (Test-Path -LiteralPath (Join-Path $taskRoot $taskRelative) -PathType Leaf)) { throw "Missing install input: $taskRelative" }
 }
 if ($PreflightOnly) {
@@ -152,6 +201,8 @@ foreach($taskLog in @('XIVRender.log','ReShade.log','XIVRender.ini','ReShade.ini
 }
 $taskFiles = [Collections.Generic.List[object]]::new()
 $taskMoved = [Collections.Generic.List[object]]::new()
+. (Join-Path $PSScriptRoot 'install-transaction.ps1')
+$taskTransaction=New-XivInstallTransaction $taskGame $taskBackup
 
 function Destination([string]$Relative) {
     $taskResolved = [IO.Path]::GetFullPath((Join-Path $taskGame $Relative))
@@ -159,25 +210,14 @@ function Destination([string]$Relative) {
     return $taskResolved
 }
 function InstallFile([string]$Source, [string]$Relative) {
-    $taskTarget = Destination $Relative
-    $taskSourceHash = (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash
-    if (Test-Path -LiteralPath $taskTarget) {
-        if ((Get-FileHash -LiteralPath $taskTarget -Algorithm SHA256).Hash -eq $taskSourceHash) {
-            $taskFiles.Add([pscustomobject]@{file=$Relative;sha256=$taskSourceHash;bytes=(Get-Item -LiteralPath $taskTarget).Length})
-            return
-        }
-        $taskSaved = Join-Path $taskBackup ('previous/' + $Relative)
-        New-Item -ItemType Directory -Path (Split-Path $taskSaved) -Force | Out-Null
-        Copy-Item -LiteralPath $taskTarget -Destination $taskSaved
-    }
-    New-Item -ItemType Directory -Path (Split-Path $taskTarget) -Force | Out-Null
-    Copy-Item -LiteralPath $Source -Destination $taskTarget -Force
-    if ((Get-FileHash -LiteralPath $taskTarget -Algorithm SHA256).Hash -ne $taskSourceHash) { throw "Installed file verification failed: $Relative" }
-    $taskFiles.Add([pscustomobject]@{file=$Relative;sha256=$taskSourceHash;bytes=(Get-Item -LiteralPath $taskTarget).Length})
+    $taskFiles.Add((Set-XivInstallFile $taskTransaction $Source $Relative))
 }
 
 # Explicit production whitelist. Never copy build directories or mock fixtures.
+try {
 InstallFile $taskAddon 'XIVRender.addon64'
+InstallFile (Join-Path $taskRoot 'shaders/XIVRender_Guides.fx') 'reshade-shaders/Shaders/XIVRender_Guides.fx'
+InstallFile (Join-Path $taskRoot 'build/00_XIVRenderPhase.addon64') '00_XIVRenderPhase.addon64'
 if (-not (Test-Path -LiteralPath (Destination 'XIVRender.ini'))) {
     $taskConfig = Join-Path $taskBackup 'default-XIVRender.ini'
     & (Join-Path $taskRoot 'build/configure_settings.exe') $taskConfig
@@ -195,41 +235,45 @@ InstallFile (Join-Path $taskRoot 'docs/NATIVE_HDR.md') 'XIVRender/NATIVE_HDR.md'
 InstallFile (Join-Path $taskRoot 'docs/FRAME_GENERATION.md') 'XIVRender/FRAME_GENERATION.md'
 InstallFile (Join-Path $taskRoot 'docs/FG_DIAGNOSTICS.md') 'XIVRender/FG_DIAGNOSTICS.md'
 InstallFile (Join-Path $taskRoot 'docs/REPAIR_STATUS.md') 'XIVRender/REPAIR_STATUS.md'
+InstallFile (Join-Path $taskRoot 'docs/PRE_RELEASE_AUDIT.md') 'XIVRender/PRE_RELEASE_AUDIT.md'
+InstallFile (Join-Path $taskRoot 'docs/FSR_MFG_PACING.md') 'XIVRender/FSR_MFG_PACING.md'
 InstallFile (Join-Path $taskRoot 'tools/analyze_fg_recording.py') 'XIVRender/tools/analyze_fg_recording.py'
 InstallFile (Join-Path $taskRoot 'include/xivrender/renodx/LICENSE') 'XIVRender/renodx/LICENSE'
 InstallFile (Join-Path $taskRoot 'include/xivrender/renodx/NOTICE.md') 'XIVRender/renodx/NOTICE.md'
 if ($EnableHdrTest) {
+    Save-XivInstallOriginal $taskTransaction 'XIVRender.ini'
     $taskConfig = Destination 'XIVRender.ini'
-    $taskSavedConfig = Join-Path $taskBackup 'previous/XIVRender.ini'
-    New-Item -ItemType Directory -Path (Split-Path $taskSavedConfig) -Force | Out-Null
-    Copy-Item -LiteralPath $taskConfig -Destination $taskSavedConfig -Force
     & (Join-Path $taskRoot 'build/configure_settings.exe') $taskConfig --hdr-test
     if ($LASTEXITCODE -ne 0) { throw 'Could not prepare HDR test settings.' }
     $taskFiles.Add([pscustomobject]@{file='XIVRender.ini';sha256=(Get-FileHash -LiteralPath $taskConfig).Hash;bytes=(Get-Item -LiteralPath $taskConfig).Length})
 }
 if ($EnableFsrMfgTest) {
+    Save-XivInstallOriginal $taskTransaction 'XIVRender.ini'
     $taskConfig = Destination 'XIVRender.ini'
-    $taskSavedConfig = Join-Path $taskBackup 'previous/XIVRender.ini'
-    New-Item -ItemType Directory -Path (Split-Path $taskSavedConfig) -Force | Out-Null
-    if (-not (Test-Path -LiteralPath $taskSavedConfig)) { Copy-Item -LiteralPath $taskConfig -Destination $taskSavedConfig }
     & (Join-Path $taskRoot 'build/configure_settings.exe') $taskConfig --fsr-mfg
     if ($LASTEXITCODE -ne 0) { throw 'Could not enable the FSR MFG option.' }
     $taskFiles.Add([pscustomobject]@{file='XIVRender.ini';sha256=(Get-FileHash -LiteralPath $taskConfig).Hash;bytes=(Get-Item -LiteralPath $taskConfig).Length})
 }
 if($EnableFgTest){
+    Save-XivInstallOriginal $taskTransaction 'XIVRender.ini'
     $taskConfig=Destination 'XIVRender.ini'
-    $taskSavedConfig=Join-Path $taskBackup 'previous/XIVRender.ini'
-    New-Item -ItemType Directory -Path (Split-Path $taskSavedConfig) -Force | Out-Null
-    if(-not(Test-Path -LiteralPath $taskSavedConfig)){Copy-Item -LiteralPath $taskConfig -Destination $taskSavedConfig}
     & (Join-Path $taskRoot 'build/configure_settings.exe') $taskConfig --fg-test
     if($LASTEXITCODE -ne 0){throw 'Could not prepare FG test settings.'}
     $taskFiles.Add([pscustomobject]@{file='XIVRender.ini';sha256=(Get-FileHash -LiteralPath $taskConfig).Hash;bytes=(Get-Item -LiteralPath $taskConfig).Length})
 }
 
+if ($EnablePreSrTest) {
+    Save-XivInstallOriginal $taskTransaction 'XIVRender.ini'
+    $taskConfig = Destination 'XIVRender.ini'
+    & (Join-Path $taskRoot 'build/configure_settings.exe') $taskConfig --presr-test
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare PreSR test settings.' }
+    $taskFiles.Add([pscustomobject]@{file='XIVRender.ini';sha256=(Get-FileHash -LiteralPath $taskConfig).Hash;bytes=(Get-Item -LiteralPath $taskConfig).Length})
+}
 InstallFile (Join-Path $taskRoot 'docs/FIRST_TEST.md') 'XIVRender/FIRST_TEST.md'
 foreach ($taskOldName in @('OptiScalerHudless.addon64')) {
     $taskOld = Destination $taskOldName
     if (Test-Path -LiteralPath $taskOld) {
+        Save-XivInstallOriginal $taskTransaction $taskOldName
         $taskSaved = Join-Path $taskBackup ('disabled-addons/' + $taskOldName)
         New-Item -ItemType Directory -Path (Split-Path $taskSaved) -Force | Out-Null
         # Absolute source and target are known within the game/workspace roots.
@@ -239,7 +283,7 @@ foreach ($taskOldName in @('OptiScalerHudless.addon64')) {
 }
 Copy-Item -LiteralPath (Join-Path $taskGame 'ReShade.ini') -Destination (Join-Path $taskBackup 'ReShade.ini.reference')
 $taskManifest = [pscustomobject]@{
-    milestone='0.4.16: FSR 3X/4X through DLSS Enabler with asynchronous presentation; gameplay verification pending';
+    milestone='0.4.45: Optional XIVRender logging; XeFG/DLSS-G presentation repair retained; gameplay verification pending';
     fg_validation=$(if($InGameFgTest){'User-selected in-game development test; final desktop FG handoffs are unverified'}else{'Exact-build provider/format/resize/live desktop acceptance passed'});
     game_directory=$taskGame;backup_directory=$taskBackup;
     game_executable_sha256=(Get-FileHash -LiteralPath (Join-Path $taskGame 'ffxiv_dx11.exe') -Algorithm SHA256).Hash;
@@ -248,5 +292,11 @@ $taskManifest = [pscustomobject]@{
 }
 $taskJson = $taskManifest | ConvertTo-Json -Depth 6
 [IO.File]::WriteAllText((Join-Path $taskBackup 'installation.json'), $taskJson, [Text.UTF8Encoding]::new($false))
-[IO.File]::WriteAllText((Destination 'XIVRender/installation.json'), $taskJson, [Text.UTF8Encoding]::new($false))
+Set-XivInstallFile $taskTransaction (Join-Path $taskBackup 'installation.json') 'XIVRender/installation.json' | Out-Null
 Write-Output "Installed verified first-test files. Backup: $taskBackup"
+} catch {
+    $taskInstallError=$_
+    $taskRollbackErrors=@(Restore-XivInstallTransaction $taskTransaction)
+    if($taskRollbackErrors.Count){throw "Install failed: $taskInstallError. Rollback incomplete: $($taskRollbackErrors -join '; '). Backup: $taskBackup"}
+    throw "Install failed; previous files restored: $taskInstallError. Backup: $taskBackup"
+}

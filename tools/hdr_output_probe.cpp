@@ -1,4 +1,6 @@
 #include "xivrender/hdr.hpp"
+#include "xivrender/screenshots.hpp"
+#include "xivrender/screenshot_trigger.hpp"
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/hdr_scene.hpp"
 #include <d3dcompiler.h>
@@ -12,6 +14,13 @@
 #include <atomic>
 using Microsoft::WRL::ComPtr;
 std::atomic<unsigned> deferred_callbacks{0};
+std::atomic<bool> screenshot_requested{false};
+extern "C" __declspec(dllexport) BOOL XIVRenderProbeCaptureRequested(){return screenshot_requested.exchange(false);}
+extern "C" __declspec(dllexport) void XIVRenderProbePollScreenshot(reshade::api::effect_runtime*r,
+    bool(*read)(reshade::api::effect_runtime*,const char*,const char*,char*,size_t*)){
+    wchar_t path[32768]{};GetModuleFileNameW(nullptr,path,32768);
+    xivrender::screenshots::poll_key(r,read,std::filesystem::path(path).parent_path(),true);
+}
 // Test-only counterpart of the production init_command_list event. The real
 // ReShade observer calls this export before deferred recording begins.
 extern "C" __declspec(dllexport) BOOL XIVRenderProbeAttachHdrContext(IUnknown *object) {
@@ -387,8 +396,19 @@ int main(int argc, char **argv) {
                 context->Unmap(readback.Get(), 0);
                 const float gray[]{.5f, .5f, .5f, 1};
                 context->ClearRenderTargetView(rtv.Get(), gray);
+                xivrender::screenshots::configure(true,mode==xivrender::HdrOutput::ScRgb16Float);
+                const auto saved_before=xivrender::screenshots::completed();screenshot_requested=true;
                 for (unsigned i = 0; i < 4; ++i)
                     require(SUCCEEDED(chain->Present(0, 0)), "HDR Present failed");
+                if(deferred_callbacks.load()) {
+                    const auto deadline=GetTickCount64()+10000;
+                    while(xivrender::screenshots::completed()==saved_before && GetTickCount64()<deadline){
+                        require(SUCCEEDED(chain->Present(0,0)),"Screenshot Present failed");Sleep(2);
+                    }
+                    if(xivrender::screenshots::completed()==saved_before)std::cerr<<xivrender::screenshots::status()<<'\n';
+                    require(xivrender::screenshots::completed()>saved_before,"ReShade-triggered HDR screenshot failed");
+                    std::cout<<"PASS: ReShade screenshot trigger captured final HDR composition\n";
+                }
                 context->ClearState();
                 rtv.Reset();
                 buffer.Reset();

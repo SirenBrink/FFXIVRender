@@ -32,12 +32,16 @@ struct Evaluation {
     bool reset = false, depth_inverted = true;
     float motion_scale_x = 1.0f, motion_scale_y = 1.0f;
     float feedback = 1.0f;
+    unsigned bottleneck_interval = 1;
+    bool first_pass_reuse_only = true;
 };
 
 struct EngineStatus {
     EnginePhase phase = EnginePhase::Closed;
     unsigned width = 0, height = 0;
     std::uint64_t creates = 0, evaluations = 0, failures = 0;
+    std::uint64_t bottleneck_computed=0, bottleneck_reused=0;
+    bool reuse_disabled=false;
     std::uint32_t result = 1;
     std::string message;
     // The compatibility DLL selects its own kernels. No precision override is

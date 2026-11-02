@@ -1,4 +1,7 @@
 #include "xivrender/fg_backend.hpp"
+#include "xivrender/gpu_cadence.hpp"
+#include "xivrender/fg_preset.hpp"
+#include "xivrender/fg_preset_cache.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/ngx_logging.hpp"
 #include "xivrender/fg_frame_tokens.hpp"
@@ -182,6 +185,7 @@ class Plain final : public Backend {
             latency->marker(m, frame);
     }
     void sleep(std::uint64_t frame) override {
+        if (output) output->wait_for_input_slot();
         if (latency_started)
             latency->sleep(frame);
     }
@@ -207,6 +211,11 @@ class Plain final : public Backend {
     }
     unsigned last_presented() const override {
         return output ? output->last_presented() : 1;
+    }
+    bool model_preset_confirmed() const override { return !output || output->model_preset_confirmed(); }
+    FgModelPreset current_model_preset() const override { return output?output->current_model_preset():FgModelPreset::Automatic; }
+    bool model_preset(FgModelPreset preset,std::string &error) override {
+        return output?output->model_preset(preset,error):Backend::model_preset(preset,error);
     }
     bool native_dynamic_supported() const override { return output && output->native_dynamic_supported(); }
     HRESULT present(IDXGISwapChain4 *chain, unsigned interval, unsigned flags) override {
@@ -303,6 +312,8 @@ class Streamline final : public Backend {
     std::uint64_t presents = 0;
     unsigned last_count = 1;
     bool running = false, reflex_on = false, supports_dynamic = false;
+    unsigned reflex_limit_us = 0;
+    bool ui_recomposition = false;
     sl::DLSSGOptions last_options{};
     bool have_options = false;
     sl::ViewportHandle viewport{0};
@@ -363,7 +374,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.4.16";
+        p.engineVersion = "XIVRender-0.4.45";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -554,6 +565,7 @@ class Streamline final : public Backend {
         last_count = 1;
         have_previous = false;
         frame_tokens.clear();
+        ui_recomposition = false;
         dynamic_resolution_width = dynamic_resolution_height = 0;
         D3D12_COMMAND_QUEUE_DESC q{};
         q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -612,6 +624,13 @@ class Streamline final : public Backend {
         o.depthBufferFormat = DXGI_FORMAT_R32_FLOAT;
         o.mvecBufferFormat = DXGI_FORMAT_R16G16_FLOAT;
         o.hudLessBufferFormat = unsigned(format);
+        if (p.ui_coverage && !ui_recomposition) {
+            ui_recomposition = true;
+            diagnostics::event("dlssg.ui_recomposition", p.frame, p.width, p.height);
+        }
+        // Allocate the optional path once per output. A missing mask clears
+        // its tag below, without repeatedly allocating/freeing this path.
+        o.enableUserInterfaceRecomposition = ui_recomposition ? sl::eTrue : sl::eFalse;
         if (enabled) {
             if (p.variable_resolution) {
                 if (!p.render_width || !p.render_height) {
@@ -673,15 +692,22 @@ class Streamline final : public Backend {
             have_previous = false;
             return true;
         }
-        if (!reflex_on) {
+        // Give the output cap to the driver that schedules DLSS-G's frames.
+        // Reflex interprets this as the displayed-frame limit, including MFG.
+        const auto cap_us = std::isfinite(p.max_output_fps) && p.max_output_fps > 0
+                                ? unsigned(std::ceil(1000000.0 / std::clamp(p.max_output_fps, 30.f, 1000.f))) : 0u;
+        if (!reflex_on || cap_us != reflex_limit_us) {
             sl::ReflexOptions r{};
             r.mode = sl::ReflexMode::eLowLatency;
+            r.frameLimitUs = cap_us;
             r.useMarkersToOptimize = false;
             if (reflex(r) != sl::Result::eOk) {
                 error = "Reflex resume failed";
                 return false;
             }
             reflex_on = true;
+            reflex_limit_us = cap_us;
+            diagnostics::event("dlssg.reflex_limit", p.frame, cap_us, p.max_output_fps);
         }
         using namespace DirectX;
         auto view = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4 *>(p.camera.view.data()));
@@ -696,7 +722,7 @@ class Streamline final : public Backend {
         XMFLOAT4X4 temp{};
         XMStoreFloat4x4(&temp, XMMatrixInverse(nullptr, proj));
         std::memcpy(&c.clipToCameraView, &temp, 64);
-        auto to_previous = have_previous
+        auto to_previous = have_previous && !p.reset
                                ? XMMatrixMultiply(XMMatrixInverse(nullptr, vp), XMLoadFloat4x4(&previous))
                                : XMMatrixIdentity();
         XMStoreFloat4x4(&temp, to_previous);
@@ -728,6 +754,7 @@ class Streamline final : public Backend {
         sl::Resource d{sl::ResourceType::eTex2d, p.depth, nullptr, nullptr, D3D12_RESOURCE_STATE_COMMON};
         sl::Resource m{sl::ResourceType::eTex2d, p.motion, nullptr, nullptr, D3D12_RESOURCE_STATE_COMMON};
         sl::Resource h{sl::ResourceType::eTex2d, p.hudless, nullptr, nullptr, D3D12_RESOURCE_STATE_COMMON};
+        sl::Resource ui{sl::ResourceType::eTex2d, p.ui_coverage, nullptr, nullptr, D3D12_RESOURCE_STATE_COMMON};
         sl::Resource b{sl::ResourceType::eTex2d, p.backbuffer, nullptr, nullptr,
                        D3D12_RESOURCE_STATE_PRESENT};
         sl::Extent extent{0, 0, p.render_width, p.render_height}, full{0, 0, p.width, p.height};
@@ -735,8 +762,9 @@ class Streamline final : public Backend {
             {&d, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &extent},
             {&m, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &extent},
             {&h, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &full},
-            {&b, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &full}};
-        if (tag(*token, viewport, tags, 4, cmd) != sl::Result::eOk) {
+            {&b, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &full},
+            {p.ui_coverage ? &ui : nullptr, sl::kBufferTypeUIAlpha, sl::ResourceLifecycle::eValidUntilPresent, &full}};
+        if (tag(*token, viewport, tags, 5, cmd) != sl::Result::eOk) {
             error = "DLSS-G resource tags rejected";
             return false;
         }
@@ -812,6 +840,7 @@ class Streamline final : public Backend {
             diagnostics::event(result == sl::Result::eOk ? "reflex.stop" : "api.failure", 0,
                                int(result), 0, 0, 0, "slReflexSetOptions(Off)");
             reflex_on = false;
+            reflex_limit_us = 0;
         }
         have_previous = false;
     }
@@ -830,6 +859,21 @@ class Streamline final : public Backend {
     unsigned maximum() const override {
         return limit;
     }
+    bool model_preset_confirmed() const override { return DlssgPreset::querySeen.load(); }
+    FgModelPreset current_model_preset() const override { return static_cast<FgModelPreset>(DlssgPreset::Current()); }
+    bool model_preset(FgModelPreset preset,std::string &error) override {
+        const int requested=int(preset);
+        if(requested==DlssgPreset::Current())return true;
+        if(!DlssgPresetCache::Ensure()) { error=DlssgPresetCache::UnavailableReason(); return false; }
+        auto changed=DlssgPreset::Apply(requested,[&] {
+            sl::DLSSGOptions off{}; off.mode=sl::DLSSGMode::eOff;
+            return set && set(viewport,off)==sl::Result::eOk;
+        },[&] { return free_resources && free_resources(sl::kFeatureDLSS_G,viewport)==sl::Result::eOk; });
+        if(changed==DlssgPreset::Change::RestartRequired) { error="Native preset reset failed; restart required"; return false; }
+        have_options=false; have_previous=false; running=false;
+        diagnostics::event("dlssg.preset",0,requested);
+        return true;
+    }
     bool native_dynamic_supported() const override {
         return supports_dynamic;
     }
@@ -844,6 +888,8 @@ class Streamline final : public Backend {
     }
 };
 class Xe final : public Backend {
+    GpuCadence cadence;
+    bool cadence_ready=false;
     Library fg, ll;
     xefg_swapchain_handle_t context = nullptr;
     xell_context_handle_t latency = nullptr;
@@ -968,11 +1014,13 @@ class Xe final : public Backend {
             nullptr);
         xefg_swapchain_properties_t properties{};
         XE_CALL(xefgSwapChainGetProperties, context, &properties);
-        limit = std::clamp(properties.maxSupportedInterpolations + 1, 2u, 4u);
+        limit = std::clamp(properties.maxSupportedInterpolations + 1, 2u, 6u);
         D3D12_COMMAND_QUEUE_DESC q{};
         q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         if (!check(d->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)), "XeFG presenting queue", error))
             return false;
+        cadence_ready=unlocked&&cadence.initialize(d,queue.Get());
+        if(unlocked&&!cadence_ready)diagnostics::event("xefg.gpu_cadence.unavailable");
         xefg_swapchain_d3d12_init_params_t p{};
         // Let XeFG retain its descriptors for the lifetime of queued GPU work.
         // A single external region at offset zero was reused by every frame,
@@ -1009,6 +1057,10 @@ class Xe final : public Backend {
         // This context was created for FFXIV's reverse-Z camera. Never feed
         // an unrelated forward-Z camera to it (for example an auxiliary UI).
         active = active && p.camera.inverted;
+        if(p.reset||pacing_factor!=factor||pacing_active!=active)cadence.reset();
+        const auto source_ms=cadence_ready?cadence.observe():0;
+        xefg_set_output_limit(active?p.max_output_fps:0,active?source_ms:0,factor);
+        if(active&&source_ms>0)diagnostics::event("xefg.gpu_cadence",p.frame,source_ms,factor,p.max_output_fps);
         // Intel requires XeLL to be enabled BEFORE enabling interpolation.
         // Restoring it after SetEnabled(true) creates a permanent rejection
         // loop following drain(), which disables the previous latency mode.
@@ -1122,6 +1174,7 @@ class Xe final : public Backend {
                 return false;
             }
         }
+        if(cadence_ready)cadence.record(cmd,p.reset);
         return true;
     }
     void marker(unsigned m, std::uint64_t id) override {
@@ -1148,7 +1201,8 @@ class Xe final : public Backend {
                                                              std::memory_order_release);
         }
     }
-    bool after_present(ID3D12CommandQueue *, std::string &error) override {
+    bool after_present(ID3D12CommandQueue *queue, std::string &error) override {
+        if(cadence_ready&&!cadence.submit(queue)){error="XeFG cadence retirement signal failed";return false;}
         xefg_swapchain_present_status_t s{};
         auto result = state(context, &s);
         if (result < 0) {
@@ -1168,6 +1222,7 @@ class Xe final : public Backend {
             pacing_active = false;
             xefg_request_pacing_recovery();
         }
+        xefg_set_output_limit(0);
         latency_on.store(false, std::memory_order_release);
         latency_epoch.fetch_add(1, std::memory_order_acq_rel);
         for (auto &frame : slept_frames)
@@ -1194,7 +1249,7 @@ class Xe final : public Backend {
         return last_count;
     }
     std::string latency_name() const override {
-        return context && unlocked ? "XeLL + verified 4X unlock/pacing" : "Intel XeLL";
+        return context && unlocked ? "XeLL + verified 6X unlock/pacing" : "Intel XeLL";
     }
 };
 class Fsr final : public Backend {

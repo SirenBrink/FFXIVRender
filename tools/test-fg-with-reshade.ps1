@@ -6,7 +6,7 @@ param(
     [ValidateRange(640,7680)][int]$Width=1280,
     [ValidateRange(360,4320)][int]$Height=720,
     [string]$VerifyDirectory,
-    [string]$GameDirectory='C:/Program Files (x86)/Steam/steamapps/common/FINAL FANTASY XIV Online/game'
+    [string]$GameDirectory='F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game'
 )
 $ErrorActionPreference='Stop'
 $taskRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))

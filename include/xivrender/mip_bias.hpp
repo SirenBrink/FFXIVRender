@@ -43,6 +43,10 @@ using Set = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, ID3D11S
 using Get = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT, ID3D11SamplerState **);
 inline constexpr unsigned Stages = 6, Slots = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
 inline constexpr size_t CacheLimit = 256;
+// A native context-state swap restores physical bindings, but cannot restore
+// this addon's logical sampler cache. Private rendering must bypass both sides
+// of virtualization for the complete save/work/restore transaction.
+inline thread_local unsigned private_bindings = 0;
 struct Binding {
     ComPtr<ID3D11SamplerState> logical, physical;
 };
@@ -102,7 +106,7 @@ class Binder {
     }
     void Bind(unsigned stage, ID3D11DeviceContext *c, UINT start, UINT count,
               ID3D11SamplerState *const *input) {
-        if (!tracking.load(std::memory_order_relaxed) || c != context || !input || start > Slots ||
+        if (private_bindings || !tracking.load(std::memory_order_relaxed) || c != context || !input || start > Slots ||
             count > Slots - start) {
             setters[stage](c, start, count, input);
             return;
@@ -111,7 +115,9 @@ class Binder {
         std::array<ID3D11SamplerState *, Slots> output{};
         for (UINT i = 0; i < count; ++i) {
             auto &b = bindings[stage][start + i];
-            if (b.logical.Get() != input[i]) {
+            // Native state restoration may rebind the physical variant itself.
+            // That is still the same logical game sampler, not a new source.
+            if (b.logical.Get() != input[i] && b.physical.Get() != input[i]) {
                 b.logical = input[i];
                 b.physical = Variant(input[i]);
             }
@@ -121,7 +127,7 @@ class Binder {
     }
     void Read(unsigned stage, ID3D11DeviceContext *c, UINT start, UINT count, ID3D11SamplerState **output) {
         getters[stage](c, start, count, output);
-        if (!tracking.load(std::memory_order_relaxed) || c != context || !output || start > Slots ||
+        if (private_bindings || !tracking.load(std::memory_order_relaxed) || c != context || !output || start > Slots ||
             count > Slots - start)
             return;
         std::lock_guard lock(mutex);
@@ -198,6 +204,12 @@ class Binder {
 } // namespace xivrender::mip::detail
 
 namespace xivrender::mip {
+struct PrivateBindings {
+    PrivateBindings(){++detail::private_bindings;}
+    ~PrivateBindings(){--detail::private_bindings;}
+    PrivateBindings(const PrivateBindings&)=delete;
+    PrivateBindings& operator=(const PrivateBindings&)=delete;
+};
 // Call attach/detach on the device lifecycle/render thread. MinHook must have
 // been initialized by the addon owner. No global MinHook lifecycle is owned here.
 bool attach(ID3D11DeviceContext *, std::string &error);

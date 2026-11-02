@@ -1,4 +1,5 @@
 #pragma once
+#include "display_timing.hpp"
 #include "nr_pipeline.hpp"
 #include "fg_telemetry.hpp"
 #include <dxgi1_6.h>
@@ -40,12 +41,16 @@ struct Status {
     std::string transition;
     std::string last_error;
     std::string compatibility;
+    std::string preset_status;
+    FgModelPreset applied_preset=FgModelPreset::Automatic;
+    std::uint64_t rest_captures = 0;
 };
 void configure(const Settings &, const std::filesystem::path &root = {}, bool startup = false);
 bool requested();
 bool output_requested();
 FrameGenerationSettings options();
 Status status();
+DisplayTiming display_timing();
 void camera(const Camera &);
 // Simulation and render submission run on different native threads. Markers
 // carry the same real-frame id through to the presenting thread.
@@ -54,6 +59,7 @@ void simulation_end();
 void render_begin();
 void capture(const nr::FrameInput &);
 void before_effects(ID3D11Texture2D *);
+void rest_capture(ID3D11Texture2D *, std::uint64_t);
 void report(const std::string &);
 void report_failure(const std::string &) noexcept;
 // Native SR release must retire its dependent FG work before the game can

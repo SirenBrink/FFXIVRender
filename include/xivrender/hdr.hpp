@@ -38,7 +38,9 @@ bool prepare_dlss(ID3D11DeviceContext *, ID3D11Texture2D *, unsigned w, unsigned
 bool begin_nr(ID3D11DeviceContext *);
 bool finish_dlss(ID3D11DeviceContext *, ID3D11Texture2D *, unsigned w, unsigned h, unsigned x, unsigned y);
 bool present(ID3D11DeviceContext *, ID3D11Texture2D *sdr, ID3D11RenderTargetView *hdr, unsigned w, unsigned h,
-             bool pq);
+             bool pq, ID3D11Texture2D *effects_before = nullptr, bool hudless = false);
+// HUDless rendering uses the same scene/reference and colour transform as the
+// real frame, with an explicitly paired pre-effect image and no UI coverage.
 // The swapchain transport preserves native SDR buffers and presents HDR only
 // after ReShade effects and overlay. No second game Present or frame cap.
 bool install_output(std::string &error);

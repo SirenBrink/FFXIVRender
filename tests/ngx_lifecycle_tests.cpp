@@ -3,6 +3,10 @@
 #include <wrl/client.h>
 #include <cassert>
 #include <iostream>
+#include <future>
+#include <thread>
+std::promise<void> cleanupEntered,cleanupResume;
+void blocking_cleanup(){cleanupEntered.set_value();cleanupResume.get_future().wait();}
 using Microsoft::WRL::ComPtr;
 int wmain(int argc, wchar_t **argv) {
     assert(argc == 2);
@@ -37,5 +41,14 @@ int wmain(int argc, wchar_t **argv) {
     assert(specific(foreign.Get(), &remaining) == NVSDK_NGX_Result_Success && count(1) == 3);
     assert(xivrender::ngx::guard_native_shutdown(game.Get(), error, library));
     assert(legacy() == NVSDK_NGX_Result_Success && count(1) == 4 && count(0) == 0);
+    assert(xivrender::ngx::guard_native_shutdown(game.Get(),error,library));
+    xivrender::ngx::before_native_shutdown(&blocking_cleanup);
+    auto owner=std::async(std::launch::async,[&]{return legacy();});
+    cleanupEntered.get_future().wait();
+    const auto competing=specific(game.Get(),&remaining);
+    const auto beforeCleanup=count(1);
+    cleanupResume.set_value();assert(owner.get()==NVSDK_NGX_Result_Success);
+    if(competing==NVSDK_NGX_Result_Success||beforeCleanup!=4){std::cerr<<"FAIL: concurrent NGX shutdown overtook preview cleanup\n";return 1;}
+    assert(legacy()==NVSDK_NGX_Result_Success&&count(1)==5);
     std::cout << "PASS: device-scoped NGX shutdown, null/legacy routing, failure retry, repeat shutdown, foreign device and reinitialization\n";
 }

@@ -1,9 +1,10 @@
-param([string]$GameDirectory = 'C:\Program Files (x86)\Steam\steamapps\common\FINAL FANTASY XIV Online\game')
+param([string]$GameDirectory = 'F:\GamesSSD\Steam\steamapps\common\FINAL FANTASY XIV Online\game')
 $ErrorActionPreference = 'Stop'
 $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $taskBuild = Join-Path $taskRoot 'build'
 if (Get-Process ffxiv_dx11 -ErrorAction SilentlyContinue) { throw 'Close FFXIV before isolated GPU validation.' }
 $taskSources = [ordered]@{
+    phase = Join-Path $taskBuild '00_XIVRenderPhase.addon64'
     probe = Join-Path $taskBuild 'output_switch_probe.exe'
     addon = Join-Path $taskBuild 'XIVRender.addon64'
     observer = Join-Path $taskBuild 'NRDeviceObserver.addon64'

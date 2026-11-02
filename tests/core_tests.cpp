@@ -34,6 +34,8 @@ void check_settings(const std::filesystem::path &folder) {
     const auto missing = load_settings(path);
     check(!missing.found && missing.settings == Settings{}, "Missing settings must retain defaults");
     Settings changed;
+    check(changed.logging, "Existing installations must retain logging by default");
+    changed.logging = false;
     check(changed.nr.runtime_id == "310.9.16-compat", "Patched 310.9.16 must remain the default");
     changed.dlss.quality = DlssQuality::Performance;
     changed.dlss.model_preset = DlssModelPreset::L;
@@ -86,6 +88,7 @@ void check_settings(const std::filesystem::path &folder) {
     changed.hdr.enabled = true;
     changed.hdr.output = HdrOutput::ScRgb16Float;
     changed.hdr.peak_nits = 1400;
+    changed.fg.max_output_fps=138.0f;changed.fg.vrr_presentation=true;
     changed.hdr.paper_white_nits = 220;
     changed.hdr.black_nits = .005f;
     changed.hdr.saturation = 1.13f;
@@ -97,7 +100,6 @@ void check_settings(const std::filesystem::path &folder) {
     changed.hdr.screenshot_key = 0x78;
     changed.hdr.upgrade_game_screenshots = false;
     changed.reshade.automatic_depth = false;
-    changed.reshade.rest_hud_isolation = false;
     changed.preview.dlss = true;
     changed.preview.nr = true;
     changed.preview.nr_instance_limit = 4;
@@ -110,6 +112,8 @@ void check_settings(const std::filesystem::path &folder) {
           "Alternating NR must not reappear in saved controls");
     check(read(path).find("approximate") == std::string::npos,
           "Approximate FG guides must not reappear in saved controls");
+    write(path,read(path)+"\n[reshade]\nrest_hud_isolation=false\n");
+    check(load_settings(path).settings==changed,"Legacy HUD isolation false must be inert");
     Settings another = changed;
     another.hdr.output = HdrOutput::Pq12Requested;
     save(path, another, error);

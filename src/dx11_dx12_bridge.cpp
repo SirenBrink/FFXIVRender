@@ -499,7 +499,11 @@ bool Bridge::Drain(unsigned timeout_ms, std::string &error) {
 bool Bridge::Shutdown(unsigned timeout_ms, std::string &error) {
     if (!Drain(timeout_ms, error))
         return false;
+    // Drain submits work before destruction. D3D11 can defer the destruction
+    // itself, so flush again after dropping the shared resource owners.
+    auto context = impl_ ? impl_->context11 : nullptr;
     impl_.reset();
+    if (context) context->Flush();
     return true;
 }
 ID3D11Device *Bridge::device11() const {
