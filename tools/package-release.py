@@ -1,7 +1,8 @@
 """Build a local manual-install ZIP from an explicit production inventory.
 
 The all-runtime package is not automatically uploaded: bundled proprietary
-models/adapters retain separate terms. No personal logs/presets/game DLLs.
+models/adapters retain separate terms. Includes the game-facing DLSS runtime;
+no personal logs, presets or game executable.
 """
 from pathlib import Path
 import argparse, hashlib, json, re, shutil, subprocess, tempfile, zipfile
@@ -51,6 +52,9 @@ def main():
             rows.append({'path':relative.as_posix(),'sha256':digest(dest),'bytes':dest.stat().st_size})
         payload(root/'build/XIVRender.addon64','XIVRender.addon64')
         payload(root/'build/00_XIVRenderPhase.addon64','00_XIVRenderPhase.addon64')
+        # FFXIV loads SR from beside ffxiv_dx11.exe. The private runtime copy
+        # cannot satisfy that startup dependency if the root DLL was removed.
+        payload(root/'runtime/nvngx_dlss.dll','nvngx_dlss.dll')
         # Keep this optional shader outside active shader search paths until its
         # separately purchased iMMERSE interface headers have been installed.
         payload(root/'shaders/XIVRender_Guides.fx','XIVRender/optional-shaders/XIVRender_Guides.fx')
@@ -90,6 +94,8 @@ def main():
     # than cluttering the user's installation tree.
     with zipfile.ZipFile(args.output) as archive:
         if archive.testzip() is not None: raise SystemExit('ZIP CRC validation failed.')
+        if archive.read('nvngx_dlss.dll')!=archive.read('XIVRender/runtime/nvngx_dlss.dll'):
+            raise SystemExit('Game-facing and private DLSS runtime copies differ.')
         if sorted(archive.namelist())!=sorted(row['path'] for row in rows): raise SystemExit('ZIP inventory mismatch.')
         for row in rows:
             expected,name=row['sha256'],row['path']

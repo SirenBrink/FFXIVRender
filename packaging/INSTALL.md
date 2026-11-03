@@ -4,10 +4,12 @@
 
 1. Install **ReShade 6.8.0 with full add-on support** for FFXIV's DirectX 11 executable yourself. ReShade and third-party shader packs are not included.
 2. Close FFXIV. Back up any existing XIVRender and REST files before replacing them.
-3. Extract this ZIP into the **game** folder containing **ffxiv_dx11.exe**. The two XIVRender addons and **ReshadeEffectShaderToggler.addon64** belong beside that executable; leave **XIVRender/runtime** intact. If upgrading an existing REST setup, keep your existing **ReshadeEffectShaderToggler.ini** instead of overwriting it unless you intend to reset its configuration. The bundled configuration provides the FFXIV HUD isolation groups without personal effect selections.
+3. Extract this ZIP into the **game** folder containing **ffxiv_dx11.exe**. The two XIVRender addons, **ReshadeEffectShaderToggler.addon64**, and **nvngx_dlss.dll** belong beside that executable; leave **XIVRender/runtime** intact. Back up an existing root **nvngx_dlss.dll** before replacing it. If upgrading an existing REST setup, keep your existing **ReshadeEffectShaderToggler.ini** instead of overwriting it unless you intend to reset its configuration. The bundled configuration provides the FFXIV HUD isolation groups without personal effect selections.
 4. Start FFXIV, select **NVIDIA DLSS** in the game's graphics settings, then open ReShade (normally Home) and select **XIVRender** under Add-ons. Select your options and use **Save settings**.
 
-There is no installer and no Python, PowerShell, or tools folder is needed. Existing XIVRender settings are retained; a fresh installation uses built-in defaults until you save. ReShade settings and presets are not included or replaced. Do not move private runtime DLLs to the game root or replace the game's native DLSS files.
+There is no installer and no Python, PowerShell, or tools folder is needed. Existing XIVRender settings are retained; a fresh installation uses built-in defaults until you save. ReShade settings and presets are not included or replaced.
+
+The root **nvngx_dlss.dll** is the DLSS library the game loads at startup. Keep both that copy and **XIVRender/runtime/nvngx_dlss.dll**: the private copy alone cannot restore native DLSS if the root copy has been purged. Both supplied copies are identical. Do not move any other private runtime DLLs into the game root.
 
 Disable conflicting rendering replacements such as OptiScaler, its FFXIV Companion plugin, and an independent RenoDX HDR controller before using XIVRender. Hardware capabilities determine which features are available.
 

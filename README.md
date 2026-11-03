@@ -6,7 +6,7 @@ A standalone Windows x64 ReShade addon for Final Fantasy XIV. This is a new sour
 
 ## Installation package
 
-See [installation instructions](packaging/INSTALL.md) and [component distribution status](packaging/DISTRIBUTION.md). `tools/package-release.py` creates a verified manual-install runtime ZIP with REST and its FFXIV configuration. Users install ReShade separately. The ZIP contains a README and required notices; development tools, miscellaneous documentation, source archives, third-party shader packs and presets stay out of the installation tree. The README links the exact corresponding source revision. The complete proprietary-runtime ZIP is not automatically uploaded as a public release asset.
+See [installation instructions](packaging/INSTALL.md) and [component distribution status](packaging/DISTRIBUTION.md). `tools/package-release.py` creates a verified manual-install runtime ZIP with REST and its FFXIV configuration. It includes `nvngx_dlss.dll` beside the addons for native game startup, as well as the identical private runtime copy. Users install ReShade separately. The ZIP contains a README and required notices; development tools, miscellaneous documentation, source archives, third-party shader packs and presets stay out of the installation tree. The README links the exact corresponding source revision. The complete proprietary-runtime ZIP is not automatically uploaded as a public release asset.
 
 ## 0.4.45 - Optional logging
 
