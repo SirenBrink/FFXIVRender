@@ -1,4 +1,6 @@
-# Scene HDR, 0.4.9
+# Scene HDR
+
+Current colour-path audit and repair: [0.4.46 HDR colour preservation](HDR_COLOUR_0446.md). The sections below describe the original architecture and historical validation; the audit identifies current layer contracts and limits.
 
 The FFXIV RenoDX pixel shaders are replayed from the game's original unclipped FP16 scene data into an independent FP16 branch. The original SDR rendering remains available for existing ReShade effects. Captures follow recognized tone mapping, post-tone mapping, LUT and gamma stages; only verified fullscreen passes and exact resource aliases are accepted. Native quality, raster jitter, depth and motion remain authoritative.
 

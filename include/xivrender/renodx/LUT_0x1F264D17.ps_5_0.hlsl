@@ -106,7 +106,7 @@ void main(
   outputColor.rgb = lerp(someColor.rgb, filterForDarkColor.rgb, filterForDarkIntensity);
   //outputColor.rgba = lerp(inputColor.rgba, outputColor.rgba , cLutParam.zzzz); //added with 7.2
 
-  outputColor.rgb = injectedData.toneMapType == 0 ? saturate(outputColor.rgb) : max(outputColor.rgb, 0);
+  outputColor.rgb = injectedData.toneMapType == 0 ? saturate(outputColor.rgb) : outputColor.rgb;
   outputColor.a = saturate(outputColor.a);
 
   return;

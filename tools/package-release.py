@@ -55,9 +55,9 @@ def main():
         # FFXIV loads SR from beside ffxiv_dx11.exe. The private runtime copy
         # cannot satisfy that startup dependency if the root DLL was removed.
         payload(root/'runtime/nvngx_dlss.dll','nvngx_dlss.dll')
-        # Keep this optional shader outside active shader search paths until its
-        # separately purchased iMMERSE interface headers have been installed.
+        # Optional provider; only the free ReShade.fxh header is required.
         payload(root/'shaders/XIVRender_Guides.fx','XIVRender/optional-shaders/XIVRender_Guides.fx')
+        payload(root/'shaders/XIVRender_Guides.fxh','XIVRender/optional-shaders/XIVRender_Guides.fxh')
         for path in sorted((root/'runtime').rglob('*')):
             if not path.is_file(): continue
             if path.suffix.lower() not in ('.dll','.ini') and not any(word in path.name.lower() for word in ('license','notice')): continue

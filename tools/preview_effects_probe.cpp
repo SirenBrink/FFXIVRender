@@ -63,17 +63,34 @@ int wmain(int argc,wchar_t**argv){
     pe::initialize(host,directory);pe::configure(true);assert(pe::enabled());
     const bool real=argc>3;
     const bool depthCheck=argc>4;
+    // The fixture is deliberately isolated from installed shader search paths.
+    // Only standard ReShade.fxh and our owned provider are present: no Pro headers.
+    if(!real){
+        const std::filesystem::path source="C:/Games/FF14/XIVRender/shaders";
+        for(const auto name:{"XIVRender_Guides.fx","XIVRender_Guides.fxh"})
+            std::filesystem::copy_file(source/name,directory/name,std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file("F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game/reshade-shaders/Shaders/ReShade.fxh",directory/"ReShade.fxh",std::filesystem::copy_options::overwrite_existing);
+    }
     std::ofstream shader(directory/"GuideCheck.fx");shader<<R"(
+#include "XIVRender_Guides.fxh"
+#if XIVRENDER_IMMERSE_COMPAT
+#error Fixture must compile without iMMERSE
+#endif
+sampler CommonMotion{Texture=texMotionVectors;};
 texture D:DEPTH;texture M:XIVRENDER_MOTION;
 sampler DS{Texture=D;};sampler MS{Texture=M;};
 texture History{Width=BUFFER_WIDTH;Height=BUFFER_HEIGHT;Format=R32F;};sampler HS{Texture=History;};
 uniform bool Ready<source="bufready_depth";>;
 float4 VS(uint i:SV_VertexID,out float2 uv:TEXCOORD0):SV_Position{uv=float2((i<<1)&2,i&2);return float4(uv*float2(2,-2)+float2(-1,1),0,1);}
-float4 PS(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{return float4(tex2D(DS,uv).r,tex2D(MS,uv).r,Ready?tex2D(HS,uv).r:0,0);}
+float4 PS(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{float2 common=tex2D(CommonMotion,uv).xy;
+ bool valid=abs(common.x-XIVRender::Motion(uv).x)<.001 && abs(common.x-tex2D(MS,uv).x)<.001;
+ valid=valid && XIVRender::GeometryNormal(uv).z<-.99 && XIVRender::DetailNormal(uv).z<-.99;
+ valid=valid && XIVRender::LinearDepth(uv)>0 && all(XIVRender::AlbedoEstimate(uv)>0);
+ return float4(valid?tex2D(DS,uv).r:0,common.x,Ready?tex2D(HS,uv).r:0,0);}
 float Remember(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{return tex2D(DS,uv).r;}
 technique Check{pass{VertexShader=VS;PixelShader=PS;}pass{VertexShader=VS;PixelShader=Remember;RenderTarget=History;}}
 )";shader.close();
-    pe::current.preset="Techniques=Check@GuideCheck.fx\nTechniqueSorting=Check@GuideCheck.fx\n";
+    pe::current.preset="Techniques=XIVRender_Guides@XIVRender_Guides.fx,Check@GuideCheck.fx\nTechniqueSorting=XIVRender_Guides@XIVRender_Guides.fx,Check@GuideCheck.fx\n";
     pe::current.config="[GENERAL]\nEffectSearchPaths="+pe::utf8(directory)+"\nPerformanceMode=1\nSkipLoadingDisabledEffects=1\n";
     if(real){
         auto preset=pe::read(argv[3]);
@@ -95,6 +112,7 @@ technique Check{pass{VertexShader=VS;PixelShader=PS;}pass{VertexShader=VS;PixelS
         std::filesystem::copy("F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game/reshade-shaders/Shaders",shaderRoot,
             std::filesystem::copy_options::recursive|std::filesystem::copy_options::overwrite_existing);
         std::filesystem::copy_file("C:/Games/FF14/XIVRender/shaders/XIVRender_Guides.fx",shaderRoot/"XIVRender_Guides.fx",std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file("C:/Games/FF14/XIVRender/shaders/XIVRender_Guides.fxh",shaderRoot/"XIVRender_Guides.fxh",std::filesystem::copy_options::overwrite_existing);
         pe::current.config="[GENERAL]\nEffectSearchPaths="+pe::utf8(shaderRoot)+"/**\nTextureSearchPaths=F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game/reshade-shaders/Textures/**\nPerformanceMode=1\nSkipLoadingDisabledEffects=1\n";
     }
     pe::current.active=true;pe::current.revision=1;
@@ -184,6 +202,10 @@ technique Check{pass{VertexShader=VS;PixelShader=PS;}pass{VertexShader=VS;PixelS
     std::ofstream config(directory/"ReShade.ini");config<<pe::current.config;config.close();
     pe::observed=0;pe::observe(s.slots[0].effects->runtime);
     assert(pe::current.preset.find("_MARTYSMODS_TAAU_SCALE=1.0")!=std::string::npos);
+    if(!real){
+        assert(pe::current.preset.find("Techniques=XIVRender_Guides@XIVRender_Guides.fx,Check@GuideCheck.fx")!=std::string::npos);
+        std::cout<<"PASS: free guide provider pixels, shared motion and public surface interface; retained in preview without iMMERSE\n";
+    }
     // Mixed presets must not propagate the short standard depth scale into
     // iMMERSE's shared normal/albedo guides, even without pre-existing sections.
     pe::Ini mixed;mixed[""]["Techniques"]="G@Glamayre_Fast_Effects.fx,R@MartysMods_RTGI_DIFFUSE.fx,XIVRender_Guides@XIVRender_Guides.fx";

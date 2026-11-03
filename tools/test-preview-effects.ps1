@@ -1,4 +1,4 @@
-param([string]$GameDirectory='F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game',
+﻿param([string]$GameDirectory='F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game',
       [string]$PresetPath='')
 $ErrorActionPreference='Stop'
 $taskRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -14,6 +14,7 @@ $taskFiles=@{
  rest_config=Join-Path $GameDirectory 'ReshadeEffectShaderToggler.ini'
  preset=[IO.Path]::GetFullPath($PresetPath)
  guides=Join-Path $taskRoot 'shaders/XIVRender_Guides.fx'
+ guide_interface=Join-Path $taskRoot 'shaders/XIVRender_Guides.fxh'
  phase=Join-Path $taskRoot 'build/00_XIVRenderPhase.addon64'
 }
 $taskHashes=@{}
@@ -30,6 +31,7 @@ foreach($taskMode in @('fixture','preset')){
   & (Join-Path $taskRun 'preview_effects_probe.exe') @taskArgs *> $taskLog
  } finally {$env:XIVRENDER_PREVIEW_CHURN_TEST=$taskPreviousChurn}
  if($LASTEXITCODE -ne 0 -or -not(Select-String -LiteralPath $taskLog -SimpleMatch 'surrounding HUD byte-identical, context restored, resources retired' -Quiet)){throw "Preview effects failed: $taskLog"}
+ if($taskMode -eq 'fixture' -and -not(Select-String -LiteralPath $taskLog -SimpleMatch 'PASS: free guide provider pixels' -Quiet)){throw 'Free guide interface was not exercised.'}
  if(-not(Select-String -LiteralPath $taskLog -SimpleMatch 'PASS: REST remained loaded; private callbacks suppressed=' -Quiet)){throw 'REST callback isolation was not exercised.'}
  if(-not(Select-String -LiteralPath $taskLog -SimpleMatch 'PASS: 24 rapid two-view reopen/effects-toggle cycles, device healthy after retirement' -Quiet)){throw 'Live preview toggle retirement was not exercised.'}
  Copy-Item -LiteralPath (Join-Path $taskRun 'ReShade.log') -Destination (Join-Path $taskRun ($taskMode+'-ReShade.log'))

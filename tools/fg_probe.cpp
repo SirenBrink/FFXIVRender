@@ -972,10 +972,15 @@ int wmain(int argc, wchar_t **argv) {
                         std::cout << "PASS: detached native source before its simulated release in " << retirement_ms << " ms\n";
                     }
                     const auto observed = xivrender::fg::status();
-                    if (live && frame == 71)
-                        require(observed.provider == xivrender::FrameGeneration::XeFG &&
-                                    observed.provider_changes == previous_status.provider_changes + 1,
-                                "XeFG did not recreate its context after native source retirement");
+                    if (live && frame == 71) {
+                        // scRGB deliberately uses FSR here; only XeFG must
+                        // recreate a context that retained native resources.
+                        const auto expected = live_scrgb ? xivrender::FrameGeneration::FsrFG
+                                                         : xivrender::FrameGeneration::XeFG;
+                        const auto changes = previous_status.provider_changes + (live_scrgb ? 0u : 1u);
+                        require(observed.provider == expected && observed.provider_changes == changes,
+                                "Provider did not preserve its source-retirement contract");
+                    }
                     if (option_only_change)
                         require(observed.provider_changes == previous_status.provider_changes,
                                 "A multiplier/dynamic/target edit restarted the provider SDK");

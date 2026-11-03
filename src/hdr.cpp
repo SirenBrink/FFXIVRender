@@ -236,7 +236,7 @@ void STDMETHODCALLTYPE on_execute(ID3D11DeviceContext *c, ID3D11CommandList *com
     // executed work must never masquerade as the current scene HDR input.
     scene::Publish(data->graph);
 }
-constexpr char hdr_source[] = XIVRENDER_HDR_COMPOSITION_HLSL R"(
+constexpr char hdr_source[] = XIVRENDER_HDR_COMPOSITION_HLSL XIVRENDER_HDR_OUTPUT_HLSL R"(
 cbuffer Settings:register(b0){ uint Width;uint Height;uint Mode;uint HasScene;uint2 Origin;uint HasMask;uint HasEffects;float4 Rect;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint Pq;uint Padding; };
 Texture2D<float4> Source:register(t0);Texture2D<float4> Scene:register(t1);Texture2D<float4> Reference:register(t2);Texture2D<float4> Mask:register(t3);Texture2D<float4> Effects:register(t4);
 RWTexture2D<float4> Target:register(u0);
@@ -248,22 +248,17 @@ float3 guide(Texture2D<float4> t,float2 uv){uint w,h;t.GetDimensions(w,h);float2
  if(any(id.xy>=uint2(Width,Height)))return;
  float4 s=Source.Load(int3(Origin+id.xy,0));
  if(Mode==0){float3 base=Decode(saturate(s.rgb));if(HasScene){float2 uv=(id.xy+.5)/float2(Width,Height);float3 ref=Decode(saturate(guide(Reference,uv))),hdr=sign(guide(Scene,uv))*pow(abs(guide(Scene,uv)),2.2);float3 relative=base/max(ref,1e-6);base=ref>1e-6?relative*hdr:hdr;}Target[id.xy]=float4(clamp(base,-60000,60000),1);}
+ else if(Mode==2)Target[id.xy]=float4(hdr_to2020(s.rgb),s.a);
+ else if(Mode==3)Target[id.xy]=float4(hdr_to709(s.rgb),s.a);
  else Target[id.xy]=float4(compress(s.rgb),1);
 }
 void Vertex(uint id:SV_VertexID,out float4 p:SV_Position){p=float4(id==2?3:-1,id==1?3:-1,0,1);}
-float3 pq(float3 n){float3 p=pow(max(n,0)/10000,2610.0/16384);return pow((3424.0/4096+(2413.0/128)*p)/(1+(2392.0/128)*p),2523.0/32);}
 float4 Pixel(float4 position:SV_Position):SV_Target{
  uint2 p=uint2(position.xy);float3 s=Source.Load(int3(p,0)).rgb;
  float3 rgb=Decode(saturate(s))*Paper;
  if(HasScene){float3 h=Scene.Load(int3(p,0)).rgb,r=Decode(saturate(Reference.Load(int3(p,0)).rgb));float trans=HasMask?saturate(Mask.Load(int3(p,0)).r):1;float3 before=HasEffects?Decode(saturate(Effects.Load(int3(p,0)).rgb)):0;
  rgb=hdr_compose(rgb/Paper,h,r,trans,before,HasEffects,Paper,Peak);}
- rgb=max(rgb,0);float y=dot(rgb,float3(.2126,.7152,.0722));
- if(y>0 && Contrast!=1)rgb*=pow(max(y/Paper,1e-6),Contrast-1);
- y=dot(rgb,float3(.2126,.7152,.0722));float high=max(rgb.r,max(rgb.g,rgb.b)),low=min(rgb.r,min(rgb.g,rgb.b));
- float amount=Saturation*(1+Vibrance*(1-saturate((high-low)/max(high,1e-6))));rgb=y+(rgb-y)*amount;rgb=max(rgb,0)+Black;
- high=max(rgb.r,max(rgb.g,rgb.b));if(high>Peak)rgb*=Peak/high;
- if(Pq){float3 wide=float3(dot(rgb,float3(.627404,.329282,.043314)),dot(rgb,float3(.069097,.919540,.011362)),dot(rgb,float3(.016391,.088013,.895595)));return float4(pq(min(wide,Peak)),1);}
- return float4(rgb/80,1);
+ return float4(hdr_output(rgb,Paper,Peak,Contrast,Saturation,Vibrance,Black,Pq),1);
 })";
 struct Constants {
     unsigned w, h, mode, has_scene, origin[2], has_mask, has_effects;
@@ -448,7 +443,7 @@ bool warmup(ID3D11DeviceContext *c, unsigned w, unsigned h) {
     auto &s = core();
     std::lock_guard lock(s.mutex);
     return initialize(c) && allocate(s, s.sr_output, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true) &&
-           allocate(s, s.scene, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, false) &&
+           allocate(s, s.scene, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true) &&
            allocate(s, s.reference, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
 }
 HdrSettings options() {
@@ -611,7 +606,7 @@ bool prepare_dlss(ID3D11DeviceContext *c, ID3D11Texture2D *n, unsigned w, unsign
     }
     if (!initialize(c) || !allocate(s, s.input, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
         !allocate(s, s.sr_output, ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
-        !allocate(s, s.scene, ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, false))
+        !allocate(s, s.scene, ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, true))
         return false;
     auto src = view(s, n);
     if (!src)
@@ -640,13 +635,42 @@ bool prepare_dlss(ID3D11DeviceContext *c, ID3D11Texture2D *n, unsigned w, unsign
                     : "HDR DLSS active; waiting for recognized RenoDX scene input");
     return true;
 }
+bool encode_dlss(ID3D11DeviceContext *c) {
+    auto &s = core();
+    std::lock_guard lock(s.mutex);
+    if (!initialize(c) || !s.input.srv || !s.scene.uav)
+        return false;
+    D3D11_TEXTURE2D_DESC input{}, working{};
+    s.input.texture->GetDesc(&input);
+    s.scene.texture->GetDesc(&working);
+    if (input.Width > working.Width || input.Height > working.Height) {
+        report("HDR DLSS input exceeds its working buffer");
+        return false;
+    }
+    Guard guard(s);
+    auto b = constants(input.Width, input.Height);
+    b.mode = 2;
+    // Native DLSS clips negative channels even with IsHDR. BT.2020 represents
+    // valid wide-gamut colour without negative channels. PreSR has already
+    // consumed the Rec.709 source; working is not used until begin_nr below.
+    dispatch(s, b, s.input.srv.Get(), nullptr, nullptr, s.scene.uav.Get());
+    D3D11_BOX box{0, 0, 0, input.Width, input.Height, 1};
+    s.context->CopySubresourceRegion(s.input.texture.Get(), 0, 0, 0, 0, s.scene.texture.Get(), 0, &box);
+    return true;
+}
 bool begin_nr(ID3D11DeviceContext *c) {
     auto &s = core();
     std::lock_guard lock(s.mutex);
-    if (!s.scene.texture || !s.sr_output.texture || !initialize(c))
+    if (!s.scene.uav || !s.sr_output.srv || !initialize(c))
         return false;
-    Entry guard;
-    s.context->CopyResource(s.scene.texture.Get(), s.sr_output.texture.Get());
+    Guard guard(s);
+    D3D11_TEXTURE2D_DESC output{};
+    s.sr_output.texture->GetDesc(&output);
+    auto b = constants(output.Width, output.Height);
+    b.mode = 3;
+    // NR, guides and composition retain the extended Rec.709 contract. Never
+    // decode in-place: NGX owns the colour space of its retained SR history.
+    dispatch(s, b, s.sr_output.srv.Get(), nullptr, nullptr, s.scene.uav.Get());
     return true;
 }
 bool finish_dlss(ID3D11DeviceContext *c, ID3D11Texture2D *n, unsigned w, unsigned h, unsigned x, unsigned y) {

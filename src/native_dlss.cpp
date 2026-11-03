@@ -394,6 +394,12 @@ NVSDK_NGX_Result NVSDK_CONV evaluate(ID3D11DeviceContext *context, const NVSDK_N
         native_nr::before_upscale(pre);
         if (profile_timing) fg::note_timing(fg::TimingPhase::NeuralRendering,fg::elapsed_ms(nr_started));
     }
+    if (hdr_feature && !hdr::encode_dlss(context)) {
+        native_nr::cancel_presr();
+        if (fg::output_requested()) fg::capture({});
+        hdr::report("HDR input colour conversion failed before native DLSS");
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    }
     const auto evaluate_started = fg::TimingClock::now();
     const auto result = original_evaluate(context, handle, hdr_feature ? &hdr_parameters : p, callback);
     if (f.main && result != NVSDK_NGX_Result_Success) native_nr::cancel_presr();

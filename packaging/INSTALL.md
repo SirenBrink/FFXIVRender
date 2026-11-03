@@ -1,4 +1,4 @@
-# XIVRender 0.4.45
+# XIVRender 0.4.46
 
 ## Manual installation
 
@@ -13,11 +13,13 @@ The root **nvngx_dlss.dll** is the DLSS library the game loads at startup. Keep 
 
 Disable conflicting rendering replacements such as OptiScaler, its FFXIV Companion plugin, and an independent RenoDX HDR controller before using XIVRender. Hardware capabilities determine which features are available.
 
-## Optional native guides for RTGI
+## Optional native ReShade guides
 
-Our **XIVRender_Guides.fx** is supplied under **XIVRender/optional-shaders**. It requires your separately installed iMMERSE interface headers: **iMMERSE/MartysMods/mmx_deferred.fxh** and **mmx_camera.fxh**. Once those are installed, copy the guide shader into your configured ReShade shader directory, normally **reshade-shaders/Shaders**.
+Copy **XIVRender_Guides.fx** and **XIVRender_Guides.fxh** from **XIVRender/optional-shaders** into your configured ReShade shader directory, normally **reshade-shaders/Shaders**. The free standard **ReShade.fxh** header must be installed. RTGI and iMMERSE Pro are **not required**.
 
-Enable **Native guides for RTGI** in XIVRender and place **XIVRender native guides** before RTGI in your ReShade effect order. Disable Launchpad/ImmPad when using this provider. No Alive NEXT preset, paid iMMERSE Pro content, or other third-party shader pack is included.
+Enable **Native ReShade guides** and automatic depth in XIVRender, then place **XIVRender native guides** before effects that consume its data. Native game DLSS must be active; FG and NR are optional. Disable other motion providers, Launchpad and ImmPad while using this provider. Free effects using the shared **texMotionVectors** interface receive native motion; effects with other interfaces need an adapter. The public header exposes motion, depth, normals and estimated albedo for shader authors.
+
+If your iMMERSE interface headers are present, their shared guide buffers are also populated automatically. No Alive NEXT preset, paid iMMERSE Pro content, or other third-party shader pack is included. See the [guide interface documentation](https://github.com/SirenBrink/FFXIVRender/blob/main/docs/NATIVE_GUIDES.md) for conventions and integration details.
 
 ## Logging
 
@@ -25,6 +27,6 @@ Enable **Native guides for RTGI** in XIVRender and place **XIVRender native guid
 
 ## Version and notices
 
-This is a development pre-release. The 26 automated suites and native DLSS startup check passed; final 0.4.45 hardware/gameplay acceptance remains pending. Further documentation is on [GitHub](https://github.com/SirenBrink/FFXIVRender).
+This is a development pre-release. The 26 automated suites and native DLSS startup check passed; final 0.4.46 hardware acceptance also passed; gameplay comparison remains pending. Further documentation is on [GitHub](https://github.com/SirenBrink/FFXIVRender).
 
 Required license and attribution notices are retained under **XIVRender** and **XIVRender/runtime**. XIVRender is GPL-3.0-or-later; REST and other components retain their own terms. This local bundle includes supplied proprietary NR and FG components whose redistribution permissions have not all been established; see [component distribution status](https://github.com/SirenBrink/FFXIVRender/blob/main/packaging/DISTRIBUTION.md) before publishing the bundle.

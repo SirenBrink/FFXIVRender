@@ -35,6 +35,9 @@ struct DlssInput {
 };
 bool prepare_dlss(ID3D11DeviceContext *, ID3D11Texture2D *, unsigned w, unsigned h, unsigned x, unsigned y,
                   unsigned output_width, unsigned output_height, DlssInput &);
+// Call after PreSR consumes linear Rec.709, immediately before native NGX.
+// Reuses the working buffer as scratch; leaves per-feature SR history intact.
+bool encode_dlss(ID3D11DeviceContext *);
 bool begin_nr(ID3D11DeviceContext *);
 bool finish_dlss(ID3D11DeviceContext *, ID3D11Texture2D *, unsigned w, unsigned h, unsigned x, unsigned y);
 bool present(ID3D11DeviceContext *, ID3D11Texture2D *sdr, ID3D11RenderTargetView *hdr, unsigned w, unsigned h,

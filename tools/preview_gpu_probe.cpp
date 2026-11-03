@@ -1,6 +1,7 @@
 // Isolated real NVIDIA preview-feature probe, named as an NGX caller module.
 #include "../src/preview/preview.cpp"
 #include "xivrender/ngx_parameters.hpp"
+#include "xivrender/hdr.hpp"
 #include <filesystem>
 #include <iostream>
 #include <vector>
@@ -10,6 +11,8 @@ namespace {
 using namespace FfxivPreviewDLSS;
 decltype(xivrender::preview::Ngx::create) rawCreate=nullptr;
 bool forceSdrPreview=false;
+unsigned signedHdrProbe=0;
+std::array<float,3> probeColour{-.1f,.3f,-.02f};
 NVSDK_NGX_Result ProbeCreate(ID3D11DeviceContext*c,NVSDK_NGX_Feature f,NVSDK_NGX_Parameter*p,NVSDK_NGX_Handle**h){
     unsigned w=0,flags=0;p->Get(NVSDK_NGX_Parameter_Width,&w);p->Get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,&flags);
     if(w==288 && forceSdrPreview){
@@ -18,13 +21,14 @@ NVSDK_NGX_Result ProbeCreate(ID3D11DeviceContext*c,NVSDK_NGX_Feature f,NVSDK_NGX
     }
     return rawCreate(c,f,p,h);
 }
-std::vector<float> Pixels(ID3D11Device*d,ID3D11DeviceContext*c,ID3D11Texture2D*t){
+std::vector<float> Pixels(ID3D11Device*d,ID3D11DeviceContext*c,ID3D11Texture2D*t,bool rgb=false){
     D3D11_TEXTURE2D_DESC desc{};t->GetDesc(&desc);desc.BindFlags=0;desc.Usage=D3D11_USAGE_STAGING;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
     ComPtr<ID3D11Texture2D> copy;if(FAILED(d->CreateTexture2D(&desc,nullptr,&copy)))return {};
     c->CopyResource(copy.Get(),t);D3D11_MAPPED_SUBRESOURCE map{};if(FAILED(c->Map(copy.Get(),0,D3D11_MAP_READ,0,&map)))return {};
-    std::vector<float> result(size_t(desc.Width)*desc.Height);
+    const unsigned channels=rgb?3u:1u;
+    std::vector<float> result(size_t(desc.Width)*desc.Height*channels);
     for(UINT y=0;y<desc.Height;++y){auto row=reinterpret_cast<const uint16_t*>(static_cast<const char*>(map.pData)+size_t(y)*map.RowPitch);
-        for(UINT x=0;x<desc.Width;++x)result[size_t(y)*desc.Width+x]=DirectX::PackedVector::XMConvertHalfToFloat(row[x*4]);}
+        for(UINT x=0;x<desc.Width;++x)for(unsigned k=0;k<channels;++k)result[(size_t(y)*desc.Width+x)*channels+k]=DirectX::PackedVector::XMConvertHalfToFloat(row[x*4+k]);}
     c->Unmap(copy.Get(),0);return result;
 }
 bool MainSequence(Data&s,ID3D11DeviceContext*c,const xivrender::preview::Ngx&api,Texture&native,bool interleave,bool hdr,std::vector<float>&result){
@@ -58,17 +62,31 @@ bool MainSequence(Data&s,ID3D11DeviceContext*c,const xivrender::preview::Ngx&api
     p->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure,1.f);p->Set(NVSDK_NGX_Parameter_DLSS_Exposure_Scale,1.f);
     std::vector<uint16_t> input(w*h*4);
     std::vector<uint32_t> sdr(w*h);
+    xivrender::hdr::DlssInput hdrInput;
     for(unsigned frame=0;frame<48;++frame){
         const float jx=TemporalSampling::Halton(frame%32+1,2),jy=TemporalSampling::Halton(frame%32+1,3);
         for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x){
             const float edge=std::clamp((float(x)-jx)-.71f*(float(y)-jy)-95.3f+.5f,0.f,1.f);
             const auto v=DirectX::PackedVector::XMConvertFloatToHalf(.125f+edge*4.f);const auto at=(size_t(y)*w+x)*4;
             input[at]=input[at+1]=input[at+2]=v;input[at+3]=DirectX::PackedVector::XMConvertFloatToHalf(1.f);
+            if(signedHdrProbe) {
+                for(unsigned k=0;k<3;++k)input[at+k]=DirectX::PackedVector::XMConvertFloatToHalf(probeColour[k]);
+            }
             const auto gamma=uint32_t(32+edge*192);sdr[size_t(y)*w+x]=0xff000000u|gamma|(gamma<<8)|(gamma<<16);}
         c->UpdateSubresource(main.input.texture.Get(),0,nullptr,hdr?static_cast<const void*>(input.data()):sdr.data(),w*(hdr?8:4),0);
+        if(signedHdrProbe==2) {
+            if(!xivrender::hdr::prepare_dlss(c,main.input.texture.Get(),w,h,0,0,w*2,h*2,hdrInput))return false;
+            // Inject known linear HDR at the scene-capture boundary, then use
+            // the production conversion around the real NVIDIA evaluation.
+            c->CopyResource(hdrInput.color.Get(),main.input.texture.Get());
+            if(!xivrender::hdr::encode_dlss(c))return false;
+            p->Set(NVSDK_NGX_Parameter_Color,static_cast<ID3D11Resource*>(hdrInput.color.Get()));
+            p->Set(NVSDK_NGX_Parameter_Output,static_cast<ID3D11Resource*>(hdrInput.output.Get()));
+        }
         p->Set(NVSDK_NGX_Parameter_Jitter_Offset_X,jx);p->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y,jy);p->Set(NVSDK_NGX_Parameter_Reset,int(frame==0));
         if(api.evaluate(c,main.handle,p,nullptr)!=NVSDK_NGX_Result_Success)return false;
-        if(frame>=15 && frame%8==7){const auto pixels=Pixels(s.device.Get(),c,main.output.texture.Get());if(pixels.empty())return false;result.insert(result.end(),pixels.begin(),pixels.end());}
+        if(signedHdrProbe==2 && !xivrender::hdr::begin_nr(c))return false;
+        if(frame>=15 && frame%8==7){const auto pixels=Pixels(s.device.Get(),c,signedHdrProbe==2?hdrInput.working.Get():main.output.texture.Get(),signedHdrProbe!=0);if(pixels.empty())return false;result.insert(result.end(),pixels.begin(),pixels.end());}
         if(interleave && frame>=8 && frame<40){
             auto&slot=s.slots[0];slot.native=native.texture;slot.lastUsed=GetTickCount64();s.frame=frame+1;s.motion=true;
             Finish(s,c,native.texture.Get(),288,480);if(!slot.valid)return false;
@@ -114,6 +132,22 @@ extern "C" __declspec(dllexport) int ProbeOptimal(const wchar_t*model,int(__cdec
     for(unsigned i=0;i<12;++i){slot.lastUsed=GetTickCount64();s.frame=i+1;s.motion=true;Finish(s,c.Get(),native.texture.Get(),288,480);if(!slot.valid)return 10;}
     c->Flush();const auto end=GetTickCount64()+10000;while(!Ready(slot,c.Get())&&GetTickCount64()<end)Sleep(1);
     if(!Ready(slot,c.Get())||!Release(slot))return 11;
+    wchar_t colourMode[8]{};GetEnvironmentVariableW(L"XIVRENDER_HDR_COLOUR_PROBE",colourMode,8);
+    if(_wtoi(colourMode)!=0) {
+        xivrender::Settings cfg;cfg.hdr.enabled=true;xivrender::hdr::configure(cfg,true);
+        for(unsigned modeIndex:{1u,2u}) {
+            signedHdrProbe=modeIndex;std::vector<float> pixels;
+            if(!MainSequence(s,c.Get(),api,native,false,true,pixels))return 16;
+            std::array<double,3> mean{};
+            for(size_t i=0;i<pixels.size();++i){if(!std::isfinite(pixels[i]))return 17;mean[i%3]+=pixels[i];}
+            for(auto &value:mean)value/=pixels.size()/3;
+            std::cout<<"Native HDR signed colour: BT.2020 boundary="<<(modeIndex==2)<<" input=(-0.1,0.3,-0.02), mean output=("<<mean[0]<<","<<mean[1]<<","<<mean[2]<<")"<<std::endl;
+            if(modeIndex==2)for(unsigned k=0;k<3;++k)if(std::abs(mean[k]-probeColour[k])>.003)return 18;
+        }
+        xivrender::hdr::shutdown();
+        xivrender::preview::shutdown();volatile auto stopped=stop(d.Get());if(stopped!=1)return 12;
+        std::cout<<"PASS: production BT.2020 boundary preserves wide-gamut colour through actual NVIDIA HDR DLSS\n";return 0;
+    }
     bool mismatch=false;
     for(const bool hdr:{false,true}){
         std::vector<float> baseline,concurrent;

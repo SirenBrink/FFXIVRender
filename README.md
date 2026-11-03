@@ -1,12 +1,16 @@
 # XIVRender
 
-Current development pre-release: **0.4.45**. See [repair status](docs/REPAIR_STATUS.md) for changes and validation limits.
+Current development pre-release: **0.4.46**. See [repair status](docs/REPAIR_STATUS.md) for changes and validation limits.
 
 A standalone Windows x64 ReShade addon for Final Fantasy XIV. This is a new source tree, not an OptiScaler proxy or a renamed OptiScaler DLL. The rendering migration is in progress.
 
 ## Installation package
 
 See [installation instructions](packaging/INSTALL.md) and [component distribution status](packaging/DISTRIBUTION.md). `tools/package-release.py` creates a verified manual-install runtime ZIP with REST and its FFXIV configuration. It includes `nvngx_dlss.dll` beside the addons for native game startup, as well as the identical private runtime copy. Users install ReShade separately. The ZIP contains a README and required notices; development tools, miscellaneous documentation, source archives, third-party shader packs and presets stay out of the installation tree. The README links the exact corresponding source revision. The complete proprietary-runtime ZIP is not automatically uploaded as a public release asset.
+
+## 0.4.46 - HDR colour preservation
+
+The HDR scene and output paths now preserve signed wide-gamut colour. A BT.2020 conversion around native DLSS avoids the model's negative-channel clipping, then returns to the existing colour space for NR and composition without another persistent texture. PQ and scRGB share BT.2020 saturation/vibrance grading with hue-preserving gamut bounds, including the FG input path. Identity ReShade effects retain HDR channels absent from their SDR reference. See the [layer audit and OptiScaler comparison](docs/HDR_COLOUR_0446.md) for test evidence and the remaining SDR compatibility limits of effects, UI and previews. Affected-user visual comparison remains pending.
 
 ## 0.4.45 - Optional logging
 
@@ -66,9 +70,11 @@ The user accepted 0.4.32 in-game: preview shaders work and no bleed-through was 
 
 The user confirmed the preview toggle crash is resolved. This candidate calibrates ordinary preview AO/IL depth to the compact character-view range, while retaining iMMERSE's working guide scale. It also rejects a single residual R8 HDR-mask code that can otherwise amplify into faint world bleed. Existing shader sources and user presets/settings remain untouched. See [the combined test](docs/FIRST_TEST.md) and [evidence and limits](diagnostics/preview-depth-20261031/ANALYSIS.md).
 
-## ReShade RTGI setup
+## Native ReShade guides
 
-Enable **Native guides for RTGI** and automatic ReShade depth in XIVRender, then put **XIVRender native guides** before RTGI in the preset. Disable Launchpad and ImmPad when using this provider. Native game DLSS must be active to capture game motion; FG and NR need not be enabled. The new `XIVRender_Guides.fx` uses the user's installed iMMERSE interface headers and supplies shared motion, geometry/detail normals, and estimated albedo/depth buffers. No existing shader source is modified or bundled. Material guides are screen-space estimates and may look different from Launchpad. Missing motion and camera cuts invalidate temporal history. Official Launchpad remains a fallback: disable native guides and its effect before enabling Launchpad.
+Enable **Native ReShade guides** and automatic ReShade depth in XIVRender, then put **XIVRender native guides** before consuming effects in the preset. Install both `XIVRender_Guides.fx` and `XIVRender_Guides.fxh` alongside the free standard `ReShade.fxh`. **RTGI and iMMERSE Pro are optional.** Native game DLSS must be active to capture motion; FG and NR need not be enabled.
+
+The provider writes the common `texMotionVectors` texture for compatible free effects and exposes a public header for motion, linear depth, reconstructed normals and estimated albedo. Installed iMMERSE interface headers are detected automatically and their shared buffers remain supported. Different shader interfaces need adapters; this does not automatically connect arbitrary texture names or conventions. Disable competing motion providers, Launchpad and ImmPad. No third-party shader source is modified or bundled. See [the guide interface](docs/NATIVE_GUIDES.md) for setup, units and limitations.
 
 **Automatic RTGI DLSS scale** is enabled by default. When iMMERSE RTGI is detected, XIVRender supplies its [documented compatibility definition](https://guides.martysmods.com/shaders/immersepro/rtgidiffuse/#dlssfsrtaau-compatibility) from the measured fixed DLSS ratio and synchronizes shared-effect overrides. Fixed quality changes trigger one effect reload after settling. Native DRS keeps the temporal compatibility path enabled at scale 1.0 on a stable output grid while automatic depth and native motion track the changing crop; this avoids per-frame recompilation but may cost more RTGI time and memory. No shader source changes are required. Disable the checkbox to retain manual control. RTX 40/SM89 MFG compatibility also activates automatically; the overlay and diagnostic log report the selected path.
 

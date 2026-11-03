@@ -127,6 +127,123 @@ void preview_coverage(ID3D11Device *d, ID3D11DeviceContext *c) {
     std::cout<<"PASS: CharaView and portrait HDR coverage opaque, transparent panels and clipping preserved\n";
 }
 } // namespace
+// Exercise the production capture -> SR boundary -> SDR compatibility image ->
+// final output. Extended Rec.709 needs negative components for wide-gamut colour.
+static void wide_gamut(ID3D11Device *d, ID3D11DeviceContext *c) {
+    using namespace xivrender;
+    hdr::shutdown();
+    Settings cfg;cfg.hdr.enabled=true;cfg.hdr.output=HdrOutput::ScRgb16Float;
+    hdr::configure(cfg,true);
+    constexpr unsigned width=8;
+    const std::array<std::array<float,4>,width> linear{{
+        {-.10f,.30f,-.02f,1},{.40f,-.02f,-.005f,1},{.25f,.25f,.25f,1},{2,2,2,1},
+        {.10f,.20f,.05f,1},{0,0,0,1},{-.10f,.30f,-.02f,1},{.40f,-.02f,-.005f,1}}};
+    std::array<std::array<float,4>,width> encoded{},native_pixels{};
+    for(unsigned x=0;x<width;++x) {
+        encoded[x][3]=native_pixels[x][3]=1;
+        for(unsigned k=0;k<3;++k) {
+            const float v=linear[x][k];encoded[x][k]=std::copysign(std::pow(std::abs(v),1/2.2f),v);
+            const float positive=std::clamp(v,0.f,1.f);
+            native_pixels[x][k]=positive<=.0031308f?positive*12.92f:1.055f*std::pow(positive,1/2.4f)-.055f;
+        }
+    }
+    auto native=image(d,width,1,DXGI_FORMAT_R32G32B32A32_FLOAT,D3D11_BIND_SHADER_RESOURCE,native_pixels.data(),width*16);
+    auto slot=std::make_shared<hdr::scene::Slot>();slot->width=width;slot->height=1;slot->crop={0,0,float(width),1};
+    slot->reference=native;
+    slot->hdr=image(d,width,1,DXGI_FORMAT_R32G32B32A32_FLOAT,D3D11_BIND_SHADER_RESOURCE,encoded.data(),width*16);
+    check(d->CreateShaderResourceView(slot->hdr.Get(),nullptr,&slot->srv));
+    hdr::scene::State().aliases[native.Get()]={native,slot};
+    hdr::DlssInput input;assert(hdr::prepare_dlss(c,native.Get(),width,1,0,0,width,1,input));
+    assert(hdr::encode_dlss(c));
+    c->CopyResource(input.output.Get(),input.color.Get());assert(hdr::begin_nr(c));
+    auto sdr=image(d,width,1,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D11_BIND_SHADER_RESOURCE);
+    assert(hdr::finish_dlss(c,sdr.Get(),width,1,0,0));
+    auto fp16=image(d,width,1,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D11_BIND_RENDER_TARGET);
+    auto pq=image(d,width,1,DXGI_FORMAT_R10G10B10A2_UNORM,D3D11_BIND_RENDER_TARGET);
+    ComPtr<ID3D11RenderTargetView> float_rtv,pq_rtv;
+    check(d->CreateRenderTargetView(fp16.Get(),nullptr,&float_rtv));check(d->CreateRenderTargetView(pq.Get(),nullptr,&pq_rtv));
+    const auto decode_pq=[](double value){const double p=std::pow(value,32./2523);return 10000*std::pow(std::max(p-3424./4096,0.)/(2413./128-2392./128*p),16384./2610);};
+    std::vector<unsigned char> clean;
+    for(bool grading:{false,true}) {
+    cfg.hdr.saturation=grading?1.4f:1.f;cfg.hdr.vibrance=grading?.2f:0.f;hdr::configure(cfg);
+    // Reset the before-effects snapshot for each independent comparison.
+    hdr::finish_frame();assert(hdr::finish_dlss(c,sdr.Get(),width,1,0,0));
+    for(bool identity_effect:{false,true}) {
+        if(identity_effect)hdr::begin_effects(sdr.Get());
+        assert(hdr::present(c,sdr.Get(),float_rtv.Get(),width,1,false));
+        auto bytes=read(d,c,fp16.Get(),8);
+        if(!identity_effect)clean=bytes;
+        else if(bytes!=clean)throw std::runtime_error("Identity ReShade loses extended HDR colour channels");
+        assert(hdr::present(c,sdr.Get(),pq_rtv.Get(),width,1,true));auto pq_bytes=read(d,c,pq.Get(),4);
+        for(unsigned x=0;x<width;++x) {
+            std::array<std::uint16_t,4> bits{};std::memcpy(bits.data(),bytes.data()+8*x,8);
+            std::array<float,3> rgb{};for(unsigned k=0;k<3;++k)rgb[k]=half(bits[k])*80;
+            if(x<3) {
+                const auto &v=linear[x];
+                std::array<double,3> expected{203*(.627404*v[0]+.329282*v[1]+.043314*v[2]),
+                    203*(.069097*v[0]+.919540*v[1]+.011362*v[2]),203*(.016391*v[0]+.088013*v[1]+.895595*v[2])};
+                // Independent reference for the OptiScaler BT.2020 grading rule.
+                const double y=.2627*expected[0]+.6780*expected[1]+.0593*expected[2];
+                const double high=*std::max_element(expected.begin(),expected.end()),low=*std::min_element(expected.begin(),expected.end());
+                double amount=cfg.hdr.saturation*(1+cfg.hdr.vibrance*(1-std::clamp((high-low)/std::max(high,1e-6),0.,1.)));
+                for(auto value:expected) {
+                    const double chroma=value-y;
+                    if(chroma>1e-6)amount=std::min(amount,(1000-y)/chroma);
+                    if(chroma<-1e-6)amount=std::min(amount,-y/chroma);
+                }
+                for(auto &value:expected)value=y+(value-y)*amount;
+                const double actual[]{.627404*rgb[0]+.329282*rgb[1]+.043314*rgb[2],.069097*rgb[0]+.919540*rgb[1]+.011362*rgb[2],.016391*rgb[0]+.088013*rgb[1]+.895595*rgb[2]};
+                for(unsigned k=0;k<3;++k)
+                    // Capture, SR colour-space round trip and presentation each
+                    // quantize to FP16. Keep the accumulated bound below .25 nit.
+                    if(std::abs(actual[k]-expected[k])>.25)throw std::runtime_error("HDR output differs from BT.2020 reference: patch="+std::to_string(x)+" channel="+std::to_string(k)+" actual="+std::to_string(actual[k])+" expected="+std::to_string(expected[k]));
+                if(!grading && x==0 && rgb[0]>=0)throw std::runtime_error("scRGB output lost negative wide-gamut channel");
+            }
+            const double wide[]{.627404*rgb[0]+.329282*rgb[1]+.043314*rgb[2],.069097*rgb[0]+.919540*rgb[1]+.011362*rgb[2],.016391*rgb[0]+.088013*rgb[1]+.895595*rgb[2]};
+            std::uint32_t packed=0;std::memcpy(&packed,pq_bytes.data()+4*x,4);
+            for(unsigned k=0;k<3;++k) {
+                const double nits=decode_pq(double((packed>>(10*k))&1023)/1023);
+                if(std::abs(nits-wide[k])>std::max(.15,wide[k]*.015))throw std::runtime_error("PQ/scRGB colour mismatch beyond output quantization");
+            }
+        }
+    }
+    }
+    hdr::shutdown();
+    std::cout<<"PASS: signed scene colour, identity ReShade, real PQ10/scRGB16 textures and colour equivalence\n";
+}
+static void scene_gamut(ID3D11Device *d, ID3D11DeviceContext *c) {
+    using namespace xivrender::hdr::scene;
+    constexpr char vertex[]="void Main(uint i:SV_VertexID,out float4 p:SV_Position,out float2 uv:TEXCOORD0){p=float4(i==2?3:-1,i==1?3:-1,0,1);uv=.5;}";
+    ComPtr<ID3DBlob> code;check(D3DCompile(vertex,sizeof(vertex),nullptr,nullptr,nullptr,"Main","vs_5_0",0,0,&code,nullptr));
+    ComPtr<ID3D11VertexShader> vs;check(d->CreateVertexShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&vs));
+    const std::array<float,4> colour{-.125f,.375f,-.0625f,.5f};
+    auto input=image(d,1,1,DXGI_FORMAT_R32G32B32A32_FLOAT,D3D11_BIND_SHADER_RESOURCE,colour.data(),16);
+    auto output=image(d,1,1,DXGI_FORMAT_R32G32B32A32_FLOAT,D3D11_BIND_RENDER_TARGET);
+    const float lut_values[]{0,0,0,0,1,1,1,1};
+    auto lut=image(d,2,1,DXGI_FORMAT_R32G32B32A32_FLOAT,D3D11_BIND_SHADER_RESOURCE,lut_values,32);
+    ComPtr<ID3D11ShaderResourceView> input_srv,lut_srv;ComPtr<ID3D11RenderTargetView> rtv;
+    check(d->CreateShaderResourceView(input.Get(),nullptr,&input_srv));check(d->CreateShaderResourceView(lut.Get(),nullptr,&lut_srv));
+    check(d->CreateRenderTargetView(output.Get(),nullptr,&rtv));
+    D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.MaxLOD=D3D11_FLOAT32_MAX;
+    ComPtr<ID3D11SamplerState> sampler;check(d->CreateSamplerState(&sd,&sampler));
+    const std::array<float,12> identity{1,0,0,0,0,1,0,0,0,0,1,0};
+    const std::array<float,4> lut_params{.5f,.25f,0,0},dark_params{};
+    const auto buffer=[&](const void *data,UINT size){D3D11_BUFFER_DESC desc{};desc.ByteWidth=size;desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;D3D11_SUBRESOURCE_DATA init{data,0,0};ComPtr<ID3D11Buffer> b;check(d->CreateBuffer(&desc,&init,&b));return b;};
+    auto filter=buffer(identity.data(),48),params=buffer(lut_params.data(),16),dark=buffer(dark_params.data(),16);
+    const void *shaders[]{PostTonemapPreLUT_0xF8F57F0A,LUT_0x27EBC404,LUT_0x1F264D17};
+    const size_t lengths[]{sizeof(PostTonemapPreLUT_0xF8F57F0A),sizeof(LUT_0x27EBC404),sizeof(LUT_0x1F264D17)};
+    for(unsigned i=0;i<3;++i) {
+        c->ClearState();ComPtr<ID3D11PixelShader> ps;check(d->CreatePixelShader(shaders[i],lengths[i],nullptr,&ps));
+        ID3D11ShaderResourceView *views[]{input_srv.Get(),lut_srv.Get()};ID3D11SamplerState *samplers[]{sampler.Get(),sampler.Get()};
+        ID3D11Buffer *constants[]{filter.Get(),filter.Get(),params.Get(),dark.Get()};
+        c->VSSetShader(vs.Get(),nullptr,0);c->PSSetShader(ps.Get(),nullptr,0);c->PSSetShaderResources(0,2,views);c->PSSetSamplers(0,2,samplers);c->PSSetConstantBuffers(0,4,constants);
+        c->OMSetRenderTargets(1,rtv.GetAddressOf(),nullptr);D3D11_VIEWPORT vp{0,0,1,1,0,1};c->RSSetViewports(1,&vp);
+        c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);c->Draw(3,0);c->ClearState();
+        auto bytes=read(d,c,output.Get(),16);std::array<float,4> result{};std::memcpy(result.data(),bytes.data(),16);
+        for(unsigned k=0;k<4;++k)if(std::abs(result[k]-colour[k])>.0001f){std::cerr<<"Scene stage "<<i<<" channel "<<k<<" actual="<<result[k]<<" expected="<<colour[k]<<"\n";throw std::runtime_error("Embedded scene shader clips signed colour or alters alpha");}
+    }
+    std::cout<<"PASS: three embedded post-tonemap/LUT shaders retain signed gamut and alpha\n";
+}
 int main() {
     try {
         using namespace xivrender;
@@ -135,6 +252,8 @@ int main() {
         check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d,
                                 nullptr, &c));
         preview_coverage(d.Get(),c.Get());
+        scene_gamut(d.Get(),c.Get());
+        wide_gamut(d.Get(),c.Get());
         {
             constexpr char source[] =
                 XIVRENDER_HDR_COMPOSITION_HLSL "RWTexture2D<float4> Out:register(u0);[numthreads(3,1,1)]void "
@@ -199,6 +318,7 @@ int main() {
         assert(std::abs(half(left) - 2) < .01f && std::abs(half(right) - 8) < .03f);
         assert(input.output.Get() != input.working.Get() && input.output.Get() != native.Get());
         // Model the native DLSS result, retaining its immutable output for history.
+        assert(hdr::encode_dlss(c.Get()));
         c->CopyResource(input.output.Get(), input.color.Get());
         const auto original = read(d.Get(), c.Get(), input.output.Get(), 8);
         assert(hdr::begin_nr(c.Get()));

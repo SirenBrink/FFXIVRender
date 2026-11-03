@@ -540,12 +540,12 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         save_message="Changes requested. Save settings to keep them.";
     }
     tooltip("Synchronizes RTGI and shared guides to the measured fixed DLSS ratio. Quality changes reload effects once. Native DRS uses a stable output-sized RTGI grid with automatic depth, avoiding per-frame recompilation.");
-    if (ImGui::Checkbox("Native guides for RTGI", &depth_settings.reshade.native_guides)) {
+    if (ImGui::Checkbox("Native ReShade guides", &depth_settings.reshade.native_guides)) {
         if(depth_settings.reshade.native_guides) depth_settings.reshade.automatic_depth=true;
         request_settings(depth_settings);
         save_message = "Changes requested. Save settings to keep them.";
     }
-    tooltip("Requires native game DLSS. Enable XIVRender_Guides before RTGI in ReShade, replacing Launchpad. Supplies native motion and reconstructed surface guides without editing other shaders.");
+    tooltip("Requires native game DLSS. Enable XIVRender_Guides before effects that consume its guides, replacing their optical-flow provider. iMMERSE is optional. Supplies native motion and reconstructed surface guides without editing other shaders.");
     ImGui::Separator();
     if (ImGui::CollapsingHeader("Diagnostics")) {
         ImGui::TextWrapped("%s",preview::effects::status().c_str());

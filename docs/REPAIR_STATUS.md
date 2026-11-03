@@ -1,3 +1,9 @@
+## 0.4.46 - HDR colour preservation and independent ReShade guides
+
+Scene intermediates and final output now preserve extended colour instead of clipping it to Rec.709. Main HDR DLSS uses a linear BT.2020 boundary to prevent the native model from clipping negative channels, then restores extended Rec.709 for NR, guides and composition. The existing working buffer supplies conversion scratch space. PQ/scRGB and FG share output grading, and identity ReShade preserves HDR channels absent from its SDR reference. See [the HDR audit](HDR_COLOUR_0446.md) for measured evidence, differences from the local OptiScaler reference and compatibility limits. Affected-user visual comparison remains pending.
+
+Native ReShade guides no longer require RTGI or iMMERSE Pro. The owned provider exposes a public interface for native motion, depth, reconstructed normals and estimated albedo, and writes the common `texMotionVectors` buffer for compatible free effects. User-installed iMMERSE headers remain an optional compatibility path. Free-only providers are now retained when mirroring effects into character previews. Both `.fx` and `.fxh` are packaged and installed together. See [the interface and limitations](NATIVE_GUIDES.md). Isolated free-provider pixel checks and existing RTGI preview checks pass; final combined hardware acceptance passed; gameplay comparison remains pending.
+
 ## 0.4.45 - Optional logging
 
 The bottom of the XIVRender window now has an **Enable logging** checkbox. It takes effect immediately; **Save settings** persists it as `[general] logging=true/false`. Logging remains enabled by default for existing installations. Disabling closes XIVRender.log, stops forwarding the main addon's messages to ReShade, drains and closes the detailed FG writer, and suppresses XIVRender timing trace events. Enabling resumes logging in a new uniquely named FG session while retaining previous logs. Other components retain their own logging policies.

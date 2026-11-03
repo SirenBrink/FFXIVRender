@@ -359,6 +359,7 @@ int main(int argc, char **argv) {
                 require(xivrender::hdr::prepare_dlss(context.Get(), dlss_color.Get(), 640, 360, 0, 0, 3840,
                                                      2160, dlss_input),
                         "HDR input preparation failed through wrapped context");
+                require(xivrender::hdr::encode_dlss(context.Get()), "Wrapped HDR input colour conversion failed");
                 // Simulate a successful HDR DLSS result and verify that the
                 // SDR compatibility copy covers output resolution, not input.
                 ComPtr<ID3D11UnorderedAccessView> hdr_out;

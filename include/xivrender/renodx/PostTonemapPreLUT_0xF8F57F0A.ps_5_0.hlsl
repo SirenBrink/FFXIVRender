@@ -13,7 +13,8 @@ void main(
   float4 r0;
 
   r0.xyzw = sInputT.Sample(sInputS_s, v1.xy).xyzw;
-  outColor.xyzw = injectedData.toneMapType == 0 ? saturate(r0.xyzw) : max(r0.xyzw, 0);
+  // Preserve signed extended-gamut RGB in the addon-owned HDR branch.
+  outColor = float4(injectedData.toneMapType == 0 ? saturate(r0.rgb) : r0.rgb, saturate(r0.a));
 
   return;
 }

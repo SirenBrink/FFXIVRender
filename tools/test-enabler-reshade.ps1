@@ -21,7 +21,7 @@ foreach ($taskSource in $taskSources) {
 $taskLog = Join-Path $taskRun 'output.txt'
 if($NativeGuides){
     if(-not $PresetPath -or -not $ShaderDirectory){throw 'Native guide validation requires a preset and shader directory.'}
-    foreach($taskInput in @((Join-Path $taskRoot 'build/XIVRender.addon64'),(Join-Path $ShaderDirectory 'XIVRender_Guides.fx'),([IO.Path]::GetFullPath($PresetPath)))){
+    foreach($taskInput in @((Join-Path $taskRoot 'build/XIVRender.addon64'),(Join-Path $ShaderDirectory 'XIVRender_Guides.fx'),(Join-Path $ShaderDirectory 'XIVRender_Guides.fxh'),([IO.Path]::GetFullPath($PresetPath)))){
         $taskHashes[$taskInput]=(Get-FileHash -LiteralPath $taskInput).Hash
     }
     $taskPresetText=[IO.File]::ReadAllText([IO.Path]::GetFullPath($PresetPath))
@@ -79,7 +79,7 @@ if($ShaderDirectoryOnly -and (Select-String -LiteralPath $taskReShade -Pattern '
 foreach ($taskSource in $taskHashes.Keys) {
     if ((Get-FileHash -LiteralPath $taskSource).Hash -ne $taskHashes[$taskSource]) { throw 'Test input changed.' }
 }
-$taskReceipt = if($NativeGuides){Join-Path $taskRoot 'build/native-guides-passed.json'} elseif ($PresetPath) { Join-Path $taskRun 'preset-validation.json' } else { Join-Path $taskRoot 'build/enabler-reshade-passed.json' }
+$taskReceipt = if($NativeGuides -and $ShaderDirectoryOnly){Join-Path $taskRoot 'build/native-guides-free-passed.json'} elseif($NativeGuides){Join-Path $taskRoot 'build/native-guides-passed.json'} elseif ($PresetPath) { Join-Path $taskRun 'preset-validation.json' } else { Join-Path $taskRoot 'build/enabler-reshade-passed.json' }
 [ordered]@{passed=$true; rtgi_scale_passed=[bool]$RtgiScaleTest; evidence_directory=$taskRun; sha256=$taskHashes; preset=$PresetPath; gameplay='pending'} |
     ConvertTo-Json -Depth 4 | Set-Content $taskReceipt -Encoding utf8
 Write-Output "Enabler live HDR/ReShade/REST validation passed: $taskRun"

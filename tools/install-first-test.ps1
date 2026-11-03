@@ -113,10 +113,11 @@ if($taskPreviewEffects.schema -ne 5 -or $taskPreviewEffects.disabled_storage_pas
    $taskPreviewEffects.sha256.addon -ne (Get-FileHash -LiteralPath $taskAddon).Hash -or
    $taskPreviewEffects.sha256.probe -ne (Get-FileHash -LiteralPath (Join-Path $taskRoot 'build/preview_effects_probe.exe')).Hash -or
    $taskPreviewEffects.sha256.reshade -ne (Get-FileHash -LiteralPath (Join-Path $GameDirectory 'dxgi.dll')).Hash -or
-   $taskPreviewEffects.sha256.guides -ne (Get-FileHash -LiteralPath (Join-Path $taskRoot 'shaders/XIVRender_Guides.fx')).Hash){throw 'Preview effect acceptance does not match final inputs.'}
+   $taskPreviewEffects.sha256.guides -ne (Get-FileHash -LiteralPath (Join-Path $taskRoot 'shaders/XIVRender_Guides.fx')).Hash -or
+   $taskPreviewEffects.sha256.guide_interface -ne (Get-FileHash -LiteralPath (Join-Path $taskRoot 'shaders/XIVRender_Guides.fxh')).Hash){throw 'Preview effect acceptance does not match final inputs.'}
 if(-not(Test-Path -LiteralPath $taskPreviewReceipt)){throw 'Run tools/test-preview.ps1 against the final build.'}
 $taskPreview=Get-Content -LiteralPath $taskPreviewReceipt -Raw|ConvertFrom-Json
-if($taskPreview.schema -ne 3 -or $taskPreview.hdr_temporal_passed -ne $true -or $taskPreview.regression_reproduced -ne $true -or $taskPreview.main_temporal_passed -ne $true -or $taskPreview.passed -ne $true -or $taskPreview.sha256.addon -ne (Get-FileHash -LiteralPath $taskAddon).Hash -or
+if($taskPreview.schema -ne 4 -or $taskPreview.hdr_gamut_passed -ne $true -or $taskPreview.hdr_temporal_passed -ne $true -or $taskPreview.regression_reproduced -ne $true -or $taskPreview.main_temporal_passed -ne $true -or $taskPreview.passed -ne $true -or $taskPreview.sha256.addon -ne (Get-FileHash -LiteralPath $taskAddon).Hash -or
    $taskPreview.sha256.probe -ne (Get-FileHash -LiteralPath (Join-Path $taskRoot 'build/diagnostics/XIVRenderPreview_nvngx.dll_sr.dll')).Hash -or
    $taskPreview.sha256.native -ne (Get-FileHash -LiteralPath (Join-Path $GameDirectory 'nvngx_dlss.dll')).Hash){throw 'Preview acceptance does not match final inputs.'}
 $taskHdrExpected = [ordered]@{
@@ -173,9 +174,9 @@ foreach ($taskRelative in $taskRuntimeFiles) {
         throw "Missing production runtime: $taskRelative"
     }
 }
-foreach ($taskRelative in @('LICENSE','THIRD_PARTY_NOTICES.md','docs/NATIVE_NR.md','docs/NATIVE_HDR.md',
+foreach ($taskRelative in @('LICENSE','THIRD_PARTY_NOTICES.md','docs/NATIVE_NR.md','docs/NATIVE_HDR.md','docs/HDR_COLOUR_0446.md',
     'docs/FRAME_GENERATION.md','docs/FIRST_TEST.md','docs/FG_DIAGNOSTICS.md','docs/REPAIR_STATUS.md',
-    'tools/analyze_fg_recording.py','shaders/XIVRender_Guides.fx','include/xivrender/renodx/LICENSE','include/xivrender/renodx/NOTICE.md')) {
+    'tools/analyze_fg_recording.py','shaders/XIVRender_Guides.fx','shaders/XIVRender_Guides.fxh','include/xivrender/renodx/LICENSE','include/xivrender/renodx/NOTICE.md')) {
     if (-not (Test-Path -LiteralPath (Join-Path $taskRoot $taskRelative) -PathType Leaf)) { throw "Missing install input: $taskRelative" }
 }
 if ($PreflightOnly) {
@@ -217,6 +218,7 @@ function InstallFile([string]$Source, [string]$Relative) {
 try {
 InstallFile $taskAddon 'XIVRender.addon64'
 InstallFile (Join-Path $taskRoot 'shaders/XIVRender_Guides.fx') 'reshade-shaders/Shaders/XIVRender_Guides.fx'
+InstallFile (Join-Path $taskRoot 'shaders/XIVRender_Guides.fxh') 'reshade-shaders/Shaders/XIVRender_Guides.fxh'
 InstallFile (Join-Path $taskRoot 'build/00_XIVRenderPhase.addon64') '00_XIVRenderPhase.addon64'
 if (-not (Test-Path -LiteralPath (Destination 'XIVRender.ini'))) {
     $taskConfig = Join-Path $taskBackup 'default-XIVRender.ini'
@@ -232,6 +234,7 @@ InstallFile (Join-Path $taskRoot 'LICENSE') 'XIVRender/LICENSE'
 InstallFile (Join-Path $taskRoot 'THIRD_PARTY_NOTICES.md') 'XIVRender/THIRD_PARTY_NOTICES.md'
 InstallFile (Join-Path $taskRoot 'docs/NATIVE_NR.md') 'XIVRender/NATIVE_NR.md'
 InstallFile (Join-Path $taskRoot 'docs/NATIVE_HDR.md') 'XIVRender/NATIVE_HDR.md'
+InstallFile (Join-Path $taskRoot 'docs/HDR_COLOUR_0446.md') 'XIVRender/HDR_COLOUR_0446.md'
 InstallFile (Join-Path $taskRoot 'docs/FRAME_GENERATION.md') 'XIVRender/FRAME_GENERATION.md'
 InstallFile (Join-Path $taskRoot 'docs/FG_DIAGNOSTICS.md') 'XIVRender/FG_DIAGNOSTICS.md'
 InstallFile (Join-Path $taskRoot 'docs/REPAIR_STATUS.md') 'XIVRender/REPAIR_STATUS.md'
@@ -283,7 +286,7 @@ foreach ($taskOldName in @('OptiScalerHudless.addon64')) {
 }
 Copy-Item -LiteralPath (Join-Path $taskGame 'ReShade.ini') -Destination (Join-Path $taskBackup 'ReShade.ini.reference')
 $taskManifest = [pscustomobject]@{
-    milestone='0.4.45: Optional XIVRender logging; XeFG/DLSS-G presentation repair retained; gameplay verification pending';
+    milestone='0.4.46: HDR gamut preservation and native DLSS colour conversion; gameplay verification pending';
     fg_validation=$(if($InGameFgTest){'User-selected in-game development test; final desktop FG handoffs are unverified'}else{'Exact-build provider/format/resize/live desktop acceptance passed'});
     game_directory=$taskGame;backup_directory=$taskBackup;
     game_executable_sha256=(Get-FileHash -LiteralPath (Join-Path $taskGame 'ffxiv_dx11.exe') -Algorithm SHA256).Hash;

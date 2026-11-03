@@ -137,18 +137,17 @@ struct Shared {
     ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<ID3D12Resource> image12;
 };
-constexpr char shader[] = XIVRENDER_HDR_COMPOSITION_HLSL R"(
+constexpr char shader[] = XIVRENDER_HDR_COMPOSITION_HLSL XIVRENDER_HDR_OUTPUT_HLSL R"(
 cbuffer Constants:register(b0){uint2 OutputSize;uint2 RenderSize;uint2 DepthOrigin;uint2 MotionOrigin;uint2 MotionSize;uint2 ColorOrigin;float2 MotionScale;float2 Jitter;float2 PrevJitter;uint MotionJittered;uint Mode;uint LinearInput;uint OutputMode;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint HasEffects;uint PreserveEffects;};
 Texture2D<float4> Colour:register(t0);Texture2D<float> Depth:register(t1);Texture2D<float2> Motion:register(t2);Texture2D<float4> Before:register(t3);Texture2D<float4> After:register(t4);
 RWTexture2D<float> OutDepth:register(u0);RWTexture2D<float2> OutMotion:register(u1);RWTexture2D<float4> Hudless:register(u2);RWTexture2D<float4> Final:register(u3);RWTexture2D<float> UICoverage:register(u4);
 float3 decode(float3 x){x=max(x,0);return float3(x.r<=.04045?x.r/12.92:pow((x.r+.055)/1.055,2.4),x.g<=.04045?x.g/12.92:pow((x.g+.055)/1.055,2.4),x.b<=.04045?x.b/12.92:pow((x.b+.055)/1.055,2.4));}
 float3 encode(float3 x){x=max(x,0);return float3(x.r<=.0031308?12.92*x.r:1.055*pow(x.r,1/2.4)-.055,x.g<=.0031308?12.92*x.g:1.055*pow(x.g,1/2.4)-.055,x.b<=.0031308?12.92*x.b:1.055*pow(x.b,1/2.4)-.055);}
-float3 pq(float3 n){float3 p=pow(max(n,0)/10000,2610.0/16384);return pow((3424.0/4096+(2413.0/128)*p)/(1+(2392.0/128)*p),2523.0/32);}
 [numthreads(8,8,1)]void Main(uint3 p:SV_DispatchThreadID){
  if(Mode==0){if(any(p.xy>=RenderSize))return;float d=Depth.Load(int3(DepthOrigin+p.xy,0));float2 uv=(p.xy+.5)/RenderSize;uint2 mp=min(uint2(uv*MotionSize),MotionSize-1);float2 mv=Motion.Load(int3(MotionOrigin+mp,0))*MotionScale*RenderSize/OutputSize;if(MotionJittered)mv-=PrevJitter-Jitter;OutDepth[p.xy]=isfinite(d)?d:0;OutMotion[p.xy]=all(isfinite(mv))?mv:0;return;}
  if(any(p.xy>=OutputSize))return;if(Mode==3||Mode==4){float transmittance=saturate(Depth.Load(int3(p.xy,0)));UICoverage[p.xy]=Mode==4?1-transmittance:transmittance;if(transmittance>=1)Hudless[p.xy]=Colour.Load(int3(p.xy,0));return;}if(Mode==2){Final[p.xy]=After.Load(int3(p.xy,0));return;}float4 sample=Colour.Load(int3(ColorOrigin+p.xy,0));float3 rgb=LinearInput?sample.rgb:decode(sample.rgb);
  float3 gain=1,b=0,a=0;if(HasEffects){b=decode(saturate(Before.Load(int3(p.xy,0)).rgb));a=decode(saturate(After.Load(int3(p.xy,0)).rgb));gain=b>1e-5?clamp(a/max(b,1e-5),0,8):0;}
- if(OutputMode){rgb=max(hdr_compose(a,rgb,b,1,b,HasEffects&&PreserveEffects,Paper,Peak),0);float y=dot(rgb,float3(.2126,.7152,.0722));if(y>0&&Contrast!=1)rgb*=pow(max(y/Paper,1e-6),Contrast-1);y=dot(rgb,float3(.2126,.7152,.0722));float high=max(rgb.r,max(rgb.g,rgb.b)),low=min(rgb.r,min(rgb.g,rgb.b));float amount=Saturation*(1+Vibrance*(1-saturate((high-low)/max(high,1e-6))));rgb=max(y+(rgb-y)*amount,0)+Black;high=max(rgb.r,max(rgb.g,rgb.b));if(high>Peak)rgb*=Peak/high;if(OutputMode==1){float3 wide=float3(dot(rgb,float3(.627404,.329282,.043314)),dot(rgb,float3(.069097,.919540,.011362)),dot(rgb,float3(.016391,.088013,.895595)));rgb=pq(wide);}else rgb/=80;
+ if(OutputMode){rgb=hdr_compose(a,rgb,b,1,b,HasEffects&&PreserveEffects,Paper,Peak);rgb=hdr_output(rgb,Paper,Peak,Contrast,Saturation,Vibrance,Black,OutputMode==1);
  }else rgb=saturate(encode(rgb*gain));Hudless[p.xy]=float4(rgb,1);
 })";
 struct Constants {

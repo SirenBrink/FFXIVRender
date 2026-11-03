@@ -151,16 +151,16 @@ void observe(api::effect_runtime* main){
     char path[32768]{};main->get_current_preset_path(path);
     if(!*path)return;
     auto preset=read(std::filesystem::path(reinterpret_cast<const char8_t*>(path)));auto config=read(root/"ReShade.ini");
-    std::string techniques;bool marty=false;
+    std::string techniques;bool marty=false,guides=false;
     main->enumerate_techniques(nullptr,[&](auto*r,auto t){
         if(!r->get_technique_state(t))return;
         char effect[1024]{},name[1024]{};r->get_technique_effect_name(t,effect);r->get_technique_name(t,name);
         if(!allowed(effect)||!allowed(name))return;
-        if(std::string_view(effect)=="XIVRender_Guides.fx")return;
+        if(std::string_view(effect)=="XIVRender_Guides.fx"){guides=true;return;}
         marty|=std::string_view(effect).starts_with("MartysMods_");
         if(!techniques.empty())techniques+=',';techniques+=std::string(name)+'@'+effect;
     });
-    if(marty)techniques="XIVRender_Guides@XIVRender_Guides.fx"+(techniques.empty()?"":","+techniques);
+    if(marty||guides)techniques="XIVRender_Guides@XIVRender_Guides.fx"+(techniques.empty()?"":","+techniques);
     preset[""]["Techniques"]=techniques;preset[""]["TechniqueSorting"]=techniques;
     current.has_effects=!techniques.empty();
     // Mirror live user parameters without allowing any private runtime to save

@@ -500,7 +500,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     app().settings = loaded.settings;
     configure_logging(app().settings.logging);
     native_nr::set_root(app().root);
-    log_message("0.4.45: PreSR, REST scene isolation, automatic RTX 20/30 compatibility and RTX 40 MFG unlock; "
+    log_message("0.4.46: HDR wide-gamut scene preservation and shared BT.2020 output grading; "
                 "startup depth retry and Enabler pacing diagnostics; gameplay validation pending");
     for (const auto &warning : loaded.warnings)
         log_message(warning);
