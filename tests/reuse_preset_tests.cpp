@@ -9,7 +9,7 @@ int main() {
     using namespace DlssNrVitReuse;
     Filter f; const void *a=&f,*b=&a;
     auto run=[&](const void* key,bool reset,unsigned interval,uint64_t binding,bool skip){
-        f.Begin(key,reset,interval);f.CheckBindings(binding);
+        f.Begin(key,reset,interval);f.CheckBindings(binding);assert(f.UnverifiedBindings()==(binding==0));
         assert(f.Drop(Role::Start)==skip);assert(f.Drop(Role::Inner)==skip);
         assert(f.Drop(Role::End)==skip);assert(!f.Drop(Role::None));assert(f.End());
     };
@@ -19,6 +19,7 @@ int main() {
     run(b,false,4,11,false);f.Invalidate(a);run(b,false,4,11,true);
     run(a,false,2,11,false);run(a,false,2,0,false);run(a,false,2,0,false);
     f.Begin(a,false,2);std::thread other([&]{assert(!f.Evaluating());assert(!f.Drop(Role::Start));});other.join();assert(f.End());
+    run(a,false,2,11,false); // An intervening evaluation had no verified bottleneck.
     f.Clear();run(a,false,2,11,false);
     f.Begin(a,false,2);f.CheckBindings(11);assert(f.Drop(Role::Start));
     assert(!f.Drop(Role::None));assert(f.Drop(Role::End));assert(!f.End());

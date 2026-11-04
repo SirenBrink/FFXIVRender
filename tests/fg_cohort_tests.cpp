@@ -1,4 +1,5 @@
 #include "xivrender/fg_cohort.hpp"
+#include "xivrender/fg_recovery.hpp"
 #include <cassert>
 #include <iostream>
 
@@ -166,6 +167,16 @@ void age_is_bounded_and_missing_cameras_never_reuse_history() {
 }
 } // namespace
 int main() {
+    xivrender::fg::ActivationBackoff retry;
+    for (unsigned delay : {2, 4, 8, 16, 32, 60, 60}) {
+        const auto failed = retry.next;
+        retry.delay(failed);
+        assert(!retry.ready(failed + delay*1000 - 1) && retry.ready(failed + delay*1000));
+    }
+    xivrender::fg::OutputStall stall;
+    for (unsigned i = 0; i < 500; ++i) assert(!stall.observe(10*i, true));
+    assert(stall.observe(5000, true));
+    assert(!stall.observe(5100, false) && !stall.observe(15000, true));
     camera_positions_are_consumed_once();
     native_history_requires_a_matching_present();
     age_is_bounded_and_missing_cameras_never_reuse_history();

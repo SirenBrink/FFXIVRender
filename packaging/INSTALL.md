@@ -1,4 +1,4 @@
-# XIVRender 0.4.46
+# XIVRender 0.4.48
 
 ## Manual installation
 
@@ -12,6 +12,10 @@ There is no installer and no Python, PowerShell, or tools folder is needed. Exis
 The root **nvngx_dlss.dll** is the DLSS library the game loads at startup. Keep both that copy and **XIVRender/runtime/nvngx_dlss.dll**: the private copy alone cannot restore native DLSS if the root copy has been purged. Both supplied copies are identical. Do not move any other private runtime DLLs into the game root.
 
 Disable conflicting rendering replacements such as OptiScaler, its FFXIV Companion plugin, and an independent RenoDX HDR controller before using XIVRender. Hardware capabilities determine which features are available.
+
+## REST HUD capture
+
+The ZIP installs **XIVRender_Hudless.fx** in **reshade-shaders/Shaders**. If you use a custom shader search directory, copy it there. If ReShade skips loading disabled effects and the marker is missing, load all effects once and enable the marker in your preset. Place **XIVRender HUD-less marker** last in the pre-UI REST group, after all scene effects. The bundled UI group allows all techniques. A custom group with an allowlist must include **XIVRender_Hudless**. Disable the old **OptiScaler_Hudless** marker if present. While generating frames, the **REST scene captures** counter should advance.
 
 ## Optional native ReShade guides
 
@@ -27,6 +31,6 @@ If your iMMERSE interface headers are present, their shared guide buffers are al
 
 ## Version and notices
 
-This is a development pre-release. The 26 automated suites and native DLSS startup check passed; final 0.4.46 hardware acceptance also passed; gameplay comparison remains pending. Further documentation is on [GitHub](https://github.com/SirenBrink/FFXIVRender).
+This is a development pre-release. Gameplay validation on the reporting systems is pending. Further documentation is on [GitHub](https://github.com/SirenBrink/FFXIVRender).
 
 Required license and attribution notices are retained under **XIVRender** and **XIVRender/runtime**. XIVRender is GPL-3.0-or-later; REST and other components retain their own terms. This local bundle includes supplied proprietary NR and FG components whose redistribution permissions have not all been established; see [component distribution status](https://github.com/SirenBrink/FFXIVRender/blob/main/packaging/DISTRIBUTION.md) before publishing the bundle.

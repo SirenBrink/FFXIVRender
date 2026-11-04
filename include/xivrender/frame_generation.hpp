@@ -1,5 +1,6 @@
 #pragma once
 #include "display_timing.hpp"
+#include "fg_recovery.hpp"
 #include "nr_pipeline.hpp"
 #include "fg_telemetry.hpp"
 #include <dxgi1_6.h>
@@ -110,6 +111,7 @@ class Presenter {
     std::string streamline_error_;
     std::unique_ptr<Impl> impl_;
     std::optional<std::tuple<FrameGeneration, bool, FrameGeneration, DXGI_FORMAT, bool>> blocked_;
+    ActivationBackoff retry_;
     std::uint64_t generation_ = 0;
     bool initialize_locked(ID3D11Device *, IDXGIFactory *, HWND, const DXGI_SWAP_CHAIN_DESC &, DXGI_FORMAT,
                            const Settings &, std::string &);

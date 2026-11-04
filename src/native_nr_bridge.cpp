@@ -203,14 +203,22 @@ extern "C" std::uint32_t __cdecl XIVNR_Evaluate(xivrender::nr::Session *session,
         return invalid_argument;
     unsigned interval=1, reset=1;
     parameters->Get("XIVRender.BottleneckInterval",&interval);
-    parameters->Get("DLSSNR.Reset",&reset);
-    reuse::begin(feature,reset!=0,interval);
+    parameters->Get("DLSSNR.Reset", &reset);
+    void *fence = nullptr;
+    unsigned long long value = 0;
+    parameters->Get("XIVRender.PreviousFence", &fence);
+    parameters->Get("XIVRender.PreviousFenceValue", &value);
+    unsigned force_compute = 0, remaining = 1;
+    parameters->Get("XIVRender.RemainingPasses", &remaining);
+    parameters->Get("XIVRender.BottleneckCompute", &force_compute);
+    reuse::begin(feature, reset != 0, force_compute != 0, interval, remaining,
+                 static_cast<ID3D12Fence *>(fence), value);
     volatile auto result = session->evaluate(commands, feature, parameters, nullptr);
-    const auto counts=reuse::end(result==success);
-    parameters->Set("XIVRender.BottleneckComputed",counts.computed);
-    parameters->Set("XIVRender.BottleneckReused",counts.reused);
-    parameters->Set("XIVRender.BottleneckDisabled",counts.disabled?1u:0u);
-    return result;
+    const auto counts = reuse::end(result == success);
+    parameters->Set("XIVRender.BottleneckComputed", counts.computed);
+    parameters->Set("XIVRender.BottleneckReused", counts.reused);
+    parameters->Set("XIVRender.BottleneckDisabled", counts.disabled ? 1u : 0u);
+    return counts.rejected ? internal_error : result;
 }
 extern "C" std::uint32_t __cdecl XIVNR_Release(xivrender::nr::Session *session, void *feature) {
     using namespace xivrender::nr;
@@ -222,9 +230,10 @@ extern "C" std::uint32_t __cdecl XIVNR_Release(xivrender::nr::Session *session, 
     if (owned == session->features.end())
         return foreign_feature;
     volatile auto result = session->release(feature);
-    reuse::forget(feature);
-    if (result == success)
+    if (result == success) {
+        reuse::forget(feature);
         session->features.erase(owned);
+    }
     return result;
 }
 extern "C" std::uint32_t __cdecl XIVNR_Close(xivrender::nr::Session *session) {

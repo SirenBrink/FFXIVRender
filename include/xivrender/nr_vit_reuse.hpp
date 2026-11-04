@@ -95,12 +95,14 @@ class Filter
     bool Evaluating() const { return ctx().active; }
     unsigned EvaluationComputed() const { return ctx().computed; }
     unsigned EvaluationReused() const { return ctx().reused; }
+    bool UnverifiedBindings() const { return ctx().unverified; }
     // An alternate runtime may rotate scratch bindings between evaluations.
     // Reusing an earlier buffer's contents after that change is invalid.
     void CheckBindings(uint64_t signature)
     {
         auto& c=ctx();
         if(!c.active || c.inRange)return;
+        if (!signature) c.unverified = true;
         std::lock_guard<std::mutex> lock(mutex_);
         auto& entry=entries_[c.key];
         if(!signature || entry.bindings!=signature){entry.valid=false;entry.skips=0;}
@@ -189,7 +191,7 @@ class Filter
         if (!c.active)
             return true;
 
-        if (c.inRange)
+        if (c.inRange || (!c.computed && !c.reused))
         {
             std::lock_guard<std::mutex> lock(mutex_);
             entries_[c.key].valid = false;
@@ -251,6 +253,7 @@ class Filter
         bool inRange = false;
         bool skipping = false;
         bool anomaly = false;
+        bool unverified = false;
         unsigned computed = 0, reused = 0;
     };
 

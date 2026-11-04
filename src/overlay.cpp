@@ -165,7 +165,7 @@ bool nr_controls(NeuralRenderingSettings &s) {
     }
     int reuse_interval=int(s.bottleneck_interval);
     if(ImGui::SliderInt("NR bottleneck interval",&reuse_interval,1,4)) { s.bottleneck_interval=unsigned(reuse_interval); changed=true; }
-    tooltip("One computes every bottleneck. Two to four reuse verified coarse neural features between refreshes; NR still processes every frame. Unsupported kernels compute normally.");
+    tooltip("1 computes every frame. 2 to 4 set the maximum refresh interval. On the verified 310.9.16 runtime, each pass recomputes while coarse features are changing.");
     changed |= ImGui::Checkbox("Reuse first NR pass only",&s.first_pass_reuse_only);
     ImGui::TextWrapped(
         "Pass and model-grid changes apply after editing ends. Save settings to retain all NR choices.");
@@ -199,7 +199,9 @@ bool hdr_controls(Settings &s) {
     const auto slider = [&](const char *label, float &v, float low, float high, float fallback,
                             const char *format) {
         ImGui::PushID(label);
-        bool edit = nr_slider(label, v, low, high, format);
+        bool edit = ImGui::SliderFloat(label, &v, low, high, format, ImGuiSliderFlags_AlwaysClamp);
+        if (&v == &s.hdr.peak_nits)
+            tooltip("Limits scene highlights above paper white. Compare a bright light or reflection while dragging.");
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset")) {
             v = fallback;
@@ -480,7 +482,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     changed |= nr_controls(settings.nr);
     if(settings.nr.bottleneck_interval>1) {
         ImGui::Text("NR bottlenecks: %llu computed, %llu reused",nr_status.bottleneck_computed,nr_status.bottleneck_reused);
-        if(nr_status.reuse_disabled) ImGui::TextWrapped("Reuse stopped after an unexpected kernel sequence; restart required.");
+        if(nr_status.reuse_disabled) ImGui::TextWrapped("Using full computation for unverified bottleneck bindings or an unexpected kernel sequence.");
         else if(!nr_status.bottleneck_computed) ImGui::TextWrapped("Waiting for a verified bottleneck; unsupported models keep full computation.");
     }
     if (ImGui::TreeNode("Saved NR profiles")) {

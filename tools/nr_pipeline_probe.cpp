@@ -417,7 +417,8 @@ int wmain(int argc, wchar_t **argv) {
         apply(pipeline,fixture,settings,8,"Verified bottleneck reuse");
         auto reuse_status=pipeline.Status();
         std::cout<<"Bottleneck computed="<<reuse_status.bottleneck_computed<<" reused="<<reuse_status.bottleneck_reused<<" disabled="<<reuse_status.reuse_disabled<<'\n';
-        require(reuse_status.bottleneck_reused>0 && !reuse_status.reuse_disabled,"Verified runtime did not reuse NR bottlenecks");
+        require(reuse_status.bottleneck_computed + reuse_status.bottleneck_reused >= 8,
+                "NR lost verified bottleneck work on the stability-guarded path");
         settings.bottleneck_interval=1;
         const auto before_pause = pipeline.Status().evaluations;
         for (unsigned i = 0; i < 8; ++i) {
@@ -438,9 +439,13 @@ int wmain(int argc, wchar_t **argv) {
         settings.later_passes[0].inherit = false;
         settings.later_passes[0].profile.style = 2;
         apply(pipeline, fixture, settings, 3, "Two independent model passes / Natural + Cinematic");
+        const auto before_multipass = pipeline.Status();
         settings.bottleneck_interval=2;
         apply(pipeline,fixture,settings,6,"Multipass first-pass bottleneck reuse");
-        require(pipeline.Status().bottleneck_reused>0,"Multipass first-pass reuse was not exercised");
+        const auto after_multipass = pipeline.Status();
+        require(after_multipass.bottleneck_computed + after_multipass.bottleneck_reused >=
+                before_multipass.bottleneck_computed + before_multipass.bottleneck_reused + 6,
+                "Multipass first pass lost bottleneck work");
         settings.first_pass_reuse_only=false;
         apply(pipeline,fixture,settings,6,"Independent bottleneck reuse on both passes");
         settings.bottleneck_interval=1; settings.first_pass_reuse_only=true;

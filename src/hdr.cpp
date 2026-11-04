@@ -16,6 +16,8 @@ namespace xivrender::hdr {
 using Microsoft::WRL::ComPtr;
 namespace {
 std::atomic<bool> enabled{false};
+std::atomic<bool> dlssg_ui{false};
+std::atomic<bool> presented_scene{false};
 std::mutex options_mutex;
 HdrSettings requested;
 std::string message = "HDR is disabled";
@@ -124,7 +126,7 @@ template <class F> void route(ID3D11DeviceContext *c, F &&original) {
         return;
     }
     const auto preview_draw=[&]{preview::draw(c,original);};
-    if(!active()){Entry guard;preview_draw();return;}
+    if (!active() && !dlssg_ui.load(std::memory_order_relaxed)) { Entry guard; preview_draw(); return; }
     auto record = recording(c);
     if (!tracked(c, record)) {
         original();
@@ -132,7 +134,7 @@ template <class F> void route(ID3D11DeviceContext *c, F &&original) {
     }
     Entry guard;
     ui::DrawWithPreview(c,original,record ? &record->graph.masks : nullptr);
-    scene::AfterDraw(c, original, record ? &record->graph : nullptr);
+    if (active()) scene::AfterDraw(c, original, record ? &record->graph : nullptr);
 }
 void STDMETHODCALLTYPE on_draw(ID3D11DeviceContext *c, UINT a, UINT b) {
     route(c, [&] { originals(c).draw(c, a, b); });
@@ -207,7 +209,7 @@ void STDMETHODCALLTYPE on_clear(ID3D11DeviceContext *c, ID3D11RenderTargetView *
 HRESULT STDMETHODCALLTYPE on_finish(ID3D11DeviceContext *c, BOOL restore, ID3D11CommandList **out) {
     Call call;
     const auto hr = originals(c).finish(c, restore, out);
-    if (FAILED(hr) || !out || !*out || !active())
+    if (FAILED(hr) || !out || !*out || (!active() && !dlssg_ui))
         return hr;
     auto source = recording(c);
     if (!source)
@@ -224,7 +226,7 @@ HRESULT STDMETHODCALLTYPE on_finish(ID3D11DeviceContext *c, BOOL restore, ID3D11
 }
 void STDMETHODCALLTYPE on_execute(ID3D11DeviceContext *c, ID3D11CommandList *commands, BOOL restore) {
     Call call;
-    auto data = active() && !inside ? recording(commands) : ComPtr<Recording>{};
+    auto data = (active() || dlssg_ui) && !inside ? recording(commands) : ComPtr<Recording>{};
     if (!data || c != hooked.Get()) {
         originals(c).execute(c, commands, restore);
         return;
@@ -234,7 +236,7 @@ void STDMETHODCALLTYPE on_execute(ID3D11DeviceContext *c, ID3D11CommandList *com
     originals(c).execute(c, commands, restore);
     // Publish only after the real command list was queued. Recorded but never
     // executed work must never masquerade as the current scene HDR input.
-    scene::Publish(data->graph);
+    if (active()) scene::Publish(data->graph);
 }
 constexpr char hdr_source[] = XIVRENDER_HDR_COMPOSITION_HLSL XIVRENDER_HDR_OUTPUT_HLSL R"(
 cbuffer Settings:register(b0){ uint Width;uint Height;uint Mode;uint HasScene;uint2 Origin;uint HasMask;uint HasEffects;float4 Rect;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint Pq;uint Padding; };
@@ -426,6 +428,7 @@ void configure(const Settings &s, bool startup) {
         message = enabled ? "HDR enabled; waiting for scene and HDR presentation" : "HDR is disabled";
     }
 }
+void track_dlssg_ui(bool enable) { dlssg_ui = enable; }
 bool active() {
     return enabled.load();
 }
@@ -460,8 +463,11 @@ std::string status() {
         std::lock_guard lock(options_mutex);
         current = message;
     }
-    if (active())
+    if (active()) {
         current += "; " + scene::Summary();
+        if (!presented_scene)
+            current += "; waiting for native scene highlights (SDR content uses paper white)";
+    }
     return current;
 }
 void tag(ID3D11PixelShader *ps, const void *data, size_t size) {
@@ -698,10 +704,9 @@ bool finish_dlss(ID3D11DeviceContext *c, ID3D11Texture2D *n, unsigned w, unsigne
     return true;
 }
 
-void begin_effects(ID3D11Texture2D *t) {
-    if (!active())
-        return;
-    ui::SealFrame();
+void begin_effects(ID3D11Texture2D *t, bool before_ui) {
+    if (!before_ui && (active() || dlssg_ui)) ui::SealFrame();
+    if (!active()) return;
     auto &s = core();
     std::lock_guard lock(s.mutex);
     s.effects_valid = false;
@@ -731,6 +736,7 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
     auto b = constants(w, h);
     b.pq = pq ? 1u : 0u;
     b.has_scene = s.scene_valid && s.scene_w == w && s.scene_h == h;
+    if (!hudless) presented_scene = b.has_scene != 0;
     b.has_mask = mask ? 1u : 0u;
     b.has_effects = effects_before ? (effects && options().preserve_reshade_highlights ? 1u : 0u)
                                   : (s.effects_valid ? 1u : 0u);
@@ -760,6 +766,7 @@ void finish_frame() {
     s.effects_valid = false;
 }
 void shutdown() {
+    dlssg_ui = false;
     enabled = false;
     std::lock_guard hooks_lock(hook_mutex);
     for (auto *t : native_hook_targets)

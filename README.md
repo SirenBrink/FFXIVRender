@@ -1,6 +1,6 @@
 # XIVRender
 
-Current development pre-release: **0.4.46**. See [repair status](docs/REPAIR_STATUS.md) for changes and validation limits.
+Current development pre-release: **0.4.48**. See [repair status](docs/REPAIR_STATUS.md) for changes and validation limits.
 
 A standalone Windows x64 ReShade addon for Final Fantasy XIV. This is a new source tree, not an OptiScaler proxy or a renamed OptiScaler DLL. The rendering migration is in progress.
 

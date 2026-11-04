@@ -30,6 +30,8 @@
 #include "enabler_content_fixture.hpp"
 using Microsoft::WRL::ComPtr;
 bool probe_guides_enabled=false;
+bool probe_marker_test=false;
+std::atomic<bool> probe_marker_active{false};
 bool probe_scale_test=false;
 std::atomic<unsigned> probe_scale_modes{0};
 std::atomic<unsigned> probe_scale_compiled{0};
@@ -39,6 +41,10 @@ extern "C" __declspec(dllexport) void XIVRenderProbeGuidesInit(reshade::api::eff
 extern "C" __declspec(dllexport) void XIVRenderProbeGuidesForget(reshade::api::effect_runtime *r){if(probe_guides_enabled)xivrender::depth::forget_runtime(r);}
 extern "C" __declspec(dllexport) void XIVRenderProbeGuidesReload(reshade::api::effect_runtime *r){if(probe_guides_enabled)xivrender::depth::reload_runtime(r);}
 extern "C" __declspec(dllexport) void XIVRenderProbeGuidesPresent(reshade::api::effect_runtime *r){
+ if (probe_marker_test && !probe_marker_active) {
+     auto marker = r->find_technique("XIVRender_Hudless.fx", "XIVRender_Hudless");
+     if (marker.handle && r->get_technique_state(marker)) probe_marker_active = true;
+ }
  if(!probe_guides_enabled)return;
  xivrender::depth::finish_frame(r);
  if(probe_scale_test){
@@ -459,7 +465,7 @@ int wmain(int argc, wchar_t **argv) {
         const bool live =
             argc > 8 && (std::wstring_view(argv[8]) == L"live" || std::wstring_view(argv[8]) == L"--live");
         bool hidden = false, with_nr = false, full_nr = false, native_drs = false, settings_stress = false;
-        bool pipeline_lag = false;
+        bool pipeline_lag = false, recovery_test = false;
         bool enabler = false;
         bool benchmark = false, record_timing = false, gpu_cadence_test=false;
         bool rest_test = false, preset_test=false, cold_nr=false, composition_test=false, composition_no_rest=false, extended_mfg=false, object_test=false, ui_coverage_test=false;
@@ -470,6 +476,7 @@ int wmain(int argc, wchar_t **argv) {
             cold_nr |= std::wstring_view(argv[index]) == L"--nr-cold-start";
             native_drs |= std::wstring_view(argv[index]) == L"--native-drs";
             settings_stress |= std::wstring_view(argv[index]) == L"--settings-stress";
+            recovery_test |= std::wstring_view(argv[index]) == L"--recovery-test";
             pipeline_lag |= std::wstring_view(argv[index]) == L"--pipeline-lag";
             enabler |= std::wstring_view(argv[index]) == L"--enabler";
             benchmark |= std::wstring_view(argv[index]) == L"--benchmark";
@@ -478,6 +485,7 @@ int wmain(int argc, wchar_t **argv) {
             preset_test |= std::wstring_view(argv[index]) == L"--preset-test";
             probe_guides_enabled |= std::wstring_view(argv[index]) == L"--guides-test";
             probe_scale_test |= std::wstring_view(argv[index]) == L"--rtgi-scale-test";
+            probe_marker_test |= std::wstring_view(argv[index]) == L"--marker-test";
             rest_test |= std::wstring_view(argv[index]) == L"--rest-test";
             ui_coverage_test |= std::wstring_view(argv[index]) == L"--ui-coverage-test";
             object_test |= std::wstring_view(argv[index]) == L"--object-test";
@@ -575,10 +583,17 @@ int wmain(int argc, wchar_t **argv) {
             cfg.fg.backend =
                 live_scrgb ? xivrender::FrameGeneration::FsrFG : xivrender::FrameGeneration::DlssG;
         const auto initial_provider = cfg.fg.backend;
+        using xivrender::FrameGeneration;
+        const auto second_provider = live_scrgb ? FrameGeneration::FsrFG :
+            recovery_test ? FrameGeneration::DlssG : FrameGeneration::XeFG;
+        const auto third_provider = recovery_test ? FrameGeneration::XeFG : FrameGeneration::FsrFG;
         const auto format = !cfg.hdr.enabled                               ? DXGI_FORMAT_R8G8B8A8_UNORM
                             : cfg.hdr.output == xivrender::HdrOutput::Pq10 ? DXGI_FORMAT_R10G10B10A2_UNORM
                                                                            : DXGI_FORMAT_R16G16B16A16_FLOAT;
-        xivrender::fg::configure(cfg, std::filesystem::absolute(argv[1]), true);
+        const auto runtime_path = std::filesystem::absolute(argv[1]);
+        require(!recovery_test || (!through_output && cfg.fg.backend == xivrender::FrameGeneration::XeFG),
+                "Activation recovery probe requires direct XeFG");
+        xivrender::fg::configure(cfg, recovery_test ? runtime_path / L"intentionally-missing" : runtime_path, true);
         xivrender::hdr::configure(cfg, true);
         if (through_output) {
             require(MH_Initialize() == MH_OK, "Output interception initialization failed");
@@ -618,6 +633,20 @@ int wmain(int argc, wchar_t **argv) {
                         "ReShade output changed the native D3D11 device");
             } else {
                 require(output.initialize(d.Get(), factory.Get(), window, desc, format, error), error);
+                if (recovery_test) {
+                    const auto ordinary = output.generation();
+                    require(xivrender::fg::status().provider == xivrender::FrameGeneration::Off, "Missing SDK did not fall back");
+                    xivrender::fg::configure(cfg, runtime_path); // Same requested provider, now available.
+                    require(output.synchronize(error) && output.generation() == ordinary, "Retried without backoff");
+                    const auto deadline = GetTickCount64() + 8000;
+                    while (output.generation() == ordinary && GetTickCount64() < deadline) {
+                        Sleep(20);
+                        require(output.synchronize(error), error);
+                    }
+                    require(xivrender::fg::status().provider == cfg.fg.backend &&
+                            output.generation() == ordinary + 1, "Automatic activation failed");
+                    std::cout << "PASS: missing provider, ordinary fallback, timed automatic activation\n";
+                }
                 require(
                     SUCCEEDED(output.chain()->SetColorSpace1(
                         !cfg.hdr.enabled                          ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
@@ -798,11 +827,11 @@ int wmain(int argc, wchar_t **argv) {
                                             : initial_provider == FrameGeneration::XeFG              ? 4u
                                                                                                      : 6u;
                         if (frame == 40) {
-                            cfg.fg.backend = live_scrgb ? FrameGeneration::FsrFG : FrameGeneration::XeFG;
+                            cfg.fg.backend = second_provider;
                             cfg.fg.factor = live_scrgb ? 2u : 4u;
                         }
                         if (frame == 80) {
-                            cfg.fg.backend = FrameGeneration::FsrFG;
+                            cfg.fg.backend = third_provider;
                             cfg.fg.factor = enabler ? 3u : 2u;
                         }
                         if (frame == 120) {
@@ -975,9 +1004,8 @@ int wmain(int argc, wchar_t **argv) {
                     if (live && frame == 71) {
                         // scRGB deliberately uses FSR here; only XeFG must
                         // recreate a context that retained native resources.
-                        const auto expected = live_scrgb ? xivrender::FrameGeneration::FsrFG
-                                                         : xivrender::FrameGeneration::XeFG;
-                        const auto changes = previous_status.provider_changes + (live_scrgb ? 0u : 1u);
+                        const auto expected = second_provider;
+                        const auto changes = previous_status.provider_changes + (expected == FrameGeneration::XeFG ? 1u : 0u);
                         require(observed.provider == expected && observed.provider_changes == changes,
                                 "Provider did not preserve its source-retirement contract");
                     }
@@ -1047,8 +1075,7 @@ int wmain(int argc, wchar_t **argv) {
                                                              : 5u;
                         const FrameGeneration providers[]{
                             initial_provider,
-                            live_scrgb ? FrameGeneration::FsrFG : FrameGeneration::XeFG,
-                            FrameGeneration::FsrFG,
+                            second_provider, third_provider,
                             live_scrgb ? FrameGeneration::FsrFG : FrameGeneration::DlssG,
                             FrameGeneration::Off,
                             live_scrgb ? FrameGeneration::FsrFG : FrameGeneration::DlssG};
@@ -1108,6 +1135,10 @@ int wmain(int argc, wchar_t **argv) {
                 }
                 auto s = xivrender::fg::status();
                 require(!s.failures, "Provider reported FG failures: " + s.message);
+                if (probe_marker_test) {
+                    require(probe_marker_active, "Bundled HUD-less marker was not active on a fresh preset");
+                    std::cout << "PASS: bundled HUD-less marker compiled and active on fresh preset\n";
+                }
                 if (rest_test) {
                     if(probe_guides_enabled){require(probe_guides_bound>10,"Native guide provider was not bound in real ReShade");std::cout<<"PASS: native guide bindings="<<probe_guides_bound.load()<<'\n';}
                     if(probe_scale_test){require(probe_scale_modes==7 && probe_scale_compiled==7,"RTGI fixed and DRS macro/compiled texture transitions were not observed");std::cout<<"PASS: RTGI automatic fixed quality and stable DRS scale transitions, including compiled shared guide dimensions\n";}

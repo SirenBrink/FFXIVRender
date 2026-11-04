@@ -55,6 +55,7 @@ def main():
         # FFXIV loads SR from beside ffxiv_dx11.exe. The private runtime copy
         # cannot satisfy that startup dependency if the root DLL was removed.
         payload(root/'runtime/nvngx_dlss.dll','nvngx_dlss.dll')
+        payload(root/'shaders/XIVRender_Hudless.fx','reshade-shaders/Shaders/XIVRender_Hudless.fx')
         # Optional provider; only the free ReShade.fxh header is required.
         payload(root/'shaders/XIVRender_Guides.fx','XIVRender/optional-shaders/XIVRender_Guides.fx')
         payload(root/'shaders/XIVRender_Guides.fxh','XIVRender/optional-shaders/XIVRender_Guides.fxh')

@@ -8,6 +8,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <array>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <sstream>
@@ -71,6 +72,7 @@ struct Engine::Impl {
     ComPtr<ID3D12Fence> last_submission_fence;
     std::uint64_t last_submission_value = 0;
     bool first_evaluation = true;
+    uint64_t reuse_phase = 0;
 
     ~Impl() {
         if (bridge)
@@ -310,6 +312,17 @@ bool Engine::RecordEvaluate(ID3D12GraphicsCommandList *commands, const Evaluatio
             !s.feedback->Begin(frame.color, frame.output, s.config.passes, s.pending_descriptors, error))
             return false;
         s.pending_resources = {frame.color, frame.depth, frame.motion, frame.output};
+        // A stale correction from an early pass becomes the next pass's input.
+        // Refresh all passes regularly and rotate reuse between them, so two
+        // approximate corrections never build on each other in the same frame.
+        if (frame.reset || s.first_evaluation)
+            s.reuse_phase = 0;
+        const auto phase = s.reuse_phase++;
+        const auto interval = std::clamp(frame.bottleneck_interval, 1u, 4u);
+        const bool rotate = s.config.passes > 1 && !frame.first_pass_reuse_only && interval > 1;
+        const unsigned candidate =
+            phase % interval ? unsigned((phase - phase / interval - 1) % s.config.passes) : s.config.passes;
+        s.status.reuse_disabled = false;
         for (unsigned i = 0; i < s.config.passes; ++i) {
             ID3D12Resource *color = frame.color;
             if (i) {
@@ -338,13 +351,18 @@ bool Engine::RecordEvaluate(ID3D12GraphicsCommandList *commands, const Evaluatio
             // A failed native call may still record work. Retain all owners
             // and descriptors until the exact submitted GPU fence completes.
             s.record = Impl::Record::Evaluate;
-            p.Set("XIVRender.BottleneckInterval",i && frame.first_pass_reuse_only?1u:frame.bottleneck_interval);
+            p.Set("XIVRender.RemainingPasses", s.config.passes - i);
+            p.Set("XIVRender.BottleneckCompute", unsigned(rotate && i != candidate));
+            p.Set("XIVRender.PreviousFence", static_cast<void *>(s.last_submission_fence.Get()));
+            p.Set("XIVRender.PreviousFenceValue", static_cast<unsigned long long>(s.last_submission_value));
+            p.Set("XIVRender.BottleneckInterval",
+                  i && frame.first_pass_reuse_only ? 1u : frame.bottleneck_interval);
             const auto result = s.evaluate(s.session, commands, s.features[i], &p);
             unsigned computed=0,reused=0,disabled=0;
             p.Get("XIVRender.BottleneckComputed",&computed); p.Get("XIVRender.BottleneckReused",&reused);
             p.Get("XIVRender.BottleneckDisabled",&disabled);
             s.status.bottleneck_computed+=computed; s.status.bottleneck_reused+=reused;
-            s.status.reuse_disabled=disabled!=0;
+            s.status.reuse_disabled |= disabled != 0;
             if (result != success) {
                 if (s.feedback)
                     s.feedback->Finish(commands);

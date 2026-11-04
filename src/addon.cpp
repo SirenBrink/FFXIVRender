@@ -356,8 +356,7 @@ void begin_effects(reshade::api::effect_runtime *r, reshade::api::command_list *
     if (hdr::active() || fg::output_requested()) {
         const auto resource = r->get_device()->get_resource_from_view(v);
         auto *texture = reinterpret_cast<ID3D11Texture2D *>(resource.handle);
-        if (hdr::active())
-            hdr::begin_effects(texture);
+        hdr::begin_effects(texture, rest::frame() != 0);
         fg::before_effects(texture);
     }
     depth::begin_effects(r, c, v, s);
@@ -500,8 +499,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     app().settings = loaded.settings;
     configure_logging(app().settings.logging);
     native_nr::set_root(app().root);
-    log_message("0.4.46: HDR wide-gamut scene preservation and shared BT.2020 output grading; "
-                "startup depth retry and Enabler pacing diagnostics; gameplay validation pending");
+    log_message("0.4.48: adaptive per-pass NR bottleneck reuse for the verified 310.9.16 FP8 runtime");
     for (const auto &warning : loaded.warnings)
         log_message(warning);
     if (MH_Initialize() != MH_OK) {

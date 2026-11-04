@@ -314,6 +314,7 @@ class Streamline final : public Backend {
     bool running = false, reflex_on = false, supports_dynamic = false;
     unsigned reflex_limit_us = 0;
     bool ui_recomposition = false;
+    bool pending_input_tags = false;
     sl::DLSSGOptions last_options{};
     bool have_options = false;
     sl::ViewportHandle viewport{0};
@@ -374,7 +375,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.4.46";
+        p.engineVersion = "XIVRender-0.4.48";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -764,6 +765,7 @@ class Streamline final : public Backend {
             {&h, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &full},
             {&b, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &full},
             {p.ui_coverage ? &ui : nullptr, sl::kBufferTypeUIAlpha, sl::ResourceLifecycle::eValidUntilPresent, &full}};
+        pending_input_tags = true;
         if (tag(*token, viewport, tags, 5, cmd) != sl::Result::eOk) {
             error = "DLSS-G resource tags rejected";
             return false;
@@ -806,21 +808,34 @@ class Streamline final : public Backend {
         sl::DLSSGState s{};
         if (state(viewport, s, nullptr) != sl::Result::eOk) {
             error = "DLSS-G status query failed";
-            return false;
+            last_count = 0;
+            return !pending_input_tags;
         }
         last_count = s.numFramesActuallyPresented;
         diagnostics::event("dlssg.state", 0, last_count, unsigned(s.status),
                            double(s.lastPresentInputsProcessingCompletionFenceValue), s.numFramesToGenerateMax);
         presents += last_count;
         supports_dynamic = supports_dynamic || s.bIsDynamicMFGSupported == sl::eTrue;
+        if (s.lastPresentInputsProcessingCompletionFenceValue && !s.inputsProcessingCompletionFence) {
+            error = "DLSS-G input retirement fence missing";
+            return false;
+        }
         if (s.inputsProcessingCompletionFence && s.lastPresentInputsProcessingCompletionFenceValue)
             if (!check(q->Wait(static_cast<ID3D12Fence *>(s.inputsProcessingCompletionFence),
                                s.lastPresentInputsProcessingCompletionFenceValue),
                        "DLSS-G input retirement", error))
                 return false;
-        if (s.status != sl::DLSSGStatus::eOk) {
-            error = "DLSS-G status bits=" + std::to_string(unsigned(s.status));
+        if (s.status != sl::DLSSGStatus::eOk && pending_input_tags &&
+            !s.lastPresentInputsProcessingCompletionFenceValue) {
+            error = "DLSS-G status bits=" + std::to_string(unsigned(s.status)) +
+                    " without a retirement fence for tagged inputs";
             return false;
+        }
+        pending_input_tags = false;
+        if (s.status != sl::DLSSGStatus::eOk) {
+            // The state query succeeded and any supplied input fence was
+            // queued above. These bits describe interpolation availability.
+            error = "DLSS-G status bits=" + std::to_string(unsigned(s.status));
         }
         return true;
     }
@@ -1207,11 +1222,13 @@ class Xe final : public Backend {
         auto result = state(context, &s);
         if (result < 0) {
             error = "XeFG present status failed: " + std::to_string(int(result));
-            return false;
+            last_count = 0;
+            return true; // Inputs used ONLY_NOW, independently of presentation telemetry.
         }
         if (s.frameGenResult < 0) {
+            // ONLY_NOW tags recorded the input copies on our command list.
+            // Its completion fence protects reuse even if interpolation failed.
             error = "XeFG interpolation error=" + std::to_string(int(s.frameGenResult));
-            return false;
         }
         last_count = s.framesPresented;
         presents += last_count;

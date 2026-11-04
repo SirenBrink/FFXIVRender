@@ -335,6 +335,22 @@ int main() {
         std::memcpy(b.data(), answer.data() + 7 * 16, 16);
         assert(std::isfinite(a[0]) && a[0] > cfg.hdr.paper_white_nits / 80 && b[0] > a[0] &&
                b[0] < cfg.hdr.peak_nits / 80);
+        // Exercise a live peak change through the actual output pixel shader.
+        // Test the same bright scene in both encodings without recreating it.
+        const float saved_peak = cfg.hdr.peak_nits;
+        for (bool pq : {false, true}) {
+            float measured[2]{};
+            for (int i = 0; i < 2; ++i) {
+                cfg.hdr.peak_nits = i ? 2000.f : 400.f;
+                hdr::configure(cfg);
+                assert(hdr::present(c.Get(), sdr.Get(), rtv.Get(), 8, 8, pq));
+                const auto pixels = read(d.Get(), c.Get(), target.Get(), 16);
+                std::memcpy(&measured[i], pixels.data() + 7 * 16, sizeof(float));
+            }
+            assert(measured[1] > measured[0] + .01f);
+        }
+        cfg.hdr.peak_nits = saved_peak;
+        hdr::configure(cfg);
         // An opaque UI pixel must entirely reject world highlights. Native UI stays
         // at its own paper-white range, even over a very bright background.
         std::array<std::uint8_t, 64> mask{};

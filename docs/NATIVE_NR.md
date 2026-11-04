@@ -1,5 +1,8 @@
 # Native NR compatibility boundary
 
+On 310.9.16's verified FP8 module, bottleneck intervals 2–4 are maximum refresh intervals. Each pass retains its own packed tensor. When the tensor changes, or after a reset, the pass computes in full. With reuse enabled on multiple passes, early passes use a stricter stability limit and at most one pass reuses on a given frame. The overlay counts actual computed and reused bottlenecks. Interval 1 always computes in full.
+
+
 0.4.17 adds an opt-in PreSR path: a private native-input copy is processed before game DLSS, then the matched edit is reconstructed onto the clean upscale. The model grid uses the feature's nominal native-input size and stays stable during DRS changes; only the active crop is sampled. Guide jitter, motion-history alignment, multipass controls, HDR energy and native alpha are handled explicitly. The original game input is never edited. 0.4.19 adds temporal residual history, edge-aware PreSR correction, and verified bottleneck reuse. See REPAIR_STATUS.md for current validation and limitations.
 
 The requested production selections are both user-supplied compatibility models:

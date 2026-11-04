@@ -222,6 +222,8 @@ struct Presenter::Impl final : Global::Sink {
     HANDLE event = nullptr;
     std::uint64_t serial = 0, submitted = 0;
     bool source_retired = false;
+    OutputStall stall;
+    bool recovery_requested = false;
     bool valid = false, reset = true, have_before = false, dead = false, colour_ready = false,
          retirement_unknown = false;
     Packet packet;
@@ -741,7 +743,7 @@ struct Presenter::Impl final : Global::Sink {
         settings.hdr = committed_output_settings(settings.hdr, format);
         if (valid) {
             const bool isolated = have_rest;
-            if (isolated && settings.hdr.enabled && !retirement_unknown && provider == FrameGeneration::FsrFG && creation.fsr_mfg) {
+            if (isolated && settings.hdr.enabled && !retirement_unknown && ((provider == FrameGeneration::FsrFG && creation.fsr_mfg) || provider == FrameGeneration::DlssG)) {
                 // Colour-difference HUD detection treats mismatched scene
                 // grading as UI and replaces generated motion with the real
                 // frame. Use exactly the real frame's HDR reconstruction,
@@ -852,8 +854,8 @@ struct Presenter::Impl final : Global::Sink {
             dispatch(1, c.Get(), nullptr, nullptr);
         }
         packet.ui_coverage = nullptr;
-        if (colour_ready && valid && !retirement_unknown && settings.hdr.enabled &&
-            ((provider == FrameGeneration::FsrFG && creation.fsr_mfg) || provider == FrameGeneration::DlssG)) {
+        if (colour_ready && valid && !retirement_unknown &&
+            ((settings.hdr.enabled && provider == FrameGeneration::FsrFG && creation.fsr_mfg) || provider == FrameGeneration::DlssG)) {
             // Even with REST, late scene effects or reconstruction rounding
             // can differ from the finished frame. Enabler's colour-difference
             // UI extraction then leaves real-frame fragments on moving objects.
@@ -916,6 +918,7 @@ struct Presenter::Impl final : Global::Sink {
                             : packet.dynamic ? backend->maximum()
                                              : dynamic.update(packet.milliseconds, packet.target_fps,
                                                               backend->maximum(), cfg.dynamic, cfg.factor, GetTickCount64());
+        const bool attempted_interpolation = enabled;
         if (!quarantined && !backend->prepare(slot.commands.Get(), packet, factor, enabled, error)) {
             backend->stop();
             enabled = false;
@@ -1042,7 +1045,13 @@ struct Presenter::Impl final : Global::Sink {
         const auto retirement_started = TimingClock::now();
         if (presenting_latency_frame)
             backend->marker(5, presenting_latency_frame);
-        const bool inputs_retired = quarantined || backend->after_present(queue.Get(), error);
+        std::string present_status;
+        const bool inputs_retired = quarantined || backend->after_present(queue.Get(), present_status);
+        if (!inputs_retired) error = present_status;
+        else if (!present_status.empty()) {
+            update([&](Status &s) { s.last_error = present_status; });
+            enabled = false;
+        }
         diagnostics::event("retirement", presenting.frame, elapsed_ms(retirement_started),
                            inputs_retired ? 1 : 0, backend->last_presented(), packet.milliseconds,
                            inputs_retired ? nullptr : error.c_str());
@@ -1077,6 +1086,12 @@ struct Presenter::Impl final : Global::Sink {
             inputs[input_index].done = done;
             inputs[input_index].in_present = false;
         }
+        if (stall.observe(GetTickCount64(), focused && result == S_OK && inputs_retired &&
+                          attempted_interpolation && (!enabled || backend->last_presented() == 0 ||
+                          (!cfg.dynamic && backend->last_presented() == 1 && !backend->asynchronous_presentation()))))
+            recovery_requested = true;
+        else if (enabled && backend->last_presented() > 1)
+            recovery_requested = false;
         if (FAILED(result) || !enabled) {
             // A newer capture may already be ready. Preserve it and request a
             // history reset rather than invalidating/freeing its input set.
@@ -1384,6 +1399,7 @@ Presenter::~Presenter() {
     auto &g = global();
     std::lock_guard lock(g.engine_mutex);
     g.sink = nullptr;
+    hdr::track_dlssg_ui(false);
     {
         std::lock_guard data(g.mutex);
         g.backend.reset();
@@ -1453,8 +1469,11 @@ bool Presenter::synchronize(std::string &error) {
         (desired != FrameGeneration::XeFG || cfg.fg.xefg_unlock == impl_->creation.xefg_unlock) &&
         (desired != FrameGeneration::FsrFG || cfg.fg.fsr_mfg == impl_->creation.fsr_mfg) &&
         desired_latency == latency_provider(impl_->creation);
-    if (same) {
-        blocked_.reset();
+    const auto now = GetTickCount64();
+    if (blocked_ && blocked_ != key) { blocked_.reset(); retry_ = {}; }
+    const bool recover = same && impl_->recovery_requested && retry_.ready(now);
+    if (same && !recover) {
+        if (!impl_->recovery_requested) blocked_.reset();
         {
             std::lock_guard lock(g.mutex);
             g.status.transition =
@@ -1468,14 +1487,19 @@ bool Presenter::synchronize(std::string &error) {
         }
         return true;
     }
-    if (blocked_ == key)
+    if (blocked_ == key && !retry_.ready(now))
         return true;
+    if (recover) {
+        retry_.delay(now);
+        diagnostics::event("handoff.stalled_output", 0, unsigned(desired));
+    }
     diagnostics::event("handoff.begin", 0, unsigned(impl_->provider), unsigned(desired),
                        unsigned(impl_->format), unsigned(desired_format));
     const auto blocked = [&](const std::string &reason) {
         diagnostics::event("handoff.failed", 0, unsigned(desired), 0, 0, 0, reason.c_str());
         blocked_ = key;
-        update([&](Status &s) { s.transition = "Provider change unavailable: " + reason; });
+        retry_.delay(GetTickCount64());
+        update([&](Status &s) { s.transition = reason + "; retry in " + std::to_string(retry_.seconds) + " s"; });
     };
     if (!impl_->retire(3000, error)) {
         blocked(error);
@@ -1512,6 +1536,7 @@ bool Presenter::synchronize(std::string &error) {
     target.fg.enabled = desired != FrameGeneration::Off;
     bool changed = initialize_locked(device.Get(), factory.Get(), window, description, desired_format, target, error);
     if (changed) {
+        if (!recover) retry_ = {};
         blocked_.reset();
         update([&](Status &s) {
             ++s.provider_changes;
@@ -1527,6 +1552,10 @@ bool Presenter::synchronize(std::string &error) {
         return true;
     }
     const auto failure = error;
+    streamline_.reset();
+    device12_.Reset();
+    streamline_attempted_ = false;
+    streamline_error_.clear();
     auto fallback = cfg;
     // A rejected format request must restore both the previous DXGI format
     // and its matching transfer-function domain, never reinterpret SDR as HDR.
@@ -1596,7 +1625,21 @@ bool Presenter::initialize(ID3D11Device *d, IDXGIFactory *f, HWND window, const 
     }
     if (!supported_format(cfg.fg.enabled ? cfg.fg.backend : FrameGeneration::Off, format, cfg.hdr.enabled))
         cfg.fg.enabled = false;
-    return initialize_locked(d, f, window, desc, format, cfg, error);
+    if (initialize_locked(d, f, window, desc, format, cfg, error)) return true;
+    if (!cfg.fg.enabled || cfg.fg.backend == FrameGeneration::Off || impl_ || g.sink) return false;
+    const auto reason = error;
+    streamline_.reset();
+    device12_.Reset();
+    streamline_attempted_ = false;
+    streamline_error_.clear();
+    auto fallback = cfg;
+    fallback.fg.enabled = fallback.fg.reflex = false;
+    fallback.fg.backend = FrameGeneration::Off;
+    if (!initialize_locked(d, f, window, desc, format, fallback, error)) return false;
+    blocked_ = std::tuple{cfg.fg.backend, cfg.fg.xefg_unlock, latency_provider(cfg.fg), format, cfg.fg.fsr_mfg};
+    retry_.delay(GetTickCount64());
+    update([&](Status &s) { s.transition = reason + "; retry in 2 s"; });
+    return true;
 } catch (const std::exception &e) {
     error = e.what();
     return false;
@@ -1794,6 +1837,7 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
         return false;
     next->backend->retain_device(next->device12.Get(), next->queue.Get());
     impl_ = std::move(next);
+    hdr::track_dlssg_ui(impl_->provider == FrameGeneration::DlssG);
     ++generation_;
     diagnostics::context(unsigned(impl_->provider), generation_);
     diagnostics::event("handoff.committed", 0, impl_->backend->maximum(), unsigned(format),

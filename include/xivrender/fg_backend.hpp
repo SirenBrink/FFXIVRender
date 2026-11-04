@@ -71,6 +71,8 @@ class Backend {
     // Asynchronous presenters can apply backpressure before game input is
     // sampled, rather than waiting after an already-aged frame is rendered.
     virtual void wait_for_input_slot() {}
+    // False means GPU input ownership is uncertain. True with a message
+    // means inputs are safe but interpolation was unavailable this frame.
     virtual bool after_present(ID3D12CommandQueue *, std::string &) = 0;
     virtual HRESULT present(IDXGISwapChain4 *chain, unsigned interval, unsigned flags) {
         return chain->Present(interval, flags);
