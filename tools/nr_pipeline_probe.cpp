@@ -1,3 +1,4 @@
+#include "private_factory_fixture.hpp"
 // Controlled, isolated hardware probe of the complete production NR pipeline.
 // No game process, screenshot files or global runtime search changes. A copy
 // beside a genuine ReShade dxgi.dll also exercises ReShade's actual wrappers.
@@ -345,6 +346,7 @@ void host_controls(Fixture &fixture, const std::filesystem::path &root,
 } // namespace
 
 int wmain(int argc, wchar_t **argv) {
+    private_factory_fixture::from_environment();
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     if (argc != 2 && argc != 4 && argc != 5) {
         std::cerr << "Usage: nr_pipeline_probe <absolute private addon-root containing XIVRender/runtime> "

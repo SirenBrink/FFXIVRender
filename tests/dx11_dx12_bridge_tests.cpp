@@ -1,3 +1,4 @@
+#include "../tools/private_factory_fixture.hpp"
 #include "xivrender/dx11_dx12_bridge.hpp"
 #include <d3d11.h>
 #include <dxgi1_6.h>
@@ -337,6 +338,7 @@ bool run(D3D_DRIVER_TYPE driver, const char *name, bool permit_skip) {
 } // namespace
 int main() {
     try {
+        private_factory_fixture::from_environment();
         const bool warp = run(D3D_DRIVER_TYPE_WARP, "WARP", true);
         const bool hardware = run(D3D_DRIVER_TYPE_HARDWARE, "hardware", false);
         if (!warp && !hardware)

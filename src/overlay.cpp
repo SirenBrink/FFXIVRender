@@ -5,6 +5,8 @@
 #include <windows.h>
 
 #include "xivrender/app.hpp"
+#include "xivrender/render_status.hpp"
+#include "xivrender/local_dlss.hpp"
 #include "xivrender/overlay.hpp"
 #include "xivrender/native_nr.hpp"
 #include "xivrender/hdr.hpp"
@@ -248,18 +250,11 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     static std::string save_message;
     bool changed = false;
 
-    ImGui::TextUnformatted("XIVRender");
-    ImGui::TextWrapped("Enable DLSS in FFXIV's graphics settings to use these controls.");
-    if (status.conflict)
-        ImGui::TextWrapped("DLSS controls are unavailable while another upscaler controller is active.");
-    else if (!status.native_dlss_hooks)
-        ImGui::TextWrapped("Waiting for FFXIV DLSS to become available.");
-    else if (!status.evaluations)
-        ImGui::TextWrapped("DLSS controls are ready. Waiting for a rendered game frame.");
-    else if (GetTickCount64() - status.last_evaluation_tick > 2000)
-        ImGui::TextWrapped("No recent DLSS frames. Check that FFXIV's DLSS graphics option is enabled.");
-    else
-        ImGui::TextUnformatted("Receiving native DLSS frames.");
+    ImGui::TextUnformatted("XIVRender 0.4.52");
+    if (!status.evaluations)
+        ImGui::TextWrapped("Enable DLSS in FFXIV's graphics settings to use these controls.");
+    ImGui::TextWrapped("%s", rendering_status::dlss(status, GetTickCount64()).c_str());
+    if (!status.dlss_frame.empty()) ImGui::TextWrapped("%s", status.dlss_frame.c_str());
     if (!status.message.empty())
         ImGui::TextWrapped("%s", status.message.c_str());
     ImGui::SeparatorText("DLSS resolution");
@@ -469,10 +464,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     tooltip("Lower values reduce NR cost. The NR change is applied over the original DLSS detail. "
             "Hold Ctrl and click the value to enter an exact percentage.");
     changed |= ImGui::Checkbox("Pause NR while game is unfocused", &settings.nr.pause_on_focus_loss);
-    if (settings.nr.enabled && nr_status.requested_runtime.empty())
-        ImGui::TextWrapped("Waiting for a native DLSS frame.");
-    else
-        ImGui::TextWrapped("%s", nr_status.message.c_str());
+    ImGui::TextWrapped("%s", rendering_status::nr(nr_status, settings.nr.enabled).c_str());
     if (!nr_status.active_runtime.empty())
         ImGui::Text("Loaded NR: %s | Model: %u x %u", nr_status.active_runtime.c_str(), nr_status.width,
                     nr_status.height);
@@ -556,6 +548,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
             ImGui::Text("FG log write error: %u", fg::diagnostics::error());
         ImGui::Text("State: %s", status.phase.c_str());
         ImGui::Text("DLSS hooks: %s", status.native_dlss_hooks ? "Ready" : "Not active");
+        ImGui::TextWrapped("%s", local_dlss::status().c_str());
         ImGui::Text("Live quality: %s", status.native_quality ? "Ready" : "Not active");
         ImGui::Text("DLSS evaluations: %llu", static_cast<unsigned long long>(status.evaluations));
         ImGui::Text("Feature creations: %llu", static_cast<unsigned long long>(status.creates));
@@ -577,6 +570,13 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         if (!status.signatures.empty())
             ImGui::TextWrapped("%s", status.signatures.c_str());
     }
+    if (ImGui::Button("Copy rendering status")) {
+        const auto details = std::string("XIVRender 0.4.52\n") +
+            rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message, GetTickCount64()) +
+            "\nRuntime policy: " + local_dlss::status();
+        ImGui::SetClipboardText(details.c_str());
+    }
+    tooltip("Copy the current rendering state and startup blocker, even when logging is disabled.");
     ImGui::Separator();
     auto logging_settings = settings_snapshot();
     if (ImGui::Checkbox("Enable logging", &logging_settings.logging)) {

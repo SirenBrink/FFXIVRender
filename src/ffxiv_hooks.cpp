@@ -255,7 +255,7 @@ void process_request(State &s, std::uintptr_t renderer) {
     if (GetTickCount64() < s.retry_at)
         return;
     const auto requested = settings_snapshot();
-    const bool force = hdr_changed || (requested.dlss.enabled && refresh != s.handled_refresh);
+    const bool force = hdr_changed || refresh != s.handled_refresh;
     if (!s.attempts && !force && requested.dlss.enabled == s.previous_enabled &&
         requested.dlss.quality == s.previous_quality && requested.dlss.model_preset == s.previous_model) {
         s.handled = request;

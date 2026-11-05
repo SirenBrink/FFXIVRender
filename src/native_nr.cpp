@@ -21,7 +21,8 @@ struct Host {
     unsigned source_width = 0, source_height = 0;
     DWORD render_thread = 0;
     bool disable_requested = false, retry_requested = false;
-    std::string control_message;
+    std::string control_message, presr_failure;
+    std::uint64_t presr_failure_frame = 0;
     std::atomic<bool> needs_service{false};
 };
 Host &host() {
@@ -105,15 +106,19 @@ void process(const nr::FrameInput &input, bool before) {
             s.source_height = f.guide_height;
         }
         if (before) {
+            s.presr_failure.clear();
+            s.presr_failure_frame = input.frame_id;
             std::string error;
             if (!s.presr.Generate(s.native_device.load(),s.pipeline,input,cfg.nr,has_focus,error))
-                s.control_message = error;
+                s.control_message = s.presr_failure = error;
         } else if (cfg.nr.enabled && cfg.nr.generate_before_sr_apply_after) {
             std::string error;
             if (s.presr.Apply(s.native_device.load(),input,cfg.nr,error)) {
                 s.last_applied=GetTickCount64(); ++s.presr_applied;
-            } else s.control_message=error;
+            } else s.control_message = s.presr_failure_frame == input.frame_id && !s.presr_failure.empty()
+                                           ? s.presr_failure : error;
         } else {
+            s.presr_failure.clear();
             s.presr.Reset();
             if (s.pipeline.Process(input, cfg.nr, has_focus)) s.last_applied = GetTickCount64();
         }

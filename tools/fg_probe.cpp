@@ -1,3 +1,4 @@
+#include "private_factory_fixture.hpp"
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/fg_policy.hpp"
@@ -405,6 +406,7 @@ void combined_nr_test(ID3D11Device *device, ID3D11DeviceContext *context, xivren
                      "interpolation\n";
 }
 int wmain(int argc, wchar_t **argv) {
+    private_factory_fixture::from_environment();
     for (int index = 1; index < argc; ++index) {
         if (std::wstring_view(argv[index]) == L"--d12-debug") {
             xivrender::fg::enable_probe_debug();

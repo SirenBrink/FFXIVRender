@@ -1,6 +1,6 @@
 # XIVRender
 
-Current development pre-release: **0.4.48**. See [repair status](docs/REPAIR_STATUS.md) for changes and validation limits.
+Current development pre-release: **0.4.52**. See [repair status](docs/REPAIR_STATUS.md) for changes and validation limits.
 
 A standalone Windows x64 ReShade addon for Final Fantasy XIV. This is a new source tree, not an OptiScaler proxy or a renamed OptiScaler DLL. The rendering migration is in progress.
 
@@ -199,3 +199,5 @@ The native CharaView display shader now contributes to the HDR UI transmittance 
 ## 0.4.31 preview toggle and coverage repair
 
 Preview rendering and retirement now respect shared-context ownership and reject cleanup nested inside native SR/NR/presentation or another preview operation. Disabled-preview service retries without blocking until it can safely retire completed resources. HDR UI coverage now uses the displayed preview texture, matching its upscaled/de-jittered alpha. Regressions failed before and pass after these repairs. Existing shaders and settings are preserved; exact gameplay crash/bleed resolution remains pending.
+
+The private Direct3D compatibility runtime is prepared with `tools/prepare-d3d12-runtime.ps1` (also called by `prepare-runtime.ps1`). Run it before configuring a fresh checkout. Packaged releases include it under `XIVRender/runtime/d3d12`.

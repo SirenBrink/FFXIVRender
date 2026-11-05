@@ -22,7 +22,7 @@ def main():
     args=ap.parse_args()
     root=Path(__file__).resolve().parent.parent
     version=re.search(r'project\(XIVRender VERSION ([0-9.]+)',(root/'CMakeLists.txt').read_text()).group(1)
-    if '100% tests passed out of 26' not in args.validation_log.read_text():
+    if '100% tests passed out of 31' not in args.validation_log.read_text():
         raise SystemExit('The complete automated suite must pass before packaging.')
     stamp=root/'build/tests-passed.stamp'
     if not stamp.is_file() or (root/'build/XIVRender.addon64').stat().st_mtime_ns>stamp.stat().st_mtime_ns:
@@ -50,8 +50,14 @@ def main():
             relative=Path(target)
             dest=stage/relative; dest.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(source,dest)
             rows.append({'path':relative.as_posix(),'sha256':digest(dest),'bytes':dest.stat().st_size})
+        for required in ('D3D12Core.dll', 'LICENSE.txt', 'redistribution-notice.txt'):
+            if not (root/'runtime/d3d12'/required).is_file():
+                raise SystemExit('Missing Direct3D compatibility runtime. Run tools/prepare-d3d12-runtime.ps1.')
+        if digest(root/'runtime/d3d12/D3D12Core.dll').lower() != '37fa14281a58cc834076971873006feb8a8d25cddc908d1a345bda1b149ffc7d':
+            raise SystemExit('Direct3D compatibility runtime differs from the pinned Microsoft package.')
         payload(root/'build/XIVRender.addon64','XIVRender.addon64')
         payload(root/'build/00_XIVRenderPhase.addon64','00_XIVRenderPhase.addon64')
+        payload(root/'external/nvapi/License.txt','XIVRender/licenses/NVAPI-LICENSE.txt')
         # FFXIV loads SR from beside ffxiv_dx11.exe. The private runtime copy
         # cannot satisfy that startup dependency if the root DLL was removed.
         payload(root/'runtime/nvngx_dlss.dll','nvngx_dlss.dll')
@@ -86,7 +92,7 @@ def main():
         manifest={'schema':1,'version':version,'source_commit':commit,
                   'source_url':f'https://github.com/SirenBrink/FFXIVRender/tree/{commit}',
                   'distribution':'Local runtime bundle; proprietary component redistribution terms unresolved. See GitHub packaging/DISTRIBUTION.md.',
-                  'validation':'26 automated suites and native DLSS startup passed; full final-build hardware/gameplay acceptance pending.',
+                  'validation':'31 automated suites and native DLSS startup passed; full final-build hardware/gameplay acceptance pending.',
                   'files':rows}
         with zipfile.ZipFile(args.output,'x',compression=zipfile.ZIP_DEFLATED,compresslevel=5) as archive:
             for path in sorted(stage.rglob('*')):

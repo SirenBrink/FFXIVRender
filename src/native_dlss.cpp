@@ -17,6 +17,8 @@
 #include "xivrender/ngx_lifecycle.hpp"
 #include "xivrender/dlss_sizes.hpp"
 #include "xivrender/d3d11_work.hpp"
+#include "xivrender/process_modules.hpp"
+#include "xivrender/dlss_identity.hpp"
 #include <MinHook.h>
 #include <nvsdk_ngx.h>
 #include <wrl/client.h>
@@ -128,6 +130,9 @@ NVSDK_NGX_Result NVSDK_CONV optimal(NVSDK_NGX_Parameter *p) {
                     ", result=" + std::to_string(unsigned(result)));
     }
     return result;
+}
+void startup(const std::string &reason) {
+    modify_status([&](Status &s) { s.dlss_startup = reason; });
 }
 Feature dimensions(const NVSDK_NGX_Parameter *p, bool evaluation = false) {
     Feature f;
@@ -402,6 +407,20 @@ NVSDK_NGX_Result NVSDK_CONV evaluate(ID3D11DeviceContext *context, const NVSDK_N
     }
     const auto evaluate_started = fg::TimingClock::now();
     const auto result = original_evaluate(context, handle, hdr_feature ? &hdr_parameters : p, callback);
+    modify_status([&](Status &s) {
+        ++s.dlss_calls;
+        if (result == NVSDK_NGX_Result_Success) ++s.dlss_successes;
+        if (result != NVSDK_NGX_Result_Success)
+            s.dlss_frame = "Native DLSS evaluation failed; NGX result " + std::to_string(unsigned(result));
+        else if (!f.main)
+            s.dlss_frame = "DLSS output " + std::to_string(f.out_width) + "x" + std::to_string(f.out_height) +
+                " does not match scene " + std::to_string(s.display_width) + "x" + std::to_string(s.display_height);
+        else if (!f.flags_known)
+            s.dlss_frame = "DLSS works, but its creation metadata was not captured; NR/FG cannot safely use this feature";
+        else if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+            s.dlss_frame = "DLSS uses a deferred context; NR/FG require the native immediate context";
+        else s.dlss_frame.clear();
+    });
     if (f.main && result != NVSDK_NGX_Result_Success) native_nr::cancel_presr();
     if (profile_timing)
         fg::note_timing(fg::TimingPhase::NativeSrEvaluate, fg::elapsed_ms(evaluate_started));
@@ -544,10 +563,12 @@ NVSDK_NGX_Result NVSDK_CONV release(NVSDK_NGX_Handle *handle) {
     return result;
 }
 HMODULE find_runtime() {
-    HMODULE modules[1024]{};
-    DWORD size = 0;
-    if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &size))
+    std::vector<HMODULE> modules;
+    DWORD module_error = 0;
+    if (!process_modules(modules, module_error)) {
+        startup("Cannot obtain a complete loaded-module list; retrying DLSS discovery; Windows error " + std::to_string(module_error));
         return nullptr;
+    }
     // Streamline can load an additional SR snippet for its own dependencies.
     // Those private copies must not suppress interception of FFXIV's native
     // snippet, or receive the game's quality/HDR/NR hooks themselves. Do not
@@ -569,8 +590,7 @@ HMODULE find_runtime() {
     HMODULE found = nullptr;
     std::filesystem::path found_path;
     unsigned ignored_private = 0;
-    for (unsigned i = 0; i < std::min<unsigned>(size / sizeof(HMODULE), 1024); ++i) {
-        auto module = modules[i];
+    for (auto module : modules) {
         if (!GetProcAddress(module, "NVSDK_NGX_D3D11_CreateFeature") ||
             !GetProcAddress(module, "NVSDK_NGX_D3D11_EvaluateFeature") ||
             !GetProcAddress(module, "NVSDK_NGX_D3D11_ReleaseFeature"))
@@ -599,13 +619,17 @@ HMODULE find_runtime() {
                 if (VerQueryValueW(info.data(), L"\\VarFileInfo\\Translation",
                                    reinterpret_cast<void **>(&translations), &bytes))
                     for (unsigned j = 0; j < bytes / sizeof(Translation); ++j) {
-                        wchar_t key[128]{};
-                        swprintf_s(key, L"\\StringFileInfo\\%04x%04x\\OriginalFilename",
-                                   translations[j].language, translations[j].codepage);
-                        wchar_t *original = nullptr;
-                        UINT chars = 0;
-                        if (VerQueryValueW(info.data(), key, reinterpret_cast<void **>(&original), &chars) &&
-                            chars && _wcsicmp(original, L"nvngx_dlss.dll") == 0) {
+                        auto field = [&](const wchar_t *name) -> const wchar_t * {
+                            wchar_t key[128]{};
+                            swprintf_s(key, L"\\StringFileInfo\\%04x%04x\\%s",
+                                       translations[j].language, translations[j].codepage, name);
+                            wchar_t *text = nullptr;
+                            UINT chars = 0;
+                            return VerQueryValueW(info.data(), key, reinterpret_cast<void **>(&text), &chars) &&
+                                   text && chars && text[chars - 1] == L'\0' ? text : L"";
+                        };
+                        if (dlss_sr_metadata(field(L"OriginalFilename"), field(L"CompanyName"),
+                                             field(L"InternalName"), field(L"ProductName"))) {
                             identity = true;
                             break;
                         }
@@ -614,6 +638,7 @@ HMODULE find_runtime() {
         }
         if (identity) {
             if (found && found != module) {
+                startup("More than one game DLSS runtime is loaded; hooks withheld to avoid attaching to the wrong model");
                 static ULONGLONG last_ambiguity = 0;
                 const auto now = GetTickCount64();
                 if (!last_ambiguity || now - last_ambiguity >= 15000) {
@@ -636,6 +661,8 @@ HMODULE find_runtime() {
         log_message("Native DLSS SR selected: " + found_path.string() +
                     "; private provider/helper modules excluded=" + std::to_string(ignored_private));
     }
+    if (!found) startup("No recognized game DLSS SR runtime found in " + std::to_string(modules.size()) +
+                        " loaded modules; private provider modules excluded=" + std::to_string(ignored_private));
     return found;
 }
 bool pristine(HMODULE module, void *function) {
@@ -709,6 +736,7 @@ void poll() {
     HMODULE module = find_runtime();
     if (!module)
         return;
+    DWORD bridge_error = ERROR_MOD_NOT_FOUND;
     if (!caller_bridge) {
         HMODULE self = nullptr;
         wchar_t own_path[32768]{};
@@ -720,6 +748,7 @@ void poll() {
                               L"XIVRender/runtime/XIVRender_nvngx.dll_nr.dll";
             caller_bridge = LoadLibraryExW(
                 path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            if (!caller_bridge) bridge_error = GetLastError();
         }
     }
     const auto populate = caller_bridge ? reinterpret_cast<decltype(&XIVSR_PopulateCallbacks)>(
@@ -730,16 +759,27 @@ void poll() {
                                     : nullptr;
     ngx::Parameters capabilities;
     void *optimal_target = nullptr;
-    if (!populate || !invoke_callback || populate(module, &capabilities) != 1 ||
-        capabilities.Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &optimal_target) !=
-            NVSDK_NGX_Result_Success ||
-        !optimal_target || !pristine(module, optimal_target)) {
-        static ULONGLONG last_callback_report = 0;
-        const auto now = GetTickCount64();
-        if (!last_callback_report || now - last_callback_report >= 15000) {
-            last_callback_report = now;
-            log_message("Native SR optimal-settings callback unavailable; quality changes remain inactive");
-        }
+    if (!caller_bridge) {
+        startup("DLSS callback bridge could not load: XIVRender/runtime/XIVRender_nvngx.dll_nr.dll; Windows error " +
+                std::to_string(bridge_error));
+        return;
+    }
+    if (!populate || !invoke_callback) {
+        startup("DLSS callback bridge is incompatible: required SR exports are missing");
+        return;
+    }
+    const auto populated = populate(module, &capabilities);
+    if (populated != 1) {
+        startup("Game DLSS runtime rejected callback discovery; NGX result " + std::to_string(populated));
+        return;
+    }
+    if (capabilities.Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &optimal_target) !=
+            NVSDK_NGX_Result_Success || !optimal_target) {
+        startup("Game DLSS runtime did not supply its optimal-resolution callback; retrying discovery");
+        return;
+    }
+    if (!pristine(module, optimal_target)) {
+        startup("DLSS resolution callback is modified or cannot be verified; another controller may own it");
         return;
     }
     const char *names[]{"NVSDK_NGX_D3D11_CreateFeature", "NVSDK_NGX_D3D11_EvaluateFeature",
@@ -763,6 +803,7 @@ void poll() {
             targets.clear();
             auto s = status_snapshot();
             s.conflict = true;
+            s.dlss_startup = std::string("Cannot install ") + names[i] + ": " + MH_StatusToString(hook_result) + "; retrying safely";
             s.message = "DLSS hooks unavailable or already modified by another addon";
             update_status(s);
             // No hooks were enabled. Retry a later stable load instead of
@@ -771,14 +812,15 @@ void poll() {
         }
         targets.push_back(target);
     }
-    if (MH_CreateHook(optimal_target, reinterpret_cast<void *>(&optimal),
-                      reinterpret_cast<void **>(&original_optimal)) != MH_OK) {
-        for (auto *p : targets)
-            MH_RemoveHook(p);
+    const auto optimal_hook = MH_CreateHook(optimal_target, reinterpret_cast<void *>(&optimal),
+                                            reinterpret_cast<void **>(&original_optimal));
+    if (optimal_hook != MH_OK) {
+        for (auto *p : targets) MH_RemoveHook(p);
         targets.clear();
-        stopping = true;
-        log_message(
-            "Native SR optimal-settings callback is already controlled; no duplicate hooks installed");
+        // None of our hooks are enabled. A temporarily busy callback must not
+        // permanently latch startup off; never remove the other owner's hook.
+        startup(std::string("DLSS resolution hook unavailable: ") + MH_StatusToString(optimal_hook) +
+                "; retrying safely");
         return;
     }
     targets.push_back(optimal_target);
@@ -789,7 +831,7 @@ void poll() {
         for (auto *p : targets)
             MH_RemoveHook(p);
         targets.clear();
-        stopping = true;
+        startup("Cannot retain DLSS callback modules for safe lifetime; retrying startup");
         return;
     }
     for (auto *p : targets)
@@ -803,7 +845,9 @@ void poll() {
                     MH_RemoveHook(q);
                 targets.clear();
             }
-            stopping = true;
+            stopping = !targets.empty();
+            startup(stopping ? "DLSS hook activation failed with a callback in flight; restart required"
+                             : "DLSS hook activation failed; retrying safely");
             return;
         }
 
@@ -816,6 +860,7 @@ void poll() {
         [](NVSDK_NGX_Handle*h){return preview_call(original_release,h);}});
     auto s = status_snapshot();
     s.native_dlss_hooks = true;
+    s.dlss_startup = "DLSS hooks installed";
     s.conflict = false;
     s.phase = "Native DLSS adapter";
     s.message = "DLSS interception ready; enable native DLSS in FFXIV";

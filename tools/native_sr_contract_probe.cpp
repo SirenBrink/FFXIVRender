@@ -4,6 +4,7 @@
 #include "xivrender/ffxiv_hooks.hpp"
 #include "xivrender/trace.hpp"
 #include "xivrender/fg_backend.hpp"
+#include "xivrender/local_dlss.hpp"
 #include <windows.h>
 #include <MinHook.h>
 #include <iostream>
@@ -34,7 +35,14 @@ void measured_size(unsigned,unsigned,unsigned,unsigned) {}
 }
 int wmain(int argc, wchar_t **argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-    if (argc != 3 && argc != 4) return 2;
+    if (argc != 3 && argc != 4 && argc != 6) return 2;
+    if (argc == 6) {
+        if (std::wstring_view(argv[3]) != L"--local" || MH_Initialize() != MH_OK) return 10;
+        std::string error;
+        if (!xivrender::local_dlss::start(argv[4], argv[5], error)) {
+            std::cerr << error << '\n'; return 11;
+        }
+    }
     std::shared_ptr<xivrender::fg::Backend> fg;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
@@ -52,6 +60,7 @@ int wmain(int argc, wchar_t **argv) {
     const auto call = reinterpret_cast<int(__cdecl *)(const wchar_t *, int(__cdecl *)())>(GetProcAddress(library, "ProbeOptimal"));
     if (!call) return 4;
     const auto result = call(argv[2], install);
-    xivrender::native_dlss::shutdown(); MH_Uninitialize();
+    if (argc == 6) std::cout << xivrender::local_dlss::status() << '\n';
+    xivrender::native_dlss::shutdown(); xivrender::local_dlss::stop(); MH_Uninitialize();
     FreeLibrary(library); return result;
 }

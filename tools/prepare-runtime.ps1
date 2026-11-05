@@ -57,3 +57,5 @@ $taskRecords=Get-ChildItem -LiteralPath $taskRuntime -Recurse -File | Where-Obje
 }
 [pscustomobject]@{sdk='2.14.16';sdk_archive_sha256=(Get-FileHash -LiteralPath $SdkArchive -Algorithm SHA256).Hash;modules=@($taskRecords)} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $taskRuntime 'manifest.json') -Encoding utf8
 'Prepared private runtime files. No libraries were installed into the game.'
+
+& (Join-Path $PSScriptRoot "prepare-d3d12-runtime.ps1")

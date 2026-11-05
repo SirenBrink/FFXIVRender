@@ -2,6 +2,8 @@
 #include <xivrender/hdr.hpp>
 #include <xivrender/app.hpp>
 #include <xivrender/ffxiv_hooks.hpp>
+#include <xivrender/dlss_identity.hpp>
+#include <xivrender/process_modules.hpp>
 #include <MinHook.h>
 #include <nvsdk_ngx.h>
 #include <wrl/client.h>
@@ -167,6 +169,34 @@ void measured_size(unsigned w, unsigned h, unsigned ow, unsigned oh) {
 } // namespace xivrender::ffxiv
 
 int main(int argc, char **argv) {
+    using xivrender::dlss_sr_metadata;
+    assert(dlss_sr_metadata(L"CL 38955375", L"NVIDIA", L"DLSS", L"NVIDIA Deep Learning SuperSampling"));
+    assert(dlss_sr_metadata(L"CL 35398029", L"NVIDIA", L"DLSSv2", L"NVIDIA Deep Learning SuperSampling"));
+    assert(!dlss_sr_metadata(L"CL 29743569", L"NVIDIA", L"DLSS", L"NGX DL SuperSampling")); // legacy interface
+    assert(dlss_sr_metadata(L"nvngx_dlss.dll", L"", L"", L""));
+    assert(!dlss_sr_metadata(L"CL 39061540", L"NVIDIA", L"DLSS", L"NVIDIA DLSS Ray Reconstruction"));
+    assert(!dlss_sr_metadata(L"CL 38955375", L"NVIDIA", L"DEEPDVC", L"NVIDIA DEEPDVC"));
+    assert(!dlss_sr_metadata(L"CL 39026150", L"NVIDIA", L"DLSS-G", L"NVIDIA DLSS-G MFGLW"));
+    assert(!dlss_sr_metadata(L"", L"", L"", L""));
+    std::vector<HMODULE> scanned;
+    DWORD scan_error = 0;
+    unsigned scans = 0;
+    assert(xivrender::process_modules(scanned, scan_error, [&](HMODULE *out, DWORD bytes, DWORD *needed) {
+        ++scans;
+        *needed = DWORD((scans == 1 ? 1100 : 1200) * sizeof(HMODULE));
+        if (bytes >= *needed)
+            for (unsigned i = 0; i < 1200; ++i) out[i] = reinterpret_cast<HMODULE>(size_t(i + 1));
+        return TRUE;
+    }));
+    assert(scans == 3 && scanned.size() == 1200 && scanned.back() == reinterpret_cast<HMODULE>(size_t(1200)));
+    assert(!xivrender::process_modules(scanned, scan_error, [](HMODULE *, DWORD bytes, DWORD *needed) {
+        *needed = bytes + DWORD(sizeof(HMODULE)); return TRUE;
+    }));
+    assert(scanned.empty() && scan_error == ERROR_RETRY);
+    assert(!xivrender::process_modules(scanned, scan_error, [](HMODULE *, DWORD, DWORD *) {
+        SetLastError(ERROR_ACCESS_DENIED); return FALSE;
+    }));
+    assert(scanned.empty() && scan_error == ERROR_ACCESS_DENIED);
     requested.dlss.quality = xivrender::DlssQuality::Quality;
     using Microsoft::WRL::ComPtr;
     assert(argc == 2);
@@ -235,6 +265,16 @@ int main(int argc, char **argv) {
     // Never remove another owner's hook. Recover only after that owner retires it.
     assert(MH_RemoveHook(reinterpret_cast<void *>(create)) == MH_OK);
     Sleep(550);
+    void *foreign_sizing_original = nullptr;
+    auto *sizing_target = reinterpret_cast<void *>(GetProcAddress(module, "MockOptimal"));
+    assert(sizing_target);
+    assert(MH_CreateHook(sizing_target, reinterpret_cast<void *>(release), &foreign_sizing_original) == MH_OK);
+    xivrender::native_dlss::poll();
+    assert(!xivrender::native_dlss::active());
+    assert(reported.dlss_startup.find("resolution hook unavailable") != std::string::npos);
+    assert(MH_RemoveHook(sizing_target) == MH_OK); // still owned by the other hook
+    Sleep(550);
+
     xivrender::native_dlss::poll();
     assert(xivrender::native_dlss::active());
     assert(forced_refreshes == 1);

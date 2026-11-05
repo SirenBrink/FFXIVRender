@@ -1,4 +1,5 @@
 #include "xivrender/dx11_dx12_bridge.hpp"
+#include "xivrender/private_d3d12.hpp"
 #include <dxgi1_6.h>
 #include <algorithm>
 #include <array>
@@ -21,13 +22,6 @@ struct Handle {
             CloseHandle(value);
     }
 };
-struct Library {
-    HMODULE value = nullptr;
-    ~Library() {
-        if (value)
-            FreeLibrary(value);
-    }
-};
 enum class Phase { Idle, Recording, Submitted, Waiting, Retiring };
 struct Slot {
     Frame frame;
@@ -44,7 +38,6 @@ struct FencePair {
 } // namespace
 
 struct Bridge::Impl {
-    Library d3d12_runtime; // Outlives every object created through its factory.
     ComPtr<ID3D11Device> device11;
     ComPtr<ID3D11Device5> device11_5;
     ComPtr<ID3D11DeviceContext4> context11;
@@ -230,16 +223,8 @@ bool Bridge::Initialize(ID3D11Device *native_device, unsigned width, unsigned he
     // buffers). A private factory gives us an independent native device,
     // without changing process-wide SDK/debug state or suppressing callbacks.
     ComPtr<ID3D12DeviceFactory> factory;
-    next->d3d12_runtime.value = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto get_interface = next->d3d12_runtime.value
-                                   ? reinterpret_cast<decltype(&D3D12GetInterface)>(
-                                         GetProcAddress(next->d3d12_runtime.value, "D3D12GetInterface"))
-                                   : nullptr;
-    result = get_interface ? get_interface(CLSID_D3D12DeviceFactory, IID_PPV_ARGS(&factory)) : E_NOINTERFACE;
-    if (FAILED(result)) {
-        error = failure("Private D3D12 device factory is unavailable", result);
+    if (!private_d3d12::factory(factory, error))
         return false;
-    }
     result = factory->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON);
     if (SUCCEEDED(result))
         result = factory->CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&next->device12));

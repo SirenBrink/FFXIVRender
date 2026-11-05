@@ -1,3 +1,4 @@
+#include "xivrender/private_d3d12.hpp"
 #include "xivrender/output_limit.hpp"
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/fg_compatibility.hpp"
@@ -177,7 +178,6 @@ DXGI_FORMAT typed(DXGI_FORMAT f) {
 }
 } // namespace
 struct Presenter::Impl final : Global::Sink {
-    HMODULE runtime = nullptr;
     ComPtr<ID3D11Device> device11;
     ComPtr<IDXGIFactory> factory;
     DXGI_SWAP_CHAIN_DESC description{};
@@ -1698,17 +1698,11 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
         std::lock_guard data(g.mutex);
         adapter.As(&g.adapter);
     }
-    static HMODULE runtime = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    next->runtime = runtime;
-    auto get = next->runtime ? reinterpret_cast<decltype(&D3D12GetInterface)>(
-                                   GetProcAddress(next->runtime, "D3D12GetInterface"))
-                             : nullptr;
     ComPtr<ID3D12DeviceFactory> factory;
     if (device12_)
         next->device12 = device12_;
     else {
-        if (!get ||
-             !ok(get(CLSID_D3D12DeviceFactory, IID_PPV_ARGS(&factory)), "FG private device factory", error) ||
+        if (!private_d3d12::factory(factory, error, root / L"d3d12") ||
              !ok(factory->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON),
                  "FG private factory isolation", error)) return false;
         if (probe_debug) {

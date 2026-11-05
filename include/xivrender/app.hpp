@@ -6,6 +6,8 @@
 namespace xivrender {
 struct Status {
     std::string phase = "Starting", message, signatures, runtime;
+    std::string dlss_startup = "Looking for the game DLSS runtime", dlss_frame;
+    std::uint64_t dlss_calls = 0, dlss_successes = 0;
     bool native_dlss_hooks = false, native_quality = false, conflict = false;
     unsigned render_width = 0, render_height = 0, display_width = 0, display_height = 0, jitter_phases = 0;
     float mip_bias = 0;

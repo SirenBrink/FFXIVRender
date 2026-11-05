@@ -3,6 +3,9 @@
 #include <reshade.hpp>
 #include <MinHook.h>
 #include "xivrender/app.hpp"
+#include "xivrender/render_status.hpp"
+#include "xivrender/process_modules.hpp"
+#include "xivrender/local_dlss.hpp"
 #include "xivrender/native_nr.hpp"
 #include "xivrender/hdr.hpp"
 #include "xivrender/screenshots.hpp"
@@ -64,13 +67,13 @@ std::filesystem::path module_path(HMODULE module) {
     return result;
 }
 bool conflicting_addon() {
-    HMODULE modules[1024]{};
-    DWORD size = 0;
-    if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &size))
+    std::vector<HMODULE> modules;
+    DWORD error = 0;
+    if (!process_modules(modules, error))
         return true;
-    for (unsigned i = 0; i < std::min<unsigned>(size / sizeof(HMODULE), 1024); ++i) {
-        if (GetProcAddress(modules[i], "OptiScaler_ExternalHudlessVersion") ||
-            GetProcAddress(modules[i], "OptiScaler_GetHudlessAPI"))
+    for (auto module : modules) {
+        if (GetProcAddress(module, "OptiScaler_ExternalHudlessVersion") ||
+            GetProcAddress(module, "OptiScaler_GetHudlessAPI"))
             return true;
     }
     return false;
@@ -121,6 +124,7 @@ void discover() {
         a.native_allowed = false;
         status.message = "Native DLSS retained; addon controls disabled for this executable";
     }
+    if (!a.native_allowed) status.dlss_startup = status.message;
     update_status(status);
     log_message(status.message);
 }
@@ -204,6 +208,10 @@ void log_summary(const char *reason) {
     if (settings_snapshot().hdr.enabled)
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
+    log_message("Rendering status (XIVRender 0.4.52; process=" + std::to_string(GetCurrentProcessId()) +
+                "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
+                                                  fg_status.message, GetTickCount64()));
+    log_message("DLSS runtime policy: " + local_dlss::status());
     if (fg::output_requested())
         log_message("FG summary: " + fg_status.message + ", active=" + std::to_string(fg_status.active) +
                     ", factor=" + std::to_string(fg_status.factor) +
@@ -388,6 +396,9 @@ void request_settings(const Settings &desired) {
         app().settings = normalized;
     }
     configure_logging(normalized.logging);
+    // Re-emit the current blocker even if logging was off during discovery.
+    // This is a snapshot only: logging changes must not reset rendering.
+    if (normalized.logging && !previous.logging) log_summary("logging enabled");
     auto previous_rendering = previous;
     previous_rendering.logging = normalized.logging;
     if (previous_rendering == normalized) return;
@@ -499,7 +510,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     app().settings = loaded.settings;
     configure_logging(app().settings.logging);
     native_nr::set_root(app().root);
-    log_message("0.4.48: adaptive per-pass NR bottleneck reuse for the verified 310.9.16 FP8 runtime");
+    log_message("0.4.52: supplied DLSS runtime selection and process-local NVIDIA SR override filtering");
     for (const auto &warning : loaded.warnings)
         log_message(warning);
     if (MH_Initialize() != MH_OK) {
@@ -508,6 +519,16 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
         return FALSE;
     }
     discover();
+    if (app().native_allowed) {
+        wchar_t data[32768]{};
+        const auto length = GetEnvironmentVariableW(L"ProgramData", data, DWORD(std::size(data)));
+        std::string error;
+        if (length && length < std::size(data)) {
+            local_dlss::start(app().root / L"nvngx_dlss.dll",
+                std::filesystem::path(data) / L"NVIDIA/NGX/models/dlss/versions", error);
+            log_message(local_dlss::status());
+        } else log_message("Local DLSS policy unavailable: ProgramData location is missing");
+    }
     ngx::before_native_shutdown(&preview::shutdown);
     hdr::configure(app().settings, true);
     preview::configure(app().native_allowed && app().preview_allowed && app().settings.preview.dlss,app().settings.preview.nr_instance_limit);
@@ -563,6 +584,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE) {
     ffxiv::remove_hooks();
     preview::shutdown();
     native_dlss::shutdown();
+    local_dlss::stop();
     hdr::shutdown();
     hdr::remove_output();
     // Do not tear down another addon's hook library or free busy trampolines.

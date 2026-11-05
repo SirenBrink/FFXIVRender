@@ -160,6 +160,7 @@ if (-not $taskOutputReceipt.passed -or $taskOutputReceipt.sha256.addon -ne (Get-
 }
 # Verify the complete production input list before changing the installation.
 $taskRuntimeFiles = @(
+    'd3d12/D3D12Core.dll','d3d12/LICENSE.txt','d3d12/redistribution-notice.txt',
     'sl.interposer.dll','sl.common.dll','sl.dlss.dll','sl.dlss_g.dll','sl.reflex.dll','sl.pcl.dll',
     'nvngx_dlss.dll','nvngx_dlssg.dll','streamline.license.txt','nvngx_dlss.license.txt','reflex.license.txt',
     'nr/310.9.16-compat/nvngx_dlssnr.dll','nr/310.8-compat/nvngx_dlssnr.dll',

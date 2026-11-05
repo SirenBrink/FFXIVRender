@@ -1,4 +1,6 @@
-# XIVRender 0.4.48
+# XIVRender 0.4.52
+
+XIVRender prefers the supplied `nvngx_dlss.dll` beside the addon for NVIDIA cached SR model requests. Keep that DLL in the game folder beside `ffxiv_dx11.exe`. The addon filters NVIDIA's public SR override setting queries inside the game process, while leaving saved NVIDIA profiles unchanged. Restart after installing; existing live DLSS handles are never migrated between model DLLs. A missing/unrecognized local DLL or late addon load is reported under Diagnostics and Copy rendering status.
 
 ## Manual installation
 
@@ -34,3 +36,5 @@ If your iMMERSE interface headers are present, their shared guide buffers are al
 This is a development pre-release. Gameplay validation on the reporting systems is pending. Further documentation is on [GitHub](https://github.com/SirenBrink/FFXIVRender).
 
 Required license and attribution notices are retained under **XIVRender** and **XIVRender/runtime**. XIVRender is GPL-3.0-or-later; REST and other components retain their own terms. This local bundle includes supplied proprietary NR and FG components whose redistribution permissions have not all been established; see [component distribution status](https://github.com/SirenBrink/FFXIVRender/blob/main/packaging/DISTRIBUTION.md) before publishing the bundle.
+
+Keep `XIVRender/runtime/d3d12` when extracting or updating. It contains Microsoft's Direct3D compatibility runtime used automatically when the system cannot provide XIVRender's private NR/FG device factory. No setting or system-wide DirectX replacement is needed. Its Microsoft license is included alongside the DLL.

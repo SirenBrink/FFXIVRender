@@ -1,3 +1,43 @@
+## 0.4.52 - Supplied SR runtime ownership
+
+The contributor confirmed that disabling NVIDIA App overrides restores rendering. At addon startup, a process-local loader hook now redirects strictly matched NVIDIA SR cache paths (`ProgramData/NVIDIA/NGX/models/dlss/versions/<number>/files/<name>.bin`) to the supplied game-level `nvngx_dlss.dll`. The callback does no file I/O, allocation, logging, NGX work or renderer locking. Other folders/providers are untouched. Redirected loads acquire normal loader references, and failures retain the real loader status instead of silently substituting another model.
+
+The public NVAPI DRS GetSetting callback filters the six published SR override controls to application-controlled values. It preserves API failures, unexpected struct versions/types and unrelated settings including V-sync. It never invokes profile save/set APIs or edits the cache/registry. These identifiers and defaults follow [NVIDIA's driver-settings declarations](https://github.com/NVIDIA/nvapi/blob/main/NvApiDriverSettings.h). Streamline already omits downloaded-plugin/OTA flags and NR already loads an explicitly selected local model; this change targets native SR selection. Undocumented driver paths that bypass both hooks are not proven covered.
+
+Safety: a cached model already loaded before addon startup is retained, with a restart-required warning, rather than changing the owner of live NGX handles. If the supplied model is missing/unrecognized or hook setup fails, the policy reports that it could not activate; cached-runtime recognition from 0.4.51 remains available. Once active, a failed local load is not retried through an arbitrary cached model. Policy counters and errors are included in logs and Copy rendering status.
+
+All 31 automated suites pass. Tests cover path variants/traversal/sibling rejection, concurrent load-reference ownership, preservation of other providers, missing local files, safe late attachment and selective settings filtering. All 27 actual cached file requests across 11 versions resolved to the supplied DLL, with zero failures. Read-only real-driver checks verified four available SR controls and preservation of the original values after stopping the filter. Actual SR initialization, all six quality callbacks and shutdown passed through the redirected cache path.
+
+Direct cached-runtime checks also pass for 2.2.15, 310.7.129, 310.9.0 and 310.9.16. Recognition now includes NVIDIA's older `DLSSv2` internal name. The other 23 files lack one or more initialization/callback/shutdown exports required by the standalone probe. Their load requests are supported by redirection to the supplied model, not by pretending legacy DLSS 1.x/early 2.x models implement FFXIV's modern contract. Affected-user gameplay with NVIDIA App overrides enabled remains pending.
+
+## 0.4.51 - Cached DLSS discovery and complete module scans
+
+The contributor's 0.4.50 clipboard status reports no recognized game DLSS runtime even with NVIDIA DLSS selected. Discovery previously required renamed SR modules to declare OriginalFilename=nvngx_dlss.dll. The genuine bundled NVIDIA SR 310.9.16 instead declares OriginalFilename=CL 38955375. Renaming that real runtime reproduces failed addon attachment after successful NVIDIA initialization. Discovery now also accepts its exact NVIDIA company, DLSS internal name and SuperSampling product metadata, while retaining the snippet-export checks, private-runtime exclusions, ambiguity rejection and hook-integrity guards. Ray Reconstruction shares the DLSS internal name but is excluded by its different product name; FG and DeepDVC are also excluded.
+
+Module enumeration now resizes to the returned full list and retries if it grows during discovery. The previous 1,024-entry truncation could incorrectly report a missing renderer or miss a conflicting controller. Incomplete enumeration fails explicitly instead of using a partial list. Tests cover more than 1,024 modules, growth, repeated growth and enumeration failure.
+
+All 28 automated suites pass. The real renamed-runtime probe fails before this change (exit 7) and passes afterward (exit 0), including qualities 0-5 and clean SR shutdown. The conventional runtime filename also passes the same checks. Contributor gameplay recovery remains unverified; their status does not provide the actual loaded-module identity, so this is a reproduced discovery defect rather than a confirmed attribution of their failure.
+
+The supplied affected-user ReShade log confirms 0.4.50 loaded and ordinary FG presentation initialized, but records zero accepted main-scene DLSS evaluations through 9,897 presents. It ends with normal ReShade shutdown. XIVRender.log also contains an older 0.4.46 session; its first banner does not identify the newer session. These logs do not identify the precise current discovery/hook/scene-recognition blocker or establish a Dalamud handler conflict.
+
+Periodic summaries and logging reactivation now include the same detailed status as the clipboard report, with version and process ID to distinguish appended sessions. The 0.4.51 update also supplies the game-level nvngx_dlss.dll beside the addon, retaining existing settings and the 0.4.49 independent Direct3D fallback. The distributed 0.4.50 ZIP remains unchanged.
+
+## 0.4.50 - Recoverable DLSS startup and visible blockers
+
+The 0.4.49 private Direct3D fallback remains unchanged. A callback hook that is temporarily owned by another component no longer permanently stops startup after our unused hooks have been removed. Native feature refresh now also runs when the addon quality controls are disabled, allowing NR/FG to recover creation metadata without changing the game's native quality choice. Busy live callbacks remain protected; conflicting hooks are never removed.
+
+The overlay shows its version, the exact DLSS discovery/hook blocker, whether native calls are arriving, mismatched scene dimensions, missing creation metadata and evaluation failures. Copy rendering status captures these live values plus the FG/NR status independently of file logging. NR retains the original PreSR generation error through a subsequent unmatched-apply failure and no longer hides that error behind generic waiting text.
+
+All 28 automated suites pass, including temporary sizing-hook ownership/recovery, one-time native recreation with controls disabled, and early PreSR error preservation. These fixes address verified failure paths; the initial contributor's remaining failure is not yet identified as one of them. Another user confirmed 0.4.49 resolves their failure.
+
+## 0.4.49 - Private Direct3D compatibility runtime
+
+NR and frame generation now share factory creation. If the system rejects the independent device-factory interface, XIVRender loads the pinned Microsoft Agility 1.619.6 runtime through `ID3D12SDKConfiguration1::CreateDeviceFactory`. It retains independent-device isolation, never changes the global SDK version, and does not fall back through ReShade's exported device-creation hook. Native D3D11 DLSS remains separate. The overlay no longer tells users to enable DLSS after successful evaluations.
+
+Missing package files and an unavailable independent-runtime loader produce distinct actionable errors. Allocation errors are preserved instead of being masked by another initialization attempt. This removes dependence on the system supplying the default factory; hardware, driver and Windows loader capabilities required by the rendering providers still apply.
+
+The fault fixture is compiled only into test executables and forces the reported `E_NOINTERFACE` while exercising the real Microsoft fallback and GPU resources. All 28 automated tests and the production NR/PreSR pipeline passed with this fallback. Affected-user gameplay acceptance remains pending.
+
 ## 0.4.46 - HDR colour preservation and independent ReShade guides
 
 Scene intermediates and final output now preserve extended colour instead of clipping it to Rec.709. Main HDR DLSS uses a linear BT.2020 boundary to prevent the native model from clipping negative channels, then restores extended Rec.709 for NR, guides and composition. The existing working buffer supplies conversion scratch space. PQ/scRGB and FG share output grading, and identity ReShade preserves HDR channels absent from its SDR reference. See [the HDR audit](HDR_COLOUR_0446.md) for measured evidence, differences from the local OptiScaler reference and compatibility limits. Affected-user visual comparison remains pending.

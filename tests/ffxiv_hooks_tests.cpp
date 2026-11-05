@@ -193,6 +193,15 @@ void live_model_and_coalescing() {
     f.tick();
     assert(f.config[0x55] == f.original_selector && !state().selector_owned);
     assert(f.model == DlssModelPreset::Automatic);
+    // Late interception must recover creation metadata even with quality
+    // controls off. NR/FG are independent of that checkbox.
+    const auto creates = f.creates;
+    const auto native_config = f.config;
+    request_feature_refresh();
+    f.tick();
+    assert(f.creates == creates + 1 && f.config == native_config);
+    f.tick();
+    assert(f.creates == creates + 1); // no repeated history resets
 }
 
 void native_drs_model_and_restore() {
