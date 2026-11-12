@@ -134,6 +134,19 @@ int main() {
     assert(dynamic.update(0, 144, 2, true, 6, 24001) == 2);
     assert(dynamic.update(16, 144, 6, false, 6, 24002) == 6);
     assert(dynamic.update(0, 144, 4, true, 6, 24003) == 4);
+    DynamicFactor xe;
+    assert(xe.update(12, 138, 6, false, 6, 0, true) == 6);
+    for (unsigned t = 12; t <= 492; t += 12)
+        assert(xe.update(12, 138, 6, true, 6, t, true) == 6);
+    assert(xe.update(12, 138, 6, true, 6, 516, true) == 2);
+    DynamicFactor capped;
+    capped.update(40, 120, 6, false, 5, 0);
+    for (unsigned t = 40; t <= 4000; t += 40)
+        assert(capped.update(1000. * 5 / 120, 120, 6, true, 5, t, true, true) == 5);
+    assert(capped.update(1000. * 5 / 120, 120, 6, true, 5, 4040, true, true) == 4);
+    for (unsigned t = 4080; t <= 4520; t += 40)
+        assert(capped.update(42, 120, 6, true, 5, t, true, true) == 4);
+    assert(capped.update(42, 120, 6, true, 5, 4560, true, true) == 5);
     DynamicFactor boundary;
     for (std::uint64_t now = 0; now < 20000; now += 16)
         assert(boundary.update(now % 32 ? 16 : 17, 120, 4, true, 2, now) == 2);

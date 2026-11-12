@@ -467,7 +467,7 @@ int wmain(int argc, wchar_t **argv) {
         const bool live =
             argc > 8 && (std::wstring_view(argv[8]) == L"live" || std::wstring_view(argv[8]) == L"--live");
         bool hidden = false, with_nr = false, full_nr = false, native_drs = false, settings_stress = false;
-        bool pipeline_lag = false, recovery_test = false;
+        bool pipeline_lag = false, recovery_test = false, memory_test = false;
         bool enabler = false;
         bool benchmark = false, record_timing = false, gpu_cadence_test=false;
         bool rest_test = false, preset_test=false, cold_nr=false, composition_test=false, composition_no_rest=false, extended_mfg=false, object_test=false, ui_coverage_test=false;
@@ -478,6 +478,7 @@ int wmain(int argc, wchar_t **argv) {
             cold_nr |= std::wstring_view(argv[index]) == L"--nr-cold-start";
             native_drs |= std::wstring_view(argv[index]) == L"--native-drs";
             settings_stress |= std::wstring_view(argv[index]) == L"--settings-stress";
+            memory_test |= std::wstring_view(argv[index]) == L"--memory-recovery";
             recovery_test |= std::wstring_view(argv[index]) == L"--recovery-test";
             pipeline_lag |= std::wstring_view(argv[index]) == L"--pipeline-lag";
             enabler |= std::wstring_view(argv[index]) == L"--enabler";
@@ -504,7 +505,7 @@ int wmain(int argc, wchar_t **argv) {
             std::cout << "Recording: " << xivrender::fg::diagnostics::path() << '\n';
         }
         with_nr |= full_nr;
-        require(!composition_test || ((enabler||_wtoi(argv[2])==1)&&!through_output&&!with_nr&&!live&&!benchmark),"Content fixture requires direct non-live Enabler or DLSS-G");
+        require(!composition_test || ((enabler||_wtoi(argv[2])==1||_wtoi(argv[2])==2)&&!through_output&&!with_nr&&!live&&!benchmark),"Content fixture requires a direct non-live Enabler, XeFG or DLSS-G presenter");
         require(!cold_nr || (with_nr && !live), "Cold NR startup requires --nr/--nr-full without live provider switching");
         require(!rest_test || through_output,
                 "REST test needs the real ReShade output and early phase observer");
@@ -578,7 +579,7 @@ int wmain(int argc, wchar_t **argv) {
         const bool live_scrgb =
             live && cfg.hdr.enabled && cfg.hdr.output == xivrender::HdrOutput::ScRgb16Float;
         if (hidden)
-            require(preset_test || cfg.fg.backend == xivrender::FrameGeneration::XeFG ||
+            require(preset_test || memory_test || cfg.fg.backend == xivrender::FrameGeneration::XeFG ||
                         cfg.fg.backend == xivrender::FrameGeneration::FsrFG,
                     "Hidden acceptance must start with XeFG or FSR FG");
         if (live && !hidden)
@@ -614,7 +615,11 @@ int wmain(int argc, wchar_t **argv) {
         desc.Windowed = TRUE;
         std::string error;
         {
-            xivrender::fg::Presenter output;
+            static std::uint64_t free_budget = 8ull << 30;
+            xivrender::fg::Presenter output(memory_test ? +[](IDXGIAdapter3 *, std::uint64_t &available) {
+                available = free_budget;
+                return true;
+            } : nullptr);
             ComPtr<IDXGISwapChain> host_chain;
             ComPtr<ID3D11Texture2D> host_buffer;
             ComPtr<ID3D11RenderTargetView> host_target;
@@ -635,6 +640,27 @@ int wmain(int argc, wchar_t **argv) {
                         "ReShade output changed the native D3D11 device");
             } else {
                 require(output.initialize(d.Get(), factory.Get(), window, desc, format, error), error);
+                if (memory_test) {
+                    const auto original = output.generation();
+                    auto wait_provider = [&](FrameGeneration provider, std::uint64_t generation) {
+                        const auto end = GetTickCount64() + 12000;
+                        while (output.generation() < generation && GetTickCount64() < end) {
+                            require(output.synchronize(error), error);
+                            Sleep(35);
+                        }
+                        require(output.generation() == generation && xivrender::fg::status().provider == provider,
+                                "Memory-pressure handoff failed: " + xivrender::fg::status().transition);
+                    };
+                    free_budget = 64ull << 20;
+                    wait_provider(FrameGeneration::Off, original + 1);
+                    free_budget = 300ull << 20;
+                    Sleep(1100);
+                    require(output.synchronize(error) && output.generation() == original + 1,
+                            "FG restarted with insufficient headroom");
+                    free_budget = 8ull << 30;
+                    wait_provider(cfg.fg.backend, original + 2);
+                    std::cout << "PASS: low VRAM released the SDK and restored the requested provider automatically\n";
+                }
                 if (recovery_test) {
                     const auto ordinary = output.generation();
                     require(xivrender::fg::status().provider == xivrender::FrameGeneration::Off, "Missing SDK did not fall back");

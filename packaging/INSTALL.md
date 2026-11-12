@@ -1,4 +1,4 @@
-# XIVRender 0.4.52
+# XIVRender 0.4.58
 
 XIVRender prefers the supplied `nvngx_dlss.dll` beside the addon for NVIDIA cached SR model requests. Keep that DLL in the game folder beside `ffxiv_dx11.exe`. The addon filters NVIDIA's public SR override setting queries inside the game process, while leaving saved NVIDIA profiles unchanged. Restart after installing; existing live DLSS handles are never migrated between model DLLs. A missing/unrecognized local DLL or late addon load is reported under Diagnostics and Copy rendering status.
 

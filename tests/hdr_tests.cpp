@@ -129,10 +129,22 @@ void preview_coverage(ID3D11Device *d, ID3D11DeviceContext *c) {
 } // namespace
 // Exercise the production capture -> SR boundary -> SDR compatibility image ->
 // final output. Extended Rec.709 needs negative components for wide-gamut colour.
+static double dice_reference(double nits, double peak) {
+    const auto pq = [](double n) {
+        const double p = std::pow(n / 10000., 2610./16384.);
+        return std::pow((3424./4096. + (2413./128.)*p)/(1 + (2392./128.)*p), 2523./32.);
+    };
+    if (nits <= .33*peak) return nits;
+    const auto start = pq(.33*peak), span = pq(peak) - start;
+    const auto mapped = start - span * std::expm1(-(pq(nits) - start)/span);
+    const auto p = std::pow(mapped, 32./2523.);
+    return 10000*std::pow((p-3424./4096.)/(2413./128.-(2392./128.)*p), 16384./2610.);
+}
+
 static void wide_gamut(ID3D11Device *d, ID3D11DeviceContext *c) {
     using namespace xivrender;
     hdr::shutdown();
-    Settings cfg;cfg.hdr.enabled=true;cfg.hdr.output=HdrOutput::ScRgb16Float;
+    Settings cfg;cfg.hdr.enabled=true;cfg.hdr.renodx_grade=false;cfg.hdr.output=HdrOutput::ScRgb16Float;
     hdr::configure(cfg,true);
     constexpr unsigned width=8;
     const std::array<std::array<float,4>,width> linear{{
@@ -208,6 +220,47 @@ static void wide_gamut(ID3D11Device *d, ID3D11DeviceContext *c) {
         }
     }
     }
+    // Sweep the overlay's peak setting on a fixed 2x scene highlight. Read
+    // the actual output formats, including PQ quantization and FP16 rounding.
+    cfg.hdr.saturation = 1;
+    cfg.hdr.vibrance = 0;
+    bool peak_response = true;
+    for (const float peak : {203.f, 400.f, 1000.f, 2000.f, 4000.f}) {
+        cfg.hdr.peak_nits = peak;
+        hdr::configure(cfg);
+        assert(hdr::present(c, sdr.Get(), float_rtv.Get(), width, 1, false));
+        assert(hdr::present(c, sdr.Get(), pq_rtv.Get(), width, 1, true));
+        const auto fp = read(d, c, fp16.Get(), 8);
+        const auto packed = read(d, c, pq.Get(), 4);
+        for (unsigned x : {2u, 3u}) {
+            std::uint16_t bits;
+            std::uint32_t pixel;
+            std::memcpy(&bits, fp.data() + x * 8, sizeof(bits));
+            std::memcpy(&pixel, packed.data() + x * 4, sizeof(pixel));
+            const double sc = half(bits) * 80;
+            const double pq_nits = decode_pq((pixel & 1023) / 1023.);
+            const double expected = x == 2 ? 50.75 : dice_reference(406, peak);
+            if (x == 3)
+                std::cout << "Peak " << peak << ": scRGB " << sc << ", PQ " << pq_nits << " nits\n";
+            peak_response &= std::abs(sc - expected) < 1 && std::abs(pq_nits - expected) < expected * .012;
+        }
+    }
+    if (!peak_response) throw std::runtime_error("Live peak response differs from calibrated highlight range");
+    cfg.hdr.renodx_grade = true;
+    cfg.hdr.peak_nits = 1000;
+    hdr::configure(cfg);
+    assert(hdr::present(c, sdr.Get(), float_rtv.Get(), width, 1, false));
+    auto graded = read(d,c,fp16.Get(),8);
+    for (unsigned x : {2u,3u}) {
+        double contrast=.18*std::pow(linear[x][0]/.18,1.1);
+        double t=std::clamp(std::log(contrast/.18)/std::log(1/.18),0.,1.);
+        t=t*t*t*(t*(t*6-15)+10);
+        const auto expected=dice_reference(203*std::lerp(contrast,.18*std::pow(contrast/.18,1.1),t),1000);
+        std::uint16_t sample;
+        std::memcpy(&sample,graded.data()+x*8,2);
+        if(std::abs(half(sample)*80-expected)>1)
+            throw std::runtime_error("RenoDX reference grade diffuse/highlight mismatch");
+    }
     hdr::shutdown();
     std::cout<<"PASS: signed scene colour, identity ReShade, real PQ10/scRGB16 textures and colour equivalence\n";
 }
@@ -244,13 +297,108 @@ static void scene_gamut(ID3D11Device *d, ID3D11DeviceContext *c) {
     }
     std::cout<<"PASS: three embedded post-tonemap/LUT shaders retain signed gamut and alpha\n";
 }
+// Native F8F57F0A is a texture sample followed by mov_sat. Run the original
+// draw and the production capture with no preceding stage 1 in the graph.
+void native_clamp_input(ID3D11Device *d, ID3D11DeviceContext *c) {
+    using namespace xivrender;
+    Settings cfg;
+    cfg.hdr.enabled = true;
+    hdr::configure(cfg, true);
+    constexpr char shader[] =
+        "Texture2D t:register(t0); SamplerState s:register(s0);"
+        "void VS(uint i:SV_VertexID,out float4 p:SV_Position,out float2 uv:TEXCOORD0){"
+        "p=float4(i==2?3:-1,i==1?3:-1,0,1);uv=.5;}"
+        "float4 PS(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{return saturate(t.Sample(s,uv));}";
+    ComPtr<ID3DBlob> code;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    check(D3DCompile(shader,sizeof(shader),nullptr,nullptr,nullptr,"VS","vs_5_0",0,0,&code,nullptr));
+    check(d->CreateVertexShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&vs));
+    code.Reset();
+    check(D3DCompile(shader,sizeof(shader),nullptr,nullptr,nullptr,"PS","ps_5_0",0,0,&code,nullptr));
+    check(d->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&ps));
+    hdr::scene::Tag(ps.Get(),0xf8f57f0a);
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter=D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
+    ComPtr<ID3D11SamplerState> sampler;
+    check(d->CreateSamplerState(&sd,&sampler));
+    auto target=image(d,640,360,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE);
+    ComPtr<ID3D11RenderTargetView> rtv;
+    check(d->CreateRenderTargetView(target.Get(),nullptr,&rtv));
+    for (bool recorded : {false,true}) {
+        for (bool floating : {true,false}) {
+            const std::array<std::uint16_t,4> bright{0x4000,0x4000,0x4000,0x3c00};
+            auto input=image(d,1,1,floating?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_R8G8B8A8_UNORM,
+                             D3D11_BIND_SHADER_RESOURCE,bright.data(),floating?8:4);
+            ComPtr<ID3D11ShaderResourceView> srv;
+            check(d->CreateShaderResourceView(input.Get(),nullptr,&srv));
+            c->ClearState();
+            c->VSSetShader(vs.Get(),nullptr,0);
+            c->PSSetShader(ps.Get(),nullptr,0);
+            c->PSSetSamplers(0,1,sampler.GetAddressOf());
+            c->PSSetShaderResources(0,1,srv.GetAddressOf());
+            c->OMSetRenderTargets(1,rtv.GetAddressOf(),nullptr);
+            D3D11_VIEWPORT vp{0,0,640,360,0,1};
+            c->RSSetViewports(1,&vp);
+            c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            const auto draw=[&]{c->Draw(3,0);};
+            draw();
+            hdr::scene::Graph graph;
+            hdr::scene::AfterDraw(c,draw,recorded?&graph:nullptr);
+            if (recorded) hdr::scene::Publish(graph);
+            c->ClearState();
+            const auto captured=hdr::scene::Find(target.Get());
+            assert(bool(captured)==floating);
+            if (captured) {
+                const auto bytes=read(d,c,captured->hdr.Get(),8);
+                std::uint16_t red;
+                std::memcpy(&red,bytes.data(),2);
+                assert(half(red)==2 && read(d,c,captured->reference.Get(),4)[0]==255);
+            }
+            hdr::finish_frame();
+        }
+    }
+    hdr::shutdown();
+}
 int main() {
     try {
         using namespace xivrender;
+        {
+            Settings manual;
+            manual.hdr.enabled = true;
+            manual.hdr.peak_nits = 1200;
+            auto automatic = manual;
+            automatic.hdr.automatic_display = true;
+            hdr::configure(automatic, true);
+            assert(!hdr::options().enabled);
+            hdr::set_display({true, true, 12, 655});
+            for (auto fg : {FrameGeneration::Off, FrameGeneration::FsrFG, FrameGeneration::DlssG, FrameGeneration::XeFG}) {
+                automatic.fg.enabled = fg != FrameGeneration::Off;
+                automatic.fg.backend = fg;
+                hdr::configure(automatic);
+                const auto selected = hdr::options();
+                assert(selected == hdr::display_settings(automatic));
+                assert(selected.enabled && selected.peak_nits == 655);
+                assert((selected.output == HdrOutput::ScRgb16Float) ==
+                    (fg == FrameGeneration::Off || fg == FrameGeneration::FsrFG));
+            }
+            automatic.fg.enabled = false;
+            hdr::configure(automatic);
+            hdr::set_display({true, true, 10, 150});
+            assert(hdr::options().output == HdrOutput::Pq10 && hdr::options().paper_white_nits == 150);
+            hdr::set_display({true, true, 10, NAN});
+            assert(hdr::options().peak_nits == 1200 && hdr::options().paper_white_nits == 203);
+            hdr::set_display({true, false, 8, 80});
+            assert(!hdr::options().enabled);
+            hdr::configure(manual);
+            assert(hdr::options() == manual.hdr);
+        }
         ComPtr<ID3D11Device> d;
         ComPtr<ID3D11DeviceContext> c;
         check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d,
                                 nullptr, &c));
+        native_clamp_input(d.Get(),c.Get());
         preview_coverage(d.Get(),c.Get());
         scene_gamut(d.Get(),c.Get());
         wide_gamut(d.Get(),c.Get());
@@ -277,11 +425,10 @@ int main() {
             auto bytes = read(d.Get(), c.Get(), output.Get(), 16);
             std::array<float, 12> samples{};
             std::memcpy(samples.data(), bytes.data(), bytes.size());
-            // Regression: peak-compressing after the gain would yield 542.86,
-            // rather than 354.55 nits for the first darkening case.
-            assert(std::abs(samples[0] - 354.54545f) < .01f);
-            assert(std::abs(samples[4] - 659.0909f) < .01f);
-            assert(std::abs(samples[8] - 1418.1818f) < .01f);
+            const auto mapped = dice_reference(1600, 1000);
+            assert(std::abs(samples[0] - mapped * .5) < .2);
+            assert(std::abs(samples[4] - (mapped - 50)) < .2);
+            assert(std::abs(samples[8] - mapped * 2) < .4);
         }
         Settings cfg;
         cfg.hdr.enabled = true;
@@ -367,8 +514,13 @@ int main() {
         answer = read(d.Get(), c.Get(), target.Get(), 16);
         std::memcpy(a.data(), answer.data(), 16);
         std::memcpy(b.data(), answer.data() + 7 * 16, 16);
-        const float gray_nits = std::pow((.5f + .055f) / 1.055f, 2.4f) * cfg.hdr.paper_white_nits;
+        const float gray_nits = std::pow(.5f, 2.2f) * cfg.hdr.paper_white_nits;
         assert(std::abs(a[0] - gray_nits / 80) < .001f && std::abs(b[0] - a[0]) < .000001f);
+        cfg.hdr.peak_nits = 4000;
+        hdr::configure(cfg);
+        assert(hdr::present(c.Get(), sdr.Get(), rtv.Get(), 8, 8, false));
+        assert(read(d.Get(), c.Get(), target.Get(), 16) == answer);
+        cfg.hdr.peak_nits = saved_peak;
         // Live controls must affect actual GPU output without startup/recreation.
         const float original_gray = a[0];
         cfg.hdr.paper_white_nits = 300;
@@ -415,6 +567,13 @@ int main() {
         assert(!hdr::prepare_dlss(other_context.Get(), native.Get(), 8, 8, 0, 0, 8, 8, wrong_device));
         assert(hdr::prepare_dlss(c.Get(), native.Get(), 8, 8, 0, 0, 8, 8, input));
         hdr::finish_frame();
+        // A valid SR output alone cannot prove the frame had native HDR highlights.
+        assert(hdr::prepare_dlss(c.Get(), native.Get(), 8, 8, 0, 0, 8, 8, input));
+        assert(hdr::encode_dlss(c.Get()));
+        c->CopyResource(input.output.Get(), input.color.Get());
+        assert(hdr::begin_nr(c.Get()) && hdr::finish_dlss(c.Get(), sdr.Get(), 8, 8, 0, 0));
+        assert(hdr::present(c.Get(), sdr.Get(), rtv.Get(), 8, 8, false));
+        assert(hdr::status().find("waiting for native scene highlights") != std::string::npos);
         // Old mask sizes are released, but deferred command-list owners must
         // remain valid even when their mask has not executed recently.
         auto retained_mask=std::make_shared<hdr::ui::Slot>();

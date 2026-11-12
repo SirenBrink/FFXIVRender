@@ -173,6 +173,16 @@ int main() {
         retry.delay(failed);
         assert(!retry.ready(failed + delay*1000 - 1) && retry.ready(failed + delay*1000));
     }
+    xivrender::fg::MemoryPressure pressure;
+    constexpr std::uint64_t mib = 1024 * 1024;
+    pressure.sample(100 * mib, 0);
+    assert(!pressure.paused);
+    pressure.sample(100 * mib, 0);
+    assert(pressure.paused);
+    for (unsigned i = 0; i < 4; ++i) pressure.sample(400 * mib, 0);
+    assert(pressure.paused);
+    for (unsigned i = 0; i < 3; ++i) pressure.sample(600 * mib, 0);
+    assert(!pressure.paused);
     xivrender::fg::OutputStall stall;
     for (unsigned i = 0; i < 500; ++i) assert(!stall.observe(10*i, true));
     assert(stall.observe(5000, true));

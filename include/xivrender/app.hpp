@@ -25,6 +25,8 @@ Status status_snapshot();
 void update_status(const Status &);
 Status modify_status(const std::function<void(Status &)> &);
 void log_message(const std::string &);
+bool save_full_slot(unsigned, const Settings &, std::string &);
+bool load_full_slot(unsigned, Settings &, std::string &);
 bool save_requested_settings(std::string &error);
 void request_rescan();
 bool save_nr_slot(unsigned, const NeuralRenderingSettings &, std::string &error);

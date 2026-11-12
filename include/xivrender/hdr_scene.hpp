@@ -78,12 +78,20 @@ struct Operation {
     enum class Kind { Invalidate, Draw, Copy } kind;
     ComPtr<ID3D11Resource> target, source;
     std::shared_ptr<Slot> image;
+    // Recorded GPU commands refer to these exact source textures until the list is discarded.
+    std::shared_ptr<Slot> input_storage;
 };
 struct Graph {
     std::unordered_map<ID3D11Resource *, Alias> aliases;
     std::vector<Operation> operations;
     std::vector<std::shared_ptr<ui::Slot>> masks;
 };
+struct WriterWatch {
+    ID3D11Resource *address = nullptr; // Comparison only. Watching never retains a texture.
+    const char *kind = nullptr;
+    UINT crc = 0;
+};
+inline constexpr GUID writerShaderTag{0x8ace8148, 0xea92, 0x41e6, {0xbe,0x54,0x1e,0x48,0x6b,0xf6,0x19,0x0a}};
 struct Data {
     std::mutex mutex;
     ComPtr<ID3D11Device> device;
@@ -93,7 +101,12 @@ struct Data {
 
     uint64_t pixel_shaders = 0, tagged_shaders = 0, draws = 0;
     uint64_t captures = 0, recorded_lists = 0, executed_lists = 0, deferred_draws = 0;
+    DXGI_FORMAT stage2_native_input = DXGI_FORMAT_UNKNOWN;
     std::string last_reject;
+    std::array<WriterWatch, 4> watched{};
+    unsigned next_watch = 0;
+    bool watching = false;
+    WriterWatch last_miss{};
     uint64_t requests = 0, available = 0, missing = 0;
     std::array<bool, 5> observed{};
     std::array<std::array<bool, 24>, 5> rejected{};
@@ -102,7 +115,15 @@ inline Data &State() {
     static auto *data = new Data;
     return *data;
 } // No COM destruction under loader lock.
+inline WriterWatch *Watched(Data &s, ID3D11Resource *target) {
+    if (s.watching && target)
+        for (auto &item : s.watched)
+            if (item.address == target)
+                return &item;
+    return nullptr;
+}
 inline void Tag(ID3D11PixelShader *shader, UINT crc) {
+    shader->SetPrivateData(writerShaderTag, sizeof(crc), &crc);
     auto stage = Stage(crc);
     {
         auto &s = State();
@@ -175,8 +196,18 @@ inline std::shared_ptr<Slot> Shadow(Data &s, ID3D11Resource *native, ID3D11Devic
         found->second.image->lastUse = GetTickCount64();
         return found->second.image;
     }
-    if (s.shadows.size() >= 16)
-        return {};
+    if (s.shadows.size() >= 16) {
+        auto oldest = s.shadows.end();
+        for (auto it = s.shadows.begin(); it != s.shadows.end(); ++it) {
+            const auto &candidate = it->second.image;
+            if (candidate.use_count() == 1 && (oldest == s.shadows.end() ||
+                candidate->lastUse < oldest->second.image->lastUse))
+                oldest = it;
+        }
+        if (oldest == s.shadows.end())
+            return {};
+        s.shadows.erase(oldest);
+    }
     auto slot = std::make_shared<Slot>();
     if (!Allocate(*slot, device, desc))
         return {};
@@ -242,6 +273,12 @@ template <class F> inline void AfterDraw(ID3D11DeviceContext *c, F &&draw, Graph
     UINT stage = 0, bytes = sizeof(stage);
     if (original)
         original->GetPrivateData(shaderTag, &bytes, &stage);
+    if (auto *watch = graph ? nullptr : Watched(s, native.Get())) {
+        *watch = {native.Get(), "draw"};
+        UINT size = sizeof(watch->crc);
+        if (original)
+            original->GetPrivateData(writerShaderTag, &size, &watch->crc);
+    }
     // Any unrecognised write breaks forwarding, but keeps the immutable scene
     // snapshot for the final SDR grade bridge (HUD is intentionally not replayed).
     if (!stage || stage > 5) {
@@ -370,25 +407,6 @@ template <class F> inline void AfterDraw(ID3D11DeviceContext *c, F &&draw, Graph
         reject(12, "input aliases target");
         return;
     }
-    auto upstream = Upstream(s, graph, inputResource.Get());
-    if (stage != 1 && !upstream) {
-        reject(13, "no captured upstream scene");
-        return;
-    }
-    if (stage == 1) {
-        ComPtr<ID3D11Texture2D> t;
-        if (FAILED(inputResource.As(&t))) {
-            reject(14, "root input is not a 2D texture");
-            return;
-        }
-        D3D11_TEXTURE2D_DESC d{};
-        t->GetDesc(&d);
-        if (Typed(d.Format) != DXGI_FORMAT_R16G16B16A16_FLOAT ||
-            inputDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || d.SampleDesc.Count != 1) {
-            reject(15, "root input is not FP16 colour");
-            return;
-        }
-    }
     ComPtr<ID3D11Device> d;
     c->GetDevice(&d);
     if (s.device.Get() != d.Get()) {
@@ -397,9 +415,34 @@ template <class F> inline void AfterDraw(ID3D11DeviceContext *c, F &&draw, Graph
         s.aliases.clear();
         s.latest.reset();
         s.shadows.clear();
-        upstream.reset();
-        if (stage != 1)
+    }
+    // Stage 1 owns its native lighting input. The verified stage 2 shader
+    // (F8F57F0A) is sample(t0) followed by mov_sat. On render paths without
+    // stage 1, retain that very sample before saturation when t0 has HDR range.
+    auto upstream = stage == 1 ? nullptr : Upstream(s, graph, inputResource.Get());
+    if (stage > 2 && !upstream) {
+        reject(13, "no captured upstream scene");
+        return;
+    }
+    if (!upstream) {
+        ComPtr<ID3D11Texture2D> t;
+        if (FAILED(inputResource.As(&t))) {
+            reject(14, "root input is not a 2D texture");
             return;
+        }
+        D3D11_TEXTURE2D_DESC inputTexture{};
+        t->GetDesc(&inputTexture);
+        const auto format = inputDesc.Format;
+        const bool extended = format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+            (stage == 2 && (format == DXGI_FORMAT_R11G11B10_FLOAT || format == DXGI_FORMAT_R32G32B32A32_FLOAT));
+        if (!extended || inputTexture.SampleDesc.Count != 1) {
+            if (!s.rejected[stage - 1][15]) {
+                const auto reason = "no HDR-range native input (SRV format " + std::to_string(unsigned(format)) + ")";
+                reject(15, reason.c_str());
+            }
+            return;
+        }
+        if (stage == 2) s.stage2_native_input = format;
     }
     auto &ps = s.shaders[stage - 1];
     if (!ps) {
@@ -450,7 +493,7 @@ template <class F> inline void AfterDraw(ID3D11DeviceContext *c, F &&draw, Graph
     if (graph) {
         graph->aliases[native.Get()] = {native, snapshot};
         graph->operations.push_back(
-            {Operation::Kind::Draw, native, stage == 1 ? ComPtr<ID3D11Resource>{} : inputResource, snapshot});
+            {Operation::Kind::Draw, native, upstream ? inputResource : ComPtr<ID3D11Resource>{}, snapshot, upstream});
     } else {
         s.aliases[native.Get()] = {native, snapshot};
         s.latest = snapshot;
@@ -459,13 +502,17 @@ template <class F> inline void AfterDraw(ID3D11DeviceContext *c, F &&draw, Graph
 }
 
 inline void Copy(ID3D11Resource *dest, ID3D11Resource *source, bool full,
-                 ID3D11DeviceContext *context = nullptr, Graph *graph = nullptr) {
+                 ID3D11DeviceContext *context = nullptr, Graph *graph = nullptr, const D3D11_BOX *box = nullptr) {
     if (!Requested() || !dest || !source || dest == source)
         return;
     auto &s = State();
     std::lock_guard lock(s.mutex);
     auto upstream = Upstream(s, graph, source);
-    if (!full || !upstream) {
+    if (auto *watch = graph ? nullptr : Watched(s, dest))
+        *watch = {dest, upstream ? "copy from captured scene" : "copy from untracked source"};
+    // Full-surface boxes and null boxes describe the same native 2D copy.
+    if (!full || !upstream || (box && (box->left || box->top || box->front || box->back != 1 ||
+        box->right != upstream->width || box->bottom != upstream->height))) {
         Invalidate(s, graph, dest);
         return;
     }
@@ -499,7 +546,7 @@ inline void Copy(ID3D11Resource *dest, ID3D11Resource *source, bool full,
     snapshot->viewport = upstream->viewport;
     if (graph) {
         graph->aliases[dest] = {dest, snapshot};
-        graph->operations.push_back({Operation::Kind::Copy, dest, source, snapshot});
+        graph->operations.push_back({Operation::Kind::Copy, dest, source, snapshot, upstream});
     } else
         s.aliases[dest] = {dest, snapshot};
 }
@@ -509,9 +556,16 @@ inline std::shared_ptr<Slot> Find(ID3D11Resource *native) {
     ++s.requests;
     const auto it = s.aliases.find(native);
     if (it == s.aliases.end()) {
+        auto *watch = Watched(s, native);
+        s.last_miss = watch ? *watch : WriterWatch{native};
+        if (!watch && native) {
+            s.watching = true;
+            s.watched[s.next_watch++ % s.watched.size()] = {native};
+        }
         ++s.missing;
         return nullptr;
     }
+    s.last_miss = {};
     ++s.available;
     return it->second.image;
 }
@@ -522,6 +576,12 @@ inline std::string Summary() {
     for (unsigned i = 0; i < s.observed.size(); ++i)
         if (s.observed[i])
             stages += std::to_string(i + 1);
+    std::ostringstream writer;
+    if (s.last_miss.address) {
+        writer << "; last unmatched input writer=" << (s.last_miss.kind ? s.last_miss.kind : "unobserved");
+        if (s.last_miss.crc)
+            writer << " PS 0x" << std::hex << s.last_miss.crc;
+    }
     return "stages=" + (stages.empty() ? std::string("none") : stages) +
            ", pixel shaders=" + std::to_string(s.pixel_shaders) +
            ", matched shaders=" + std::to_string(s.tagged_shaders) +
@@ -529,7 +589,8 @@ inline std::string Summary() {
            ", deferred draws=" + std::to_string(s.deferred_draws) +
            ", recorded/executed=" + std::to_string(s.recorded_lists) + "/" +
            std::to_string(s.executed_lists) + ", captures=" + std::to_string(s.captures) +
-           ", DLSS matches=" + std::to_string(s.available) + ", missing=" + std::to_string(s.missing) +
+           (s.stage2_native_input == DXGI_FORMAT_UNKNOWN ? "" : ", native stage 2 input format=" + std::to_string(unsigned(s.stage2_native_input))) +
+           ", DLSS matches=" + std::to_string(s.available) + ", missing=" + std::to_string(s.missing) + writer.str() +
            (s.captures == 0 && !s.last_reject.empty() ? "; last rejection=" + s.last_reject : std::string());
 }
 inline void EndFrame() {
@@ -539,6 +600,7 @@ inline void EndFrame() {
     s.latest.reset();
     // Snapshots are ordered on the same immediate context. Idle sizes left
     // behind by quality/window changes do not need to occupy VRAM forever.
+    for (auto &item : s.watched) { item.kind = nullptr; item.crc = 0; }
     const auto now = GetTickCount64();
     std::erase_if(s.shadows, [&](const auto &entry) {
         const auto &slot = entry.second.image;
@@ -551,6 +613,9 @@ inline void Reset() {
     s.aliases.clear();
     s.latest.reset();
     s.shadows.clear();
+    s.watched = {};
+    s.watching = false;
+    s.last_miss = {};
     s.shaders = {};
     s.device.Reset();
 }

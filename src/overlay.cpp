@@ -18,7 +18,7 @@
 
 #include <algorithm>
 #include <string>
-#include <unordered_map>
+#include <vector>
 
 namespace xivrender {
 namespace {
@@ -33,27 +33,8 @@ void tooltip(const char *text) {
     }
 }
 
-// Draft values stay local to the overlay until editing ends. Native model
-// recreation must never chase every mouse movement while a slider is held.
 bool nr_slider(const char *label, float &value, float low, float high, const char *format = "%.2f") {
-    struct Draft {
-        float value = 0;
-        bool active = false;
-    };
-    static std::unordered_map<ImGuiID, Draft> drafts;
-    auto &draft = drafts[ImGui::GetID(label)];
-    if (!draft.active)
-        draft.value = value;
-    const bool edited =
-        ImGui::SliderFloat(label, &draft.value, low, high, format, ImGuiSliderFlags_AlwaysClamp);
-    const bool active = ImGui::IsItemActive();
-    const bool commit = ImGui::IsItemDeactivatedAfterEdit() || (edited && !active);
-    draft.active = active;
-    if (commit && value != draft.value) {
-        value = draft.value;
-        return true;
-    }
-    return false;
+    return ImGui::SliderFloat(label, &value, low, high, format, ImGuiSliderFlags_AlwaysClamp);
 }
 bool nr_profile(NrPassProfile &p) {
     bool changed = false;
@@ -79,6 +60,43 @@ bool nr_profile(NrPassProfile &p) {
             "and is unverified. Use Appearance profile for style selection.");
     return changed;
 }
+bool nr_shortcut(Settings &s) {
+    if (!ImGui::TreeNode("NR toggle shortcut"))
+        return false;
+    struct Key { unsigned code; std::string name; };
+    static const std::vector<Key> keys = [] {
+        std::vector<Key> list{{0, "Unbound"}};
+        for (unsigned i = 0; i < 24; ++i)
+            list.push_back({VK_F1 + i, "F" + std::to_string(i + 1)});
+        for (unsigned c = 'A'; c <= 'Z'; ++c) list.push_back({c, std::string(1, char(c))});
+        for (unsigned c = '0'; c <= '9'; ++c) list.push_back({c, std::string(1, char(c))});
+        for (unsigned i = 0; i < 10; ++i) list.push_back({VK_NUMPAD0 + i, "Numpad " + std::to_string(i)});
+        list.insert(list.end(), {{VK_INSERT, "Insert"}, {VK_DELETE, "Delete"}, {VK_HOME, "Home"},
+                                 {VK_END, "End"}, {VK_PRIOR, "Page Up"}, {VK_NEXT, "Page Down"},
+                                 {VK_PAUSE, "Pause"}, {VK_SCROLL, "Scroll Lock"}});
+        return list;
+    }();
+    bool changed = false;
+    const auto it = std::find_if(keys.begin(), keys.end(), [&](const Key &k) { return k.code == s.nr_toggle_key; });
+    if (ImGui::BeginCombo("Toggle key", it == keys.end() ? "Custom" : it->name.c_str())) {
+        for (const auto &key : keys)
+            if (ImGui::Selectable(key.name.c_str(), key.code == s.nr_toggle_key)) {
+                s.nr_toggle_key = key.code;
+                changed = true;
+            }
+        ImGui::EndCombo();
+    }
+    ImGui::BeginDisabled(!s.nr_toggle_key);
+    changed |= ImGui::CheckboxFlags("Ctrl", &s.nr_toggle_modifiers, 1u);
+    ImGui::SameLine();
+    changed |= ImGui::CheckboxFlags("Shift", &s.nr_toggle_modifiers, 2u);
+    ImGui::SameLine();
+    changed |= ImGui::CheckboxFlags("Alt", &s.nr_toggle_modifiers, 4u);
+    ImGui::EndDisabled();
+    ImGui::TreePop();
+    return changed;
+}
+
 bool nr_controls(NeuralRenderingSettings &s) {
     bool changed = false;
     float passes = float(s.passes);
@@ -170,7 +188,7 @@ bool nr_controls(NeuralRenderingSettings &s) {
     tooltip("1 computes every frame. 2 to 4 set the maximum refresh interval. On the verified 310.9.16 runtime, each pass recomputes while coarse features are changing.");
     changed |= ImGui::Checkbox("Reuse first NR pass only",&s.first_pass_reuse_only);
     ImGui::TextWrapped(
-        "Pass and model-grid changes apply after editing ends. Save settings to retain all NR choices.");
+        "Tuning applies while dragging. Changing the pass count or model dimensions reloads NR after the value settles.");
     return changed;
 }
 
@@ -186,16 +204,22 @@ bool hdr_controls(Settings &s) {
     }
     tooltip("Uses the game's original extended scene lighting through RenoDX FFXIV shaders. Saves an "
             "SDR-compatible layer for existing ReShade effects. Enable Windows HDR before launching.");
-    const char *formats[]{"HDR10 / 10-bit PQ", "16-bit floating point / scRGB"};
-    int output = s.hdr.output == HdrOutput::ScRgb16Float ? 1 : 0;
-    if (ImGui::Combo("HDR output", &output, formats, IM_ARRAYSIZE(formats))) {
-        s.hdr.output = output ? HdrOutput::ScRgb16Float : HdrOutput::Pq10;
-        changed = true;
+    changed |= ImGui::Checkbox("Use display HDR format and peak brightness", &s.hdr.automatic_display);
+    tooltip("Follows the monitor containing the game window. Links above 10 bpc use 16-bit scRGB when the frame generation provider supports it. Turn off to restore manual settings.");
+    if (s.hdr.automatic_display) {
+        ImGui::TextWrapped("%s", hdr::display_status().c_str());
+    } else {
+        const char *formats[]{"HDR10 / 10-bit PQ", "16-bit floating point / scRGB"};
+        int output = s.hdr.output == HdrOutput::ScRgb16Float ? 1 : 0;
+        if (ImGui::Combo("HDR output", &output, formats, IM_ARRAYSIZE(formats))) {
+            s.hdr.output = output ? HdrOutput::ScRgb16Float : HdrOutput::Pq10;
+            changed = true;
+        }
+        tooltip("Applies at the next presentation boundary. 16-bit scRGB supports ordinary presentation and FSR FG. DLSS-G and "
+                "XeFG integrations require 10-bit HDR10/PQ, while scene processing can remain FP16.");
     }
-    tooltip("Applies at the next presentation boundary. 16-bit scRGB supports ordinary presentation and FSR FG. DLSS-G and "
-            "XeFG integrations require 10-bit HDR10/PQ, while scene processing can remain FP16.");
     ImGui::TextWrapped("%s", hdr::status().c_str());
-    if (s.hdr.enabled != hdr::active()) {
+    if (hdr::display_settings(s).enabled != hdr::active()) {
         ImGui::TextWrapped("Output change is pending. If it cannot be applied, the previous output is retained; check the presentation status.");
     }
     const auto slider = [&](const char *label, float &v, float low, float high, float fallback,
@@ -203,7 +227,9 @@ bool hdr_controls(Settings &s) {
         ImGui::PushID(label);
         bool edit = ImGui::SliderFloat(label, &v, low, high, format, ImGuiSliderFlags_AlwaysClamp);
         if (&v == &s.hdr.peak_nits)
-            tooltip("Limits scene highlights above paper white. Compare a bright light or reflection while dragging.");
+            tooltip("Sets the output range for scene highlights above paper white. Compare a bright light or reflection while dragging. Use Paper white for HUD brightness.");
+        if (&v == &s.hdr.paper_white_nits)
+            tooltip("Sets diffuse white and HUD brightness. The default is 203 nits. Leave room above it for bright scene highlights.");
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset")) {
             v = fallback;
@@ -212,14 +238,16 @@ bool hdr_controls(Settings &s) {
         ImGui::PopID();
         return edit;
     };
-    changed |= slider("Peak brightness", s.hdr.peak_nits, std::max(203.f, s.hdr.paper_white_nits), 4000, 1000,
-                      "%.0f nits");
+    if (!s.hdr.automatic_display)
+        changed |= slider("Peak brightness", s.hdr.peak_nits, std::max(203.f, s.hdr.paper_white_nits), 4000, 1000,
+                          "%.0f nits");
     changed |= slider("Paper white", s.hdr.paper_white_nits, 48, std::min(1000.f, s.hdr.peak_nits), 203,
                       "%.0f nits");
     changed |= slider("Black level", s.hdr.black_nits, 0, 1, 0, "%.3f nits");
     changed |= slider("HDR saturation", s.hdr.saturation, 0, 2, 1, "%.2f");
     changed |= slider("HDR vibrance", s.hdr.vibrance, -1, 1, 0, "%.2f");
     changed |= slider("HDR contrast", s.hdr.contrast, .5f, 1.5f, 1, "%.2f");
+    changed |= ImGui::Checkbox("RenoDX FFXIV scene grade", &s.hdr.renodx_grade);
     changed |= ImGui::Checkbox("Preserve HDR highlights through ReShade", &s.hdr.preserve_reshade_highlights);
     tooltip("ReShade effects receive bounded SDR. Their measured colour edits are carried onto retained HDR "
             "scene highlights.");
@@ -250,7 +278,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     static std::string save_message;
     bool changed = false;
 
-    ImGui::TextUnformatted("XIVRender 0.4.52");
+    ImGui::TextUnformatted("XIVRender 0.4.58");
     if (!status.evaluations)
         ImGui::TextWrapped("Enable DLSS in FFXIV's graphics settings to use these controls.");
     ImGui::TextWrapped("%s", rendering_status::dlss(status, GetTickCount64()).c_str());
@@ -445,6 +473,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     ImGui::BeginDisabled(status.conflict);
     changed |= ImGui::Checkbox("Enable Neural Rendering", &settings.nr.enabled);
     tooltip("Runs NR over the game scene after native DLSS, before HUD and ReShade effects.");
+    changed |= nr_shortcut(settings);
     changed |= ImGui::Checkbox("PreSR: generate NR before DLSS, apply after", &settings.nr.generate_before_sr_apply_after);
     tooltip("Processes a private copy at the native input resolution. Transfers the current-frame NR edit onto clean DLSS detail with matched jitter, preserving HDR and alpha. Model resolution is relative to input size in this mode.");
     changed |= nr_slider("Temporal residual history",settings.nr.residual_history,0,.95f);
@@ -466,8 +495,8 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     changed |= ImGui::Checkbox("Pause NR while game is unfocused", &settings.nr.pause_on_focus_loss);
     ImGui::TextWrapped("%s", rendering_status::nr(nr_status, settings.nr.enabled).c_str());
     if (!nr_status.active_runtime.empty())
-        ImGui::Text("Loaded NR: %s | Model: %u x %u", nr_status.active_runtime.c_str(), nr_status.width,
-                    nr_status.height);
+        ImGui::Text("Loaded NR: %s | Model: %u x %u | Passes: %u", nr_status.active_runtime.c_str(), nr_status.width,
+                    nr_status.height, nr_status.passes);
     if(nr_status.presr_storage_bytes) ImGui::Text("PreSR private images: %.1f MiB",double(nr_status.presr_storage_bytes)/(1024*1024));
     if (nr_status.failed && ImGui::Button("Retry NR"))
         native_nr::retry();
@@ -505,6 +534,26 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     ImGui::EndDisabled();
 
     changed |= hdr_controls(settings);
+    if (ImGui::TreeNode("Whole-settings profiles")) {
+        static int slot = 0;
+        const char *slots[]{"Profile 1", "Profile 2", "Profile 3", "Profile 4",
+                            "Profile 5", "Profile 6", "Profile 7", "Profile 8"};
+        ImGui::Combo("Slot", &slot, slots, IM_ARRAYSIZE(slots));
+        if (ImGui::Button("Save profile")) {
+            std::string error;
+            save_message = save_full_slot(unsigned(slot + 1), settings, error) ? "Settings profile saved." : error;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Load profile")) {
+            std::string error;
+            if (load_full_slot(unsigned(slot + 1), settings, error))
+                changed = true;
+            else
+                save_message = error;
+        }
+        tooltip("Applies every XIVRender setting, including the NR shortcut. Save settings to use this profile at startup.");
+        ImGui::TreePop();
+    }
     if (changed) {
         request_settings(settings);
         save_message = "Changes requested. Save settings to keep them.";
@@ -571,9 +620,9 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
             ImGui::TextWrapped("%s", status.signatures.c_str());
     }
     if (ImGui::Button("Copy rendering status")) {
-        const auto details = std::string("XIVRender 0.4.52\n") +
+        const auto details = std::string("XIVRender 0.4.58\n") +
             rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message, GetTickCount64()) +
-            "\nRuntime policy: " + local_dlss::status();
+            "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status();
         ImGui::SetClipboardText(details.c_str());
     }
     tooltip("Copy the current rendering state and startup blocker, even when logging is disabled.");

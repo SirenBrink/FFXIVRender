@@ -139,16 +139,22 @@ struct Shared {
     ComPtr<ID3D12Resource> image12;
 };
 constexpr char shader[] = XIVRENDER_HDR_COMPOSITION_HLSL XIVRENDER_HDR_OUTPUT_HLSL R"(
-cbuffer Constants:register(b0){uint2 OutputSize;uint2 RenderSize;uint2 DepthOrigin;uint2 MotionOrigin;uint2 MotionSize;uint2 ColorOrigin;float2 MotionScale;float2 Jitter;float2 PrevJitter;uint MotionJittered;uint Mode;uint LinearInput;uint OutputMode;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint HasEffects;uint PreserveEffects;};
+cbuffer Constants:register(b0){uint2 OutputSize;uint2 RenderSize;uint2 DepthOrigin;uint2 MotionOrigin;uint2 MotionSize;uint2 ColorOrigin;float2 MotionScale;float2 Jitter;float2 PrevJitter;uint MotionJittered;uint Mode;uint LinearInput;uint OutputMode;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint HasEffects;uint PreserveEffects;uint Grade;};
 Texture2D<float4> Colour:register(t0);Texture2D<float> Depth:register(t1);Texture2D<float2> Motion:register(t2);Texture2D<float4> Before:register(t3);Texture2D<float4> After:register(t4);
 RWTexture2D<float> OutDepth:register(u0);RWTexture2D<float2> OutMotion:register(u1);RWTexture2D<float4> Hudless:register(u2);RWTexture2D<float4> Final:register(u3);RWTexture2D<float> UICoverage:register(u4);
-float3 decode(float3 x){x=max(x,0);return float3(x.r<=.04045?x.r/12.92:pow((x.r+.055)/1.055,2.4),x.g<=.04045?x.g/12.92:pow((x.g+.055)/1.055,2.4),x.b<=.04045?x.b/12.92:pow((x.b+.055)/1.055,2.4));}
+float3 decode(float3 x){if(OutputMode)return sign(x)*pow(abs(x),2.2);x=max(x,0);return float3(x.r<=.04045?x.r/12.92:pow((x.r+.055)/1.055,2.4),x.g<=.04045?x.g/12.92:pow((x.g+.055)/1.055,2.4),x.b<=.04045?x.b/12.92:pow((x.b+.055)/1.055,2.4));}
 float3 encode(float3 x){x=max(x,0);return float3(x.r<=.0031308?12.92*x.r:1.055*pow(x.r,1/2.4)-.055,x.g<=.0031308?12.92*x.g:1.055*pow(x.g,1/2.4)-.055,x.b<=.0031308?12.92*x.b:1.055*pow(x.b,1/2.4)-.055);}
 [numthreads(8,8,1)]void Main(uint3 p:SV_DispatchThreadID){
  if(Mode==0){if(any(p.xy>=RenderSize))return;float d=Depth.Load(int3(DepthOrigin+p.xy,0));float2 uv=(p.xy+.5)/RenderSize;uint2 mp=min(uint2(uv*MotionSize),MotionSize-1);float2 mv=Motion.Load(int3(MotionOrigin+mp,0))*MotionScale*RenderSize/OutputSize;if(MotionJittered)mv-=PrevJitter-Jitter;OutDepth[p.xy]=isfinite(d)?d:0;OutMotion[p.xy]=all(isfinite(mv))?mv:0;return;}
- if(any(p.xy>=OutputSize))return;if(Mode==3||Mode==4){float transmittance=saturate(Depth.Load(int3(p.xy,0)));UICoverage[p.xy]=Mode==4?1-transmittance:transmittance;if(transmittance>=1)Hudless[p.xy]=Colour.Load(int3(p.xy,0));return;}if(Mode==2){Final[p.xy]=After.Load(int3(p.xy,0));return;}float4 sample=Colour.Load(int3(ColorOrigin+p.xy,0));float3 rgb=LinearInput?sample.rgb:decode(sample.rgb);
+ if(any(p.xy>=OutputSize))return;if(Mode>=3){
+   float transmittance=saturate(Depth.Load(int3(p.xy,0)));
+   if(Mode<=4)UICoverage[p.xy]=Mode==4?1-transmittance:transmittance;
+   if(Mode==6 && any(abs(Before.Load(int3(p.xy,0)).rgb-After.Load(int3(p.xy,0)).rgb)>1.0/255))return;
+   if(transmittance>=1)Hudless[p.xy]=Colour.Load(int3(p.xy,0));
+   return;
+ }if(Mode==2){Final[p.xy]=After.Load(int3(p.xy,0));return;}float4 sample=Colour.Load(int3(ColorOrigin+p.xy,0));float3 rgb=LinearInput?sample.rgb:decode(sample.rgb);
  float3 gain=1,b=0,a=0;if(HasEffects){b=decode(saturate(Before.Load(int3(p.xy,0)).rgb));a=decode(saturate(After.Load(int3(p.xy,0)).rgb));gain=b>1e-5?clamp(a/max(b,1e-5),0,8):0;}
- if(OutputMode){rgb=hdr_compose(a,rgb,b,1,b,HasEffects&&PreserveEffects,Paper,Peak);rgb=hdr_output(rgb,Paper,Peak,Contrast,Saturation,Vibrance,Black,OutputMode==1);
+ if(OutputMode){rgb=hdr_compose(a,rgb,b,1,b,HasEffects&&PreserveEffects,Paper,Peak,Grade);rgb=hdr_output(rgb,Paper,Peak,Contrast,Saturation,Vibrance,Black,OutputMode==1);
  }else rgb=saturate(encode(rgb*gain));Hudless[p.xy]=float4(rgb,1);
 })";
 struct Constants {
@@ -156,7 +162,7 @@ struct Constants {
     float motion_scale[2], jitter[2], previous_jitter[2];
     unsigned motion_jittered, mode, linear_input, output_mode;
     float paper, peak, contrast, saturation, vibrance, black;
-    unsigned has_effects, preserve_effects, padding[2];
+    unsigned has_effects, preserve_effects, grade, padding;
 };
 static_assert(sizeof(Constants) % 16 == 0);
 DXGI_FORMAT typed(DXGI_FORMAT f) {
@@ -222,7 +228,9 @@ struct Presenter::Impl final : Global::Sink {
     HANDLE event = nullptr;
     std::uint64_t serial = 0, submitted = 0;
     bool source_retired = false;
+    ComPtr<ID3D11ShaderResourceView> xe_final_sdr;
     OutputStall stall;
+    std::uint64_t last_display_count = 0;
     bool recovery_requested = false;
     bool valid = false, reset = true, have_before = false, dead = false, colour_ready = false,
          retirement_unknown = false;
@@ -417,6 +425,7 @@ struct Presenter::Impl final : Global::Sink {
             return false;
         final = {};
         inputs = {};
+        xe_final_sdr.Reset();
         pending_input = 0;
         scene.Reset();
         before.Reset();
@@ -485,7 +494,7 @@ struct Presenter::Impl final : Global::Sink {
         ID3D11UnorderedAccessView *uavs[]{retirement_unknown ? nullptr : input.depth.uav.Get(),
                                           retirement_unknown ? nullptr : input.motion.uav.Get(),
                                           retirement_unknown ? nullptr : input.hudless.uav.Get(),
-                                          mode==3 || mode==4 ? nullptr : final.uav.Get(),
+                                          mode>=3 ? nullptr : final.uav.Get(),
                                           mode==3 || mode==4 ? input.ui_coverage.uav.Get() : nullptr};
         context11->CSSetShader(compute.Get(), nullptr, 0);
         context11->CSSetConstantBuffers(0, 1, &cb);
@@ -549,7 +558,7 @@ struct Presenter::Impl final : Global::Sink {
             input_reason("FG inputs quarantined after SDK retirement failure");
             return;
         }
-        if (!requested()) {
+        if (provider == FrameGeneration::Off || !requested()) {
             input_reason("FG input paused");
             auto &g = global();
             std::lock_guard lock(g.mutex);
@@ -701,7 +710,7 @@ struct Presenter::Impl final : Global::Sink {
         guide_mode_known = true;
     }
     void effects(ID3D11Texture2D *t) override {
-        if (!requested())
+        if (provider == FrameGeneration::Off || !requested())
             return;
         std::string error;
         have_before = t && private_copy(t, before, width, height, 0, 0, error);
@@ -723,6 +732,7 @@ struct Presenter::Impl final : Global::Sink {
     }
     bool prepare_colour(ID3D11Texture2D *sdr, std::string &error) {
         colour_route = 0;
+        xe_final_sdr.Reset();
         if (!sdr) {
             error = "Missing SDR presentation image";
             return false;
@@ -740,10 +750,10 @@ struct Presenter::Impl final : Global::Sink {
         }
         values.output[0] = width;
         values.output[1] = height;
-        settings.hdr = committed_output_settings(settings.hdr, format);
+        settings.hdr = committed_output_settings(hdr::display_settings(settings), format);
         if (valid) {
             const bool isolated = have_rest;
-            if (isolated && settings.hdr.enabled && !retirement_unknown && ((provider == FrameGeneration::FsrFG && creation.fsr_mfg) || provider == FrameGeneration::DlssG)) {
+            if (isolated && settings.hdr.enabled && !retirement_unknown && ((provider == FrameGeneration::FsrFG && creation.fsr_mfg) || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
                 // Colour-difference HUD detection treats mismatched scene
                 // grading as UI and replaces generated motion with the real
                 // frame. Use exactly the real frame's HDR reconstruction,
@@ -762,6 +772,7 @@ struct Presenter::Impl final : Global::Sink {
                 auto effect_after = isolated ? view(rest_scene.Get()) : a;
                 const auto &h = settings.hdr;
                 values.output_mode = !h.enabled ? 0u : format == DXGI_FORMAT_R10G10B10A2_UNORM ? 1u : 2u;
+                values.grade = h.renodx_grade;
                 values.paper = h.paper_white_nits;
                 values.peak = h.peak_nits;
                 values.contrast = h.contrast;
@@ -778,6 +789,7 @@ struct Presenter::Impl final : Global::Sink {
         }
         if (!settings.hdr.enabled)
             dispatch(2, nullptr, nullptr, nullptr, nullptr, a.Get());
+        if (provider == FrameGeneration::XeFG && valid && have_rest) xe_final_sdr = a;
         colour_ready = true;
         return true;
     }
@@ -800,7 +812,7 @@ struct Presenter::Impl final : Global::Sink {
             settings = g.settings;
             simulation = g.simulation;
         }
-        settings.hdr = committed_output_settings(settings.hdr, format);
+        settings.hdr = committed_output_settings(hdr::display_settings(settings), format);
         const bool quarantined = retirement_unknown;
         bool enabled = !quarantined && cfg.enabled && cfg.backend == provider &&
                        provider != FrameGeneration::Off && valid && packet.valid &&
@@ -844,6 +856,7 @@ struct Presenter::Impl final : Global::Sink {
                                  : format == DXGI_FORMAT_R10G10B10A2_UNORM ? 1u
                                                                            : 2u;
             const auto &h = settings.hdr;
+            values.grade = h.renodx_grade;
             values.paper = h.paper_white_nits;
             values.peak = h.peak_nits;
             values.contrast = h.contrast;
@@ -855,22 +868,34 @@ struct Presenter::Impl final : Global::Sink {
         }
         packet.ui_coverage = nullptr;
         if (colour_ready && valid && !retirement_unknown &&
-            ((settings.hdr.enabled && provider == FrameGeneration::FsrFG && creation.fsr_mfg) || provider == FrameGeneration::DlssG)) {
+            ((settings.hdr.enabled && provider == FrameGeneration::FsrFG && creation.fsr_mfg) || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
             // Even with REST, late scene effects or reconstruction rounding
             // can differ from the finished frame. Enabler's colour-difference
             // UI extraction then leaves real-frame fragments on moving objects.
             // Exact native UI coverage proves which pixels are pure world:
             // match those only, retaining clean reconstruction under any UI.
             if (auto mask = hdr::ui::Mask(device11.Get(), width, height)) {
-                auto &coverage=inputs[pending_input].ui_coverage;
-                if(!coverage.image11 && !shared(coverage,width,height,DXGI_FORMAT_R8_UNORM,error)){
-                    report_failure(error);return E_FAIL;
+                if (provider == FrameGeneration::XeFG) {
+                    // XeFG extracts HUD from the final/HUDless pair. Match pure world
+                    // pixels exactly, preserving the REST scene underneath partial UI.
+                    // Nameplates or third-party UI may bypass the native mask.
+                    // An SDR difference at REST's boundary protects those pixels too.
+                    auto rest = xe_final_sdr ? view(rest_scene.Get()) : nullptr;
+                    dispatch(rest ? 6u : 5u, final.srv.Get(), mask.Get(), nullptr,
+                             rest.Get(), xe_final_sdr.Get());
+                } else {
+                    auto &coverage = inputs[pending_input].ui_coverage;
+                    if (!coverage.image11 && !shared(coverage, width, height, DXGI_FORMAT_R8_UNORM, error)) {
+                        report_failure(error);
+                        return E_FAIL;
+                    }
+                    dispatch(provider == FrameGeneration::DlssG ? 4u : 3u, final.srv.Get(), mask.Get(), nullptr);
+                    packet.ui_coverage = coverage.image12.Get();
                 }
-                dispatch(provider == FrameGeneration::DlssG ? 4u : 3u, final.srv.Get(), mask.Get(), nullptr);
-                packet.ui_coverage=coverage.image12.Get();
                 colour_route = have_rest ? 4 : 3;
             }
         }
+        xe_final_sdr.Reset();
         if (valid && provider == FrameGeneration::FsrFG && creation.fsr_mfg && colour_route != logged_colour_route) {
             diagnostics::event("enabler.colour_route", packet.frame, colour_route, settings.hdr.enabled ? 1 : 0,
                                have_rest ? 1 : 0);
@@ -917,7 +942,9 @@ struct Presenter::Impl final : Global::Sink {
         const auto factor = backend->maximum() <= 1 ? 1u
                             : packet.dynamic ? backend->maximum()
                                              : dynamic.update(packet.milliseconds, packet.target_fps,
-                                                              backend->maximum(), cfg.dynamic, cfg.factor, GetTickCount64());
+                                                              backend->maximum(), cfg.dynamic, cfg.factor, GetTickCount64(),
+                                                              provider == FrameGeneration::XeFG,
+                                                              cfg.max_output_fps > 0 && cfg.max_output_fps < cfg.target_fps + 1);
         const bool attempted_interpolation = enabled;
         if (!quarantined && !backend->prepare(slot.commands.Get(), packet, factor, enabled, error)) {
             backend->stop();
@@ -1086,11 +1113,14 @@ struct Presenter::Impl final : Global::Sink {
             inputs[input_index].done = done;
             inputs[input_index].in_present = false;
         }
+        const auto displayed = backend->displayed();
+        const bool output_advanced = displayed != last_display_count;
+        last_display_count = displayed;
         if (stall.observe(GetTickCount64(), focused && result == S_OK && inputs_retired &&
-                          attempted_interpolation && (!enabled || backend->last_presented() == 0 ||
+                          attempted_interpolation && (!enabled || !output_advanced || backend->last_presented() == 0 ||
                           (!cfg.dynamic && backend->last_presented() == 1 && !backend->asynchronous_presentation()))))
             recovery_requested = true;
-        else if (enabled && backend->last_presented() > 1)
+        else if (enabled && output_advanced && backend->last_presented() > 1)
             recovery_requested = false;
         if (FAILED(result) || !enabled) {
             // A newer capture may already be ready. Preserve it and request a
@@ -1389,7 +1419,17 @@ bool retire_native_source(const void *source, std::string &error) {
     std::lock_guard engine(g.engine_mutex);
     return !g.sink || g.sink->retire_source(source, error);
 }
-Presenter::Presenter() : presentation_mutex_(global().presentation_mutex) {}
+namespace {
+bool query_local_budget(IDXGIAdapter3 *adapter, std::uint64_t &free_bytes) {
+    DXGI_QUERY_VIDEO_MEMORY_INFO budget{};
+    if (!adapter || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &budget)) ||
+        !budget.Budget) return false;
+    free_bytes = budget.Budget - std::min(budget.Budget, budget.CurrentUsage);
+    return true;
+}
+}
+Presenter::Presenter(BudgetQuery query)
+    : presentation_mutex_(global().presentation_mutex), query_budget_(query ? query : query_local_budget) {}
 Presenter::~Presenter() {
     diagnostics::Scope phase("shutdown.presenter");
     std::lock_guard presentation(presentation_mutex_);
@@ -1399,7 +1439,7 @@ Presenter::~Presenter() {
     auto &g = global();
     std::lock_guard lock(g.engine_mutex);
     g.sink = nullptr;
-    hdr::track_dlssg_ui(false);
+    hdr::track_fg_ui(false);
     {
         std::lock_guard data(g.mutex);
         g.backend.reset();
@@ -1456,11 +1496,25 @@ bool Presenter::synchronize(std::string &error) {
     // A stopped vendor swapchain can still pace ordinary frames. Replace it
     // on Off, and release its SDK/device before creating the next owner.
     const auto requested_provider = cfg.fg.enabled ? cfg.fg.backend : FrameGeneration::Off;
+    cfg.hdr = hdr::display_settings(cfg);
     const auto desired_format = requested_output_format(cfg.hdr);
     const bool format_blocked = !supported_format(requested_provider, desired_format, cfg.hdr.enabled);
     auto target = cfg;
-    if (format_blocked)
+    const auto now = GetTickCount64();
+    if (requested_provider == FrameGeneration::Off || format_blocked) {
+        pressure_ = {};
+        next_budget_check_ = 0;
+    } else if (now >= next_budget_check_) {
+        next_budget_check_ = now + 1000;
+        std::uint64_t free_bytes;
+        if (query_budget_(g.adapter.Get(), free_bytes)) {
+            pressure_.sample(free_bytes, std::uint64_t(impl_->width) * impl_->height);
+        }
+    }
+    if (format_blocked || pressure_.paused)
         target.fg.enabled = false;
+    if (pressure_.paused)
+        target.fg.reflex = false;
     const auto desired = target.fg.enabled ? target.fg.backend : FrameGeneration::Off;
     const auto desired_latency = latency_provider(target.fg);
     const auto key = std::tuple{requested_provider, cfg.fg.xefg_unlock, desired_latency, desired_format, cfg.fg.fsr_mfg};
@@ -1469,7 +1523,6 @@ bool Presenter::synchronize(std::string &error) {
         (desired != FrameGeneration::XeFG || cfg.fg.xefg_unlock == impl_->creation.xefg_unlock) &&
         (desired != FrameGeneration::FsrFG || cfg.fg.fsr_mfg == impl_->creation.fsr_mfg) &&
         desired_latency == latency_provider(impl_->creation);
-    const auto now = GetTickCount64();
     if (blocked_ && blocked_ != key) { blocked_.reset(); retry_ = {}; }
     const bool recover = same && impl_->recovery_requested && retry_.ready(now);
     if (same && !recover) {
@@ -1477,7 +1530,7 @@ bool Presenter::synchronize(std::string &error) {
         {
             std::lock_guard lock(g.mutex);
             g.status.transition =
-                format_blocked
+                pressure_.paused ? "FG paused for VRAM; monitoring for automatic restart" : format_blocked
                     ? "Selected FG needs 10-bit HDR; ordinary presentation and selected latency retained"
                     : "";
             if (desired != FrameGeneration::Off || desired_latency != FrameGeneration::Off)
@@ -1541,7 +1594,7 @@ bool Presenter::synchronize(std::string &error) {
         update([&](Status &s) {
             ++s.provider_changes;
             s.transition =
-                format_blocked
+                pressure_.paused ? "FG released for VRAM; monitoring for automatic restart" : format_blocked
                     ? "Selected FG needs 10-bit HDR; ordinary presentation and selected latency retained"
                 : desired == FrameGeneration::Off
                     ? (desired_latency == FrameGeneration::Off
@@ -1623,6 +1676,7 @@ bool Presenter::initialize(ID3D11Device *d, IDXGIFactory *f, HWND window, const 
         std::lock_guard data(g.mutex);
         cfg = g.settings;
     }
+    cfg.hdr = hdr::display_settings(cfg);
     if (!supported_format(cfg.fg.enabled ? cfg.fg.backend : FrameGeneration::Off, format, cfg.hdr.enabled))
         cfg.fg.enabled = false;
     if (initialize_locked(d, f, window, desc, format, cfg, error)) return true;
@@ -1831,7 +1885,7 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
         return false;
     next->backend->retain_device(next->device12.Get(), next->queue.Get());
     impl_ = std::move(next);
-    hdr::track_dlssg_ui(impl_->provider == FrameGeneration::DlssG);
+    hdr::track_fg_ui(impl_->provider == FrameGeneration::DlssG || impl_->provider == FrameGeneration::XeFG);
     ++generation_;
     diagnostics::context(unsigned(impl_->provider), generation_);
     diagnostics::event("handoff.committed", 0, impl_->backend->maximum(), unsigned(format),

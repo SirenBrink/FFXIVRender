@@ -73,20 +73,21 @@ class DynamicFactor {
     double average_ = 0;
     std::uint64_t changed_ = 0, candidate_since_ = 0;
     unsigned candidate_ = 0, current_ = 2, target_ = 0;
-    bool tracking_ = false;
+    bool tracking_ = false, probing_ = false;
+    std::uint64_t probe_after_ = 0, at_cap_since_ = 0;
   public:
     unsigned update(double ms, unsigned target, unsigned maximum, bool enabled, unsigned fixed,
-                    std::uint64_t now) {
+                    std::uint64_t now, bool fast_downshift = false, bool output_limited = false) {
         const auto ceiling = std::max(2u, maximum);
         const auto bounded = std::clamp(current_, 2u, ceiling);
         if (!enabled) {
             current_ = std::clamp(fixed, 2u, ceiling);
-            tracking_ = false; average_ = 0; candidate_ = 0;
+            tracking_ = probing_ = false; average_ = 0; candidate_ = 0;
             return current_;
         }
         if (!tracking_ || bounded != current_ || target != target_) {
             current_ = bounded; target_ = target; changed_ = now;
-            average_ = 0; candidate_ = 0; tracking_ = true;
+            average_ = 0; candidate_ = 0; tracking_ = true; probing_ = false; at_cap_since_ = 0; probe_after_ = now + 4000;
         }
         if (!std::isfinite(ms) || ms < 1 || ms > 250 || !target || now < changed_) {
             average_ = 0; candidate_ = 0; changed_ = now;
@@ -96,13 +97,39 @@ class DynamicFactor {
         // asymmetric headroom and dwell, one step at a time, 3s between changes.
         average_ += average_ ? (ms - average_) * (1.0 - std::exp(-ms / 500.0)) : ms;
         const auto fps = 1000.0 / average_;
+        // At the cap, wall time includes the limiter. Try one lower factor
+        // after stable delivery; promptly restore it if the target is missed.
+        const bool at_cap = fast_downshift && output_limited &&
+                            std::abs(fps * current_ - target) <= target * .025;
+        if (!at_cap) at_cap_since_ = 0;
+        else if (!at_cap_since_) at_cap_since_ = now;
+        if (at_cap && current_ > 2 && !probing_ && now - at_cap_since_ >= 2000 && now >= probe_after_ &&
+            now - changed_ >= 4000) {
+            --current_; probing_ = true; at_cap_since_ = 0; changed_ = now; candidate_ = 0; average_ = 0;
+            return current_;
+        }
+        if (probing_ && now - changed_ >= 500) {
+            probing_ = false;
+            if (fps * current_ < target * .93) {
+                current_ = std::min(ceiling, current_ + 1);
+                probe_after_ = now + 30000; changed_ = now; candidate_ = 0; average_ = 0;
+                return current_;
+            }
+        }
         unsigned wanted = current_;
         if (current_ < ceiling && fps * current_ < target * .93) ++wanted;
-        else if (current_ > 2 && fps * (current_ - 1) > target * 1.10) --wanted;
+        else {
+            const double headroom = fast_downshift ? 1.05 : 1.10;
+            while (wanted > 2 && fps * (wanted - 1) > target * headroom) {
+                --wanted;
+                if (!fast_downshift) break;
+            }
+        }
         if (wanted == current_) { candidate_ = 0; return current_; }
         if (candidate_ != wanted) { candidate_ = wanted; candidate_since_ = now; return current_; }
-        const auto dwell = wanted > current_ ? 1000u : 2000u;
-        if (now - changed_ >= 3000 && now - candidate_since_ >= dwell) {
+        const bool quick = fast_downshift && wanted < current_;
+        const auto dwell = wanted > current_ ? 1000u : quick ? 350u : 2000u;
+        if (now - changed_ >= (quick ? 500u : 3000u) && now - candidate_since_ >= dwell) {
             current_ = wanted; changed_ = now; candidate_ = 0; average_ = 0;
         }
         return current_;

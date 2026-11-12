@@ -18,7 +18,7 @@ struct FrameInput {
 struct PipelineStatus {
     std::uint64_t presr_storage_bytes=0;
     bool active = false, paused = false, failed = false;
-    unsigned width = 0, height = 0;
+    unsigned width = 0, height = 0, passes = 0;
     std::string requested_runtime, active_runtime;
     std::string message = "NR is disabled", precision = "Selected runtime defaults";
     std::uint64_t creations = 0, evaluations = 0, applied = 0, skipped = 0, failures = 0, paced = 0;
@@ -31,7 +31,8 @@ struct PipelineStatus {
 // finite backpressure rather than intermittently omitting the NR effect.
 class Pipeline {
   public:
-    Pipeline();
+    using BudgetQuery = bool (*)(ID3D11Device *, std::uint64_t &available);
+    explicit Pipeline(BudgetQuery query = nullptr);
     ~Pipeline();
     Pipeline(const Pipeline &) = delete;
     Pipeline &operator=(const Pipeline &) = delete;

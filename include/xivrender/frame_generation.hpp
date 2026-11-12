@@ -70,7 +70,8 @@ bool retire_native_source(const void *, std::string &);
 
 class Presenter {
   public:
-    Presenter();
+    using BudgetQuery = bool (*)(IDXGIAdapter3 *, std::uint64_t &free_bytes);
+    explicit Presenter(BudgetQuery query = nullptr);
     ~Presenter();
     // Output acquires this before its own D3D11 transaction/mutex. Recursive
     // ownership lets its public calls retain the same output lifetime lease.
@@ -112,6 +113,9 @@ class Presenter {
     std::unique_ptr<Impl> impl_;
     std::optional<std::tuple<FrameGeneration, bool, FrameGeneration, DXGI_FORMAT, bool>> blocked_;
     ActivationBackoff retry_;
+    MemoryPressure pressure_;
+    BudgetQuery query_budget_;
+    std::uint64_t next_budget_check_ = 0;
     std::uint64_t generation_ = 0;
     bool initialize_locked(ID3D11Device *, IDXGIFactory *, HWND, const DXGI_SWAP_CHAIN_DESC &, DXGI_FORMAT,
                            const Settings &, std::string &);

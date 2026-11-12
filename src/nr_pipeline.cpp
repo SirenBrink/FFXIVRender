@@ -18,8 +18,7 @@ struct Key {
     unsigned width = 0, height = 0;
     ID3D11Device *device = nullptr;
     unsigned passes = 1;
-    std::array<NrPassProfile, 8> profiles{};
-    float center = 0, work = 1;
+    std::array<unsigned, 8> styles{}, presets{};
     bool linear_hdr = false, hdr_input = false, color_jittered = false;
     bool operator==(const Key &) const = default;
 };
@@ -69,24 +68,14 @@ bool available_memory(ID3D11Device *device, std::uint64_t &available) {
     available = info.Budget > info.CurrentUsage ? info.Budget - info.CurrentUsage : 0;
     return true;
 }
-bool memory_headroom(ID3D11Device *device, const Key &key, const SourceFrame &f, std::string &error) {
-    std::uint64_t available = 0;
-    if (!available_memory(device, available))
-        return true;
+std::uint64_t required_memory(const Key &key, const SourceFrame &f) {
     // Exact transfer/composite storage plus a conservative model/headroom
     // estimate. This is admission control, not a claim of model memory size.
     constexpr std::uint64_t mib = 1024ull * 1024;
     const auto pixels = std::uint64_t(key.width) * key.height;
     const auto storage =
         pixels * (key.passes > 1 ? 32 : 24) + std::uint64_t(f.output_width) * f.output_height * 8;
-    const auto estimated_need = storage + pixels * 128 * key.passes + 768 * mib;
-    if (available < estimated_need) {
-        error = "Insufficient NR VRAM headroom: " + std::to_string(available/mib) +
-            " MiB available, " + std::to_string(estimated_need/mib) + " MiB estimated for " +
-            std::to_string(key.width) + "x" + std::to_string(key.height) + ", " + std::to_string(key.passes) + " passes";
-        return false;
-    }
-    return true;
+    return storage + pixels * 128 * key.passes + 768 * mib;
 }
 } // namespace
 struct Pipeline::Impl {
@@ -99,7 +88,7 @@ struct Pipeline::Impl {
     Key running, pending;
     ComPtr<ID3D12Fence> pending_completion;
     std::uint64_t pending_completion_value = 0;
-    ULONGLONG pending_since = 0, budget_checked = 0, admission_since = 0;
+    ULONGLONG pending_since = 0, budget_checked = 0, retry_at = 0, budget_needed = 0;
     bool was_enabled = false, was_paused = false, reset_next = true, failed = false, recreate = false;
     const void *previous_sr = nullptr;
     unsigned previous_guide_width = 0, previous_guide_height = 0;
@@ -108,7 +97,27 @@ struct Pipeline::Impl {
     float previous_feedback = 1;
     NeuralRenderingSettings previous_settings;
 
+    BudgetQuery query_budget = available_memory;
+    unsigned retry_delay = 1;
+    bool memory_failure(const std::string &message) {
+        failed = status.failed = true;
+        status.active = false;
+        status.message = message + "; waiting to retry automatically";
+        reset_next = true;
+        recreate = true;
+        retry_at = GetTickCount64() + 1000ull * retry_delay;
+        retry_delay = std::min(30u, retry_delay * 2);
+        ++status.failures;
+        return false;
+    }
     bool fail(const std::string &message) {
+        // The model API returns NVSDK_NGX_Result_FAIL_OutOfGPUMemory,
+        // whereas D3D image/bridge errors carry an HRESULT.
+        if (engine.Status().result == 0xbad0000du || message.find("0x8007000E") != std::string::npos ||
+            message.find("0x8007000e") != std::string::npos ||
+            message.find("-2147024882") != std::string::npos)
+            return memory_failure(message);
+        retry_at = 0;
         failed = true;
         reset_next = true;
         status.active = false;
@@ -137,7 +146,7 @@ struct Pipeline::Impl {
             return false;
         running = {};
         status.active_runtime.clear();
-        status.width = status.height = 0;
+        status.width = status.height = status.passes = 0;
         reset_next = true;
         previous_sr = nullptr;
         frame_seen = false;
@@ -160,7 +169,9 @@ struct Pipeline::Impl {
         return true;
     }
 };
-Pipeline::Pipeline() : impl_(std::make_unique<Impl>()) {}
+Pipeline::Pipeline(BudgetQuery query) : impl_(std::make_unique<Impl>()) {
+    if (query) impl_->query_budget = query;
+}
 Pipeline::~Pipeline() {
     try {
         std::string error;
@@ -182,7 +193,8 @@ void Pipeline::Retry() {
     s.recreate = true;
     // A failed model generation must retire before a fresh Open.
     s.pending = {};
-    s.admission_since=0;
+    s.retry_at = 0;
+    s.retry_delay = 1;
 }
 bool Pipeline::NeedsService() const {
     return impl_->engine.Status().phase != EnginePhase::Closed || impl_->bridge.device12();
@@ -199,10 +211,24 @@ void Pipeline::Service(bool enabled) {
     const bool done = !NeedsService() || s.retire(error);
     s.status.active = false;
     s.reset_next = true;
-    if (enabled)
+    if (enabled) {
         s.status.message = failure;
+        if (done && s.retry_at && GetTickCount64() >= s.retry_at && s.attached &&
+            SUCCEEDED(s.attached->GetDeviceRemovedReason())) {
+            std::uint64_t available = 0;
+            if (!s.query_budget(s.attached.Get(), available) || available >= s.budget_needed) {
+                s.retry_at = 0;
+                s.failed = s.status.failed = false;
+                s.status.message = "NR memory available; restarting on the next scene frame";
+            } else {
+                s.retry_at = GetTickCount64() + 1000;
+            }
+        }
+    }
     else {
         s.was_enabled = false;
+        s.retry_at = 0;
+        s.retry_delay = 1;
         s.failed = false;
         s.status.failed = false;
         s.status.paused = false;
@@ -268,15 +294,19 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     target.linear_hdr = input.hdr;
     target.color_jittered = f.color_jittered;
     target.hdr_input = cfg.hdr_input;
-    target.center = cfg.foveated ? cfg.central_fraction : 0;
-    target.work = cfg.foveated ? cfg.work_fraction : 1;
     target.passes = std::clamp(cfg.passes, 1u, 8u);
-    for (unsigned i = 0; i < target.passes; ++i)
-        target.profiles[i] = nr_pass_profile(cfg, i);
+    std::array<NrPassProfile, 8> profiles{};
+    bool tuning_changed = false;
+    for (unsigned i = 0; i < target.passes; ++i) {
+        profiles[i] = nr_pass_profile(cfg, i);
+        target.styles[i] = profiles[i].style;
+        target.presets[i] = profiles[i].preset;
+        tuning_changed |= profiles[i] != nr_pass_profile(s.previous_settings, i);
+    }
     if (!(target == s.pending)) {
         s.pending = target;
         s.pending_since = GetTickCount64();
-        s.admission_since=0;
+        s.retry_at = 0;
         s.failed = false;
         report.failed = false;
     }
@@ -285,6 +315,15 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
         return false;
     }
     const auto engine_state = s.engine.Status();
+    // Keep rendering on the current grid during a drag. Retire it once the
+    // requested geometry settles, even if the mouse button is still held.
+    const bool keep_current_grid = !s.recreate && target != s.running &&
+        engine_state.phase == EnginePhase::Ready && GetTickCount64() - s.pending_since < 200 &&
+        target.device == s.running.device && target.runtime == s.running.runtime &&
+        target.linear_hdr == s.running.linear_hdr && target.hdr_input == s.running.hdr_input &&
+        target.color_jittered == s.running.color_jittered;
+    if (keep_current_grid)
+        target = s.running;
     if (s.recreate || !(target == s.running) || engine_state.phase == EnginePhase::Closed ||
         engine_state.phase == EnginePhase::Failed || engine_state.phase == EnginePhase::DeviceLost) {
         s.reset_next = true;
@@ -296,16 +335,11 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
             report.message = "NR change pending GPU retirement: " + error;
             return false;
         }
-        if (!memory_headroom(s.attached.Get(), target, f, error)) {
-            // Driver accounting can lag safe destruction. Retry admission for
-            // a bounded interval without allocating another model or blocking.
-            if(!s.admission_since) s.admission_since=GetTickCount64();
-            if(GetTickCount64()-s.admission_since<1000) {
-                report.message="Waiting for released NR memory: "+error; return false;
-            }
-            return s.fail(error);
-        }
-        s.admission_since=0;
+        s.budget_needed = required_memory(target, f);
+        std::uint64_t available = 0;
+        if (s.query_budget(s.attached.Get(), available) && available < s.budget_needed)
+            return s.memory_failure("Insufficient NR VRAM: " + std::to_string(available >> 20) +
+                                    " MiB available, " + std::to_string(s.budget_needed >> 20) + " MiB estimated");
         if (!s.bridge.Initialize(s.attached.Get(), target.width, target.height, 3, error, true))
             return s.fail(error);
         const auto runtime = s.root / L"XIVRender/runtime";
@@ -313,7 +347,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
                              runtime / L"nr" / std::filesystem::path(cfg.runtime_id) / L"nvngx_dlssnr.dll",
                              s.root / L"XIVRender/cache/nr", target.width, target.height};
         options.passes = target.passes;
-        options.profiles = target.profiles;
+        options.profiles = profiles;
         if (!s.engine.Open(s.bridge.device12(), options, error))
             return s.fail(error);
         if (!s.engine.ValidateCompletionFence(s.bridge.completion_fence(), error))
@@ -324,6 +358,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
         report.active_runtime = target.runtime;
         report.width = target.width;
         report.height = target.height;
+        report.passes = target.passes;
         report.precision = s.engine.Status().precision;
     }
     if (s.frame_seen && input.frame_id <= s.previous_frame) {
@@ -337,8 +372,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
         ++report.paced;
         begin = s.bridge.Begin(frame, 250, error);
         if (begin == interop::BeginResult::Busy)
-            return s.fail(
-                "NR stopped after command retirement timed out; reduce model resolution or retry: " + error);
+            return s.memory_failure("NR waiting for command retirement: " + error);
     }
     if (begin != interop::BeginResult::Ready || !frame)
         return s.fail(error);
@@ -369,11 +403,10 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     if (!s.budget_checked || GetTickCount64() - s.budget_checked >= 1000) {
         s.budget_checked = GetTickCount64();
         std::uint64_t available = 0;
-        if (available_memory(s.attached.Get(), available) && available < 256ull * 1024 * 1024) {
+        if (s.query_budget(s.attached.Get(), available) && available < 256ull * 1024 * 1024) {
             std::string ignored;
             s.bridge.Abandon(*frame, ignored);
-            s.fail("NR stopped to preserve VRAM headroom; reduce NR model resolution or retry when memory is "
-                   "available");
+            s.memory_failure("NR paused to release VRAM");
             Service(true);
             return false;
         }
@@ -389,7 +422,10 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     const float unwritten[4]{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(),
                              std::numeric_limits<float>::quiet_NaN(), 0};
     s.bridge.context11()->ClearUnorderedAccessViewFloat(frame->colour_out.uav11.Get(), unwritten);
-    const bool reset = input.reset || s.reset_next || cfg.feedback != s.previous_feedback ||
+    const bool grid_changed = cfg.foveated != s.previous_settings.foveated ||
+        (cfg.foveated && (cfg.central_fraction != s.previous_settings.central_fraction ||
+                          cfg.work_fraction != s.previous_settings.work_fraction));
+    const bool reset = input.reset || s.reset_next || tuning_changed || grid_changed || cfg.feedback != s.previous_feedback ||
                        cfg.bottleneck_interval!=s.previous_settings.bottleneck_interval ||
                        cfg.first_pass_reuse_only!=s.previous_settings.first_pass_reuse_only ||
                        (s.frame_seen && input.frame_id != s.previous_frame+1) ||
@@ -405,6 +441,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
                           float(target.width),
                           float(target.height),
                           cfg.feedback};
+    evaluation.live_profiles = keep_current_grid ? nullptr : &profiles;
     evaluation.bottleneck_interval=cfg.bottleneck_interval;
     evaluation.first_pass_reuse_only=cfg.first_pass_reuse_only;
     const bool evaluated = s.engine.RecordEvaluate(frame->commands, evaluation, error);
@@ -451,6 +488,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     s.previous_guide_height = f.guide_height;
     s.previous_frame = input.frame_id;
     s.frame_seen = true;
+    s.retry_delay = 1;
     report.active = true;
     report.failed = false;
     ++report.applied;

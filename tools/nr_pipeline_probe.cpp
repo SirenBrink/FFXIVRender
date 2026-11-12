@@ -149,7 +149,7 @@ struct Fixture {
         input.images.depth_inverted = true;
         return input;
     }
-    void readback(const std::string &label, bool expect_change = true) {
+    std::uint64_t readback(const std::string &label, bool expect_change = true) {
         context->CopyResource(staging.Get(), colour.Get());
         const auto target = ++completed;
         check(context4->Signal(fence.Get(), target), "Signal probe readback fence");
@@ -161,6 +161,7 @@ struct Fixture {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         check(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map probe readback");
         std::uint64_t invalid = 0, alpha_errors = 0, nonzero = 0, changed = 0;
+        std::uint64_t hash = 14695981039346656037ull;
         for (unsigned y = 0; y < height; ++y) {
             const auto *row = static_cast<const unsigned char *>(mapped.pData) + y * mapped.RowPitch;
             for (unsigned x = 0; x < width; ++x) {
@@ -169,6 +170,7 @@ struct Fixture {
                 alpha_errors += actual[3] != alpha_half;
                 for (unsigned channel = 0; channel < 3; ++channel) {
                     const auto half = actual[channel];
+                    hash = (hash ^ half) * 1099511628211ull;
                     invalid += (half & 0x7c00) == 0x7c00;
                     nonzero += (half & 0x7fff) != 0;
                     changed += half != pixels[y * width + x][channel];
@@ -183,6 +185,7 @@ struct Fixture {
         require(expect_change ? changed != 0 : changed == 0,
                 expect_change ? "NR reported applied frames but image did not change" :
                                 "PreSR modified the original native DLSS input");
+        return hash;
     }
 };
 
@@ -208,8 +211,8 @@ void apply(Pipeline &pipeline, Fixture &fixture, const xivrender::NeuralRenderin
         }
         require(!status.failed && status.failures == previous_failures,
                 "Production NR pipeline failed: " + status.message);
-        if (status.applied >= previous_applied + frames && status.active_runtime == settings.runtime_id &&
-            status.width == target_width && status.height == target_height) {
+        if (status.active && status.applied >= previous_applied + frames && status.active_runtime == settings.runtime_id &&
+            status.width == target_width && status.height == target_height && status.passes == settings.passes) {
             fixture.readback(label);
             std::cout << label << ": active runtime=" << status.active_runtime << ", model=" << status.width
                       << 'x' << status.height << ", creates=" << status.creations
@@ -350,7 +353,7 @@ int wmain(int argc, wchar_t **argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     if (argc != 2 && argc != 4 && argc != 5) {
         std::cerr << "Usage: nr_pipeline_probe <absolute private addon-root containing XIVRender/runtime> "
-                     "[width height [--host-control-test|--ui-thread-disable]]\n";
+                     "[width height [--host-control-test|--ui-thread-disable|--live-tuning]]\n";
         return 2;
     }
     try {
@@ -369,13 +372,90 @@ int wmain(int argc, wchar_t **argv) {
             require(std::filesystem::is_regular_file(path),
                     "Required private probe file missing: " + path.string());
         Fixture fixture;
-        Pipeline pipeline;
+        static std::uint64_t budget = 0;
+        const bool memory_test = argc == 5 && std::wstring_view(argv[4]) == L"--memory-recovery";
+        Pipeline pipeline(memory_test ? +[](ID3D11Device *, std::uint64_t &available) {
+            available = budget;
+            return true;
+        } : nullptr);
         pipeline.Attach(fixture.native_device.Get(), root);
         xivrender::NeuralRenderingSettings settings;
         settings.enabled = true;
         settings.pause_on_focus_loss = true;
         settings.model_scale = 1;
         if (argc == 5) {
+            if (memory_test) {
+                for (bool before : {false, true}) {
+                    settings.generate_before_sr_apply_after = before;
+                    xivrender::nr::PreSr presr;
+                    std::string error;
+                    auto frame = [&] {
+                        auto input = fixture.frame();
+                        return before ? presr.Generate(fixture.native_device.Get(), pipeline, input, settings, true, error)
+                                      : pipeline.Process(input, settings, true);
+                    };
+                    auto wait_active = [&] {
+                        const auto deadline = GetTickCount64() + 15000;
+                        while (!frame()) {
+                            require(GetTickCount64() < deadline, pipeline.Status().message);
+                            Sleep(20);
+                        }
+                    };
+                    budget = 8ull << 30;
+                    wait_active();
+                    const auto creates = pipeline.Status().creations;
+                    budget = 64ull << 20;
+                    Sleep(1100);
+                    require(!frame() && pipeline.Status().failed, "NR did not yield to memory pressure");
+                    const auto until = GetTickCount64() + 1400;
+                    while (GetTickCount64() < until) {
+                        require(!frame(), "NR resumed before headroom recovered");
+                        Sleep(20);
+                    }
+                    require(!pipeline.NeedsService() && presr.StorageBytes() == 0, "Paused resources remained allocated");
+                    budget = 8ull << 30;
+                    wait_active();
+                    require(pipeline.Status().creations == creates + 1, "Expected one automatic NR recreation");
+                    require(pipeline.Shutdown(5000, error), error);
+                    pipeline.Attach(fixture.native_device.Get(), root);
+                }
+                std::cout << "PASS: NR and PreSR released and resumed under simulated VRAM pressure\n";
+                return 0;
+            }
+            if (std::wstring_view(argv[4]) == L"--live-tuning") {
+                for (const auto *runtime_id : {"310.9.16-compat", "310.8-compat"}) {
+                    settings.runtime_id = runtime_id;
+                    settings.model_scale = 1.f;
+                    settings.passes = 2;
+                    settings.later_passes[0].inherit = false;
+                    auto &intensity = settings.later_passes[0].profile.intensity;
+                    intensity = 0.25f;
+                    apply(pipeline, fixture, settings, 2, "Warmup");
+                    const auto creates = pipeline.Status().creations;
+                    auto sample = [&] {
+                        auto frame = fixture.frame();
+                        frame.reset = true;
+                        require(pipeline.Process(frame, settings, true), "Live edit interrupted NR evaluation");
+                        return fixture.readback("Live profile");
+                    };
+                    const auto a = sample();
+                    intensity = 1.75f;
+                    const auto b = sample();
+                    intensity = 0.25f;
+                    const auto restored = sample();
+                    std::cout << runtime_id << " pixel hashes " << a << " / " << b << " / " << restored << std::endl;
+                    require(a == restored && a != b && creates == pipeline.Status().creations,
+                            "Live per-pass intensity did not change and restore pixels on the same generation");
+                    settings.model_scale = .75f;
+                    require(pipeline.Process(fixture.frame(), settings, true) && pipeline.Status().creations == creates,
+                            "Grid drag discarded the still-valid active model");
+                    apply(pipeline, fixture, settings, 1, "Settled grid");
+                    require(pipeline.Status().creations == creates + 1, "Settled grid did not rebuild exactly once");
+                }
+                std::string error;
+                require(pipeline.Shutdown(5000, error), error);
+                return 0;
+            }
             if (std::wstring_view(argv[4]) == L"--host-control-test") {
                 host_controls(fixture, root, settings);
                 return 0;

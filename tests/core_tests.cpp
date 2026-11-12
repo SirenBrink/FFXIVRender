@@ -1,4 +1,5 @@
 #include "xivrender/settings.hpp"
+#include "xivrender/nr_shortcut.hpp"
 #include "xivrender/policies.hpp"
 
 #include <cmath>
@@ -28,6 +29,33 @@ void save(const std::filesystem::path &path, const xivrender::Settings &settings
     if (!xivrender::save_settings(path, settings, error))
         throw std::runtime_error("Save failed: " + error);
 }
+void check_shortcut() {
+    struct Input {
+        std::array<bool, 256> down{};
+        unsigned pressed = 0;
+        bool is_key_down(unsigned key) const { return down.at(key); }
+        bool is_key_pressed(unsigned key) const { return key == pressed; }
+    } input;
+    xivrender::NrShortcut shortcut;
+    constexpr unsigned f5 = 0x74;
+    input.pressed = f5;
+    input.down[f5] = input.down[0x11] = true;
+    check(!shortcut.poll(input, 0, 1, true), "Unbound shortcut toggled");
+    check(shortcut.poll(input, f5, 1, true), "Ctrl+F5 press missed");
+    check(!shortcut.poll(input, f5, 1, true), "Repeated key toggled twice");
+    input.down[f5] = false; input.pressed = 0;
+    shortcut.poll(input, f5, 1, true);
+    input.down[f5] = input.down[0x12] = true; input.pressed = f5;
+    check(!shortcut.poll(input, f5, 1, true), "Extra modifier accepted");
+    input.down[f5] = false; input.pressed = 0;
+    shortcut.poll(input, f5, 1, true);
+    input.down[0x12] = false; input.down[f5] = true; input.pressed = f5;
+    check(!shortcut.poll(input, f5, 1, false) && !shortcut.poll(input, f5, 1, true), "Focus regain toggled held shortcut");
+    input.down[f5] = false; input.pressed = 0;
+    shortcut.poll(input, f5, 1, true);
+    input.down[f5] = true; input.pressed = f5;
+    check(shortcut.poll(input, f5, 1, true), "Second press missed");
+}
 void check_settings(const std::filesystem::path &folder) {
     using namespace xivrender;
     const auto path = folder / "XIVRender.ini";
@@ -36,6 +64,8 @@ void check_settings(const std::filesystem::path &folder) {
     Settings changed;
     check(changed.logging, "Existing installations must retain logging by default");
     changed.logging = false;
+    changed.nr_toggle_key = 0x74;
+    changed.nr_toggle_modifiers = 5;
     check(changed.nr.runtime_id == "310.9.16-compat", "Patched 310.9.16 must remain the default");
     changed.dlss.quality = DlssQuality::Performance;
     changed.dlss.model_preset = DlssModelPreset::L;
@@ -88,6 +118,7 @@ void check_settings(const std::filesystem::path &folder) {
     changed.hdr.enabled = true;
     changed.hdr.output = HdrOutput::ScRgb16Float;
     changed.hdr.peak_nits = 1400;
+    changed.hdr.automatic_display = true;
     changed.fg.max_output_fps=138.0f;changed.fg.vrr_presentation=true;
     changed.hdr.paper_white_nits = 220;
     changed.hdr.black_nits = .005f;
@@ -106,6 +137,11 @@ void check_settings(const std::filesystem::path &folder) {
     std::string error;
     save(path, changed, error);
     const auto loaded = load_settings(path);
+    const auto full = load_settings(path, true);
+    check(full.found && full.warnings.empty() && full.settings == changed, "Whole-settings profile round trip failed");
+    const auto partial = folder / "partial-profile.ini";
+    write(partial, "[xivrender]\nschema=1\n[general]\nlogging=0\n");
+    check(!load_settings(partial, true).warnings.empty(), "Partial profile accepted");
     check(loaded.found && loaded.warnings.empty() && loaded.settings == changed,
           "All persistent controls must round-trip exactly");
     check(read(path).find("every_second_frame") == std::string::npos,
@@ -286,6 +322,7 @@ int main() {
         ("xivrender-core-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     try {
         std::filesystem::create_directories(folder);
+        check_shortcut();
         check_settings(folder);
         check_temporal();
         check_runtime_policies();

@@ -1,3 +1,49 @@
+## 0.4.58 - XeFG HUD, HDR scene grading and memory recovery
+
+XeFG uses the same HDR reconstruction for the REST HUD-less capture and the finished frame. Native UI transmittance protects translucent edges. A difference between the REST capture and final SDR image also protects UI missed by the native mask, including third-party overlays drawn between those captures.
+
+Dynamic XeFG can step directly to a lower factor after sustained headroom. When the output cap hides the base rendering rate, it briefly tests one lower factor after stable delivery and restores the previous factor if throughput falls short. A failed trial delays the next trial for 30 seconds.
+
+**RenoDX FFXIV scene grade** is enabled by default. It applies the FFXIV plugin's contrast, highlight shaping, chroma roll-off, per-channel PQ shoulder, hue correction and gamut expansion to reconstructed scene lighting, after DLSS and NR. The HUD is composited at paper white using the game's gamma 2.2 curve. Disabling the grade provides a neutral comparison with the display shoulder still active.
+
+NR yields under low DXGI local-memory headroom, retires its GPU work and retries admission using the current model and pass count. FG releases its provider after sustained pressure, presents ordinary frames and retries when enough headroom returns. A stalled displayed-frame counter also triggers recovery on eligible frames. Device removal or an unconfirmed SDK completion fence still prevents unsafe reuse.
+
+Validation included 31 automated suites, hardware NR and PreSR release/recreation under injected budget changes, and provider recreation for XeFG, FSR-FG and DLSS-G. XeFG resumed 6X output and FSR-FG resumed 2X. DLSS-G recreated its provider but reported 1X in the hidden window. A separate GPU comparison against the pinned RenoDX OnCopy shader covered eight colour patches at three peak settings. The maximum difference was 0.009 nits per channel. Native UI, untracked HUD, 10-bit PQ and 16-bit scRGB were also checked in isolation. Visible gameplay ghosting and recovery during a real Lightless sync still need in-game confirmation.
+
+## 0.4.57 - Live sliders, NR shortcut and whole-settings profiles
+
+NR tuning follows slider movement. Per-pass intensity, local structure, local tone, skin strength and the automatic skin mask now reach the loaded model on evaluation. A pass-count or grid-size change keeps rendering on the previous compatible grid while the requested value settles, then rebuilds. A discrete model style or preset change can also rebuild the model. HDR controls feed the next presentation.
+
+Choose a key and optional Ctrl, Shift or Alt modifiers under **Neural Rendering > NR toggle shortcut**. It starts unbound and uses the same enable and disable path as the checkbox. **Whole-settings profiles** offers eight slots for all XIVRender options, including the shortcut. **Save settings** selects the current values for the next launch.
+
+All 31 automated suites passed. The overlay fixture observed three distinct NR intensity values before mouse release and measured increasing GPU highlight brightness during a held peak drag in both PQ and scRGB. Both private NR runtimes changed and exactly restored the second pass's output pixels on the same model generation. The packaged bridge passed the multipass, bottleneck reuse, PreSR, resize and rapid off/on checks. Game input and perceived responsiveness still need in-game confirmation.
+
+## 0.4.56 - HDR scene copies
+
+Full-surface D3D11 region copies now forward the captured lighting and its SDR reference together. Partial overwrites invalidate the capture. The 16-slot capture cache can reuse an idle slot immediately under pressure while protecting inputs referenced by recorded GPU work. Copy rendering status includes HDR diagnostics and, when observed, the last immediate draw, clear or copy that wrote a missing DLSS input.
+
+All 31 automated suites passed. Hardware checks covered immediate and deferred copies, partial overwrite rejection, PQ and scRGB presentation, and native DLSS startup. A separate test toggled automatic display selection on and off, retained 250-nit paper white, then measured changing highlights in both formats during a single manual peak-slider drag. The affected user's scene path still requires gameplay confirmation.
+
+## 0.4.55 - Live HDR peak on the stage 2 capture path
+
+The reported session had 12,639 missing DLSS scene lookups, zero captures and only stage 2 observed. The game's F8F57F0A pixel shader samples its native colour input and clamps the result. XIVRender now replays that verified pass directly from a floating-point input when a previous scene capture is unavailable. If the input is already bounded, the overlay reports the rejected view format. The existing path through stage 1 takes priority when available.
+
+A hardware fixture using the installed game's stage 2 bytecode and a floating-point source reproduced the missing capture with 0.4.53. With 0.4.55, simulated mouse input through the production overlay and settings handler moved the peak through 360, 1712 and 3451 nits in a single held drag. The measured highlight was 278, 924 and 1755 nits in scRGB and 278, 921 and 1757 nits in PQ, before releasing the mouse. The fixture models the SR result. All 31 suites, standalone HDR presentation, and native SR startup passed. The affected users' native input format and gameplay result remain unverified.
+
+## 0.4.54 - Automatic display HDR settings
+
+Under RenoDX scene HDR, **Use display HDR format and peak brightness** reads the Windows HDR state, link bit depth and peak luminance of the monitor containing the game window. It follows a window move or DXGI display change. The existing Enable scene HDR checkbox remains the master switch.
+
+HDR links up to 10 bpc select PQ10. Higher depths select FP16 scRGB with ordinary presentation or FSR-FG, and PQ10 with DLSS-G or XeFG. An SDR or unidentified monitor uses SDR. Missing or invalid peak luminance uses the saved manual peak. Turning automatic selection off restores the saved format and peak. Windows defines the link and luminance fields in [DXGI_OUTPUT_DESC1](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_6/ns-dxgi1_6-dxgi_output_desc1).
+
+All 31 automated suites passed. On the local 10-bpc HDR monitor, a driver test measured a 1,107-nit display report, verified the initial PQ10 swapchain, switched from manual FP16 to automatic PQ10, and restored manual FP16. Higher-depth provider choices and missing metadata were tested with simulated display reports.
+
+## 0.4.53 - HDR peak brightness
+
+The peak slider now maps scene highlights above paper white into the selected display range. The previous curve used the display peak to shape the incoming highlights as well as scale the output. Raising the peak had little effect on moderate highlights. The real frame and the frame-generation inputs share the revised curve. The HDR status also reports when the presented image lacked a matched native scene capture.
+
+With paper white at 203 nits, a fixed highlight at twice paper white measured 364, 385 and 395 nits in scRGB at peak settings of 1000, 2000 and 4000 before this change. It now measures 364, 568 and 973 nits. Packed 10-bit PQ readbacks agreed within 2 nits. The same test checks a midtone across the sweep, and a separate test checks opaque HUD pixels. All 31 automated suites, HDR swapchain presentation and resize in both formats, and native SR startup passed. Affected-user gameplay confirmation is pending.
+
 ## 0.4.52 - Supplied SR runtime ownership
 
 The contributor confirmed that disabling NVIDIA App overrides restores rendering. At addon startup, a process-local loader hook now redirects strictly matched NVIDIA SR cache paths (`ProgramData/NVIDIA/NGX/models/dlss/versions/<number>/files/<name>.bin`) to the supplied game-level `nvngx_dlss.dll`. The callback does no file I/O, allocation, logging, NGX work or renderer locking. Other folders/providers are untouched. Redirected loads acquire normal loader references, and failures retain the real loader status instead of silently substituting another model.

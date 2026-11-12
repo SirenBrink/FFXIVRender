@@ -137,7 +137,8 @@ void deferred_scene(ID3D11Device *device, ID3D11DeviceContext *immediate, ID3D11
     const FLOAT zero[4]{};
     second->ClearRenderTargetView(clear_view.Get(), zero);
     require(SUCCEEDED(second->FinishCommandList(FALSE, &clear)), "Deferred clear finish failed");
-    second->CopyResource(b.Get(), a.Get());
+    D3D11_BOX full{0, 0, 0, desc.Width, desc.Height, 1};
+    second->CopySubresourceRegion(b.Get(), 0, 0, 0, 0, a.Get(), 0, &full);
     require(SUCCEEDED(second->FinishCommandList(FALSE, &copy)), "Deferred copy finish failed");
     require(!scene::Find(a.Get()) && !scene::Find(b.Get()), "Finished but unexecuted work was published");
     immediate->ExecuteCommandList(copy.Get(), FALSE);
@@ -355,6 +356,18 @@ int main(int argc, char **argv) {
                 if (argc > 2 && std::string_view(argv[2]) == "--deferred")
                     deferred_scene(device.Get(), context.Get(), dlss_color.Get());
                 dlss_color = captured_scene(device.Get(), context.Get(), dlss_color.Get());
+                ComPtr<ID3D11Texture2D> copied;
+                dlss_color->GetDesc(&input_desc);
+                require(SUCCEEDED(device->CreateTexture2D(&input_desc, nullptr, &copied)), "Scene copy allocation failed");
+                D3D11_BOX region{0, 0, 0, input_desc.Width, input_desc.Height, 1};
+                context->CopySubresourceRegion(copied.Get(), 0, 0, 0, 0, dlss_color.Get(), 0, &region);
+                require(bool(xivrender::hdr::scene::Find(copied.Get())), "Explicit full scene copy lost HDR");
+                --region.right;
+                context->CopySubresourceRegion(copied.Get(), 0, 0, 0, 0, dlss_color.Get(), 0, &region);
+                require(!xivrender::hdr::scene::Find(copied.Get()), "Partial overwrite retained stale HDR");
+                ++region.right;
+                context->CopySubresourceRegion(copied.Get(), 0, 0, 0, 0, dlss_color.Get(), 0, &region);
+                dlss_color = copied;
                 xivrender::hdr::DlssInput dlss_input;
                 require(xivrender::hdr::prepare_dlss(context.Get(), dlss_color.Get(), 640, 360, 0, 0, 3840,
                                                      2160, dlss_input),
@@ -437,12 +450,57 @@ int main(int argc, char **argv) {
                           << ", native BufferCount=" << count
                           << ": real HDR output, SDR game buffers, native Present and resize passed\n"
                           << std::flush;
+                // Validate selection against the actual monitor, then restore the manual format.
+                UINT auto_format = DXGI_FORMAT_UNKNOWN;
+                if (count == 1) {
+                    ComPtr<IDXGIOutput> output;
+                    ComPtr<IDXGIOutput6> modern;
+                    DXGI_OUTPUT_DESC1 display{};
+                    require(SUCCEEDED(chain->GetContainingOutput(&output)) && SUCCEEDED(output.As(&modern)) &&
+                            SUCCEEDED(modern->GetDesc1(&display)), "Cannot read the test window's display");
+                    settings.hdr.automatic_display = true;
+                    xivrender::hdr::configure(settings);
+                    xivrender::fg::configure(settings);
+                    require(SUCCEEDED(chain->Present(0, 0)), "Automatic HDR Present failed");
+                    size = sizeof(info);
+                    require(SUCCEEDED(chain->GetPrivateData(xivrender::hdr::output_info, &size, info)), "Automatic output unavailable");
+                    const bool hdr = display.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                    const auto expected = !hdr ? DXGI_FORMAT_R8G8B8A8_UNORM : display.BitsPerColor > 10
+                        ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R10G10B10A2_UNORM;
+                    require(info[0] == UINT(expected), "Automatic format differs from monitor");
+                    auto_format = info[0];
+                    if (hdr && display.MaxLuminance >= 80 && display.MaxLuminance <= 10000)
+                        require(xivrender::hdr::options().peak_nits == display.MaxLuminance, "Wrong automatic peak");
+                    std::cout << xivrender::hdr::display_status() << "\n";
+                    settings.hdr.automatic_display = false;
+                    xivrender::hdr::configure(settings);
+                    xivrender::fg::configure(settings);
+                    require(SUCCEEDED(chain->Present(0, 0)), "Manual HDR restore failed");
+                    size = sizeof(info);
+                    require(SUCCEEDED(chain->GetPrivateData(xivrender::hdr::output_info, &size, info)) &&
+                            info[0] == UINT(mode == xivrender::HdrOutput::Pq10 ? DXGI_FORMAT_R10G10B10A2_UNORM
+                                : DXGI_FORMAT_R16G16B16A16_FLOAT), "Manual HDR format was not restored");
+                }
                 chain.Reset();
                 context->Flush();
                 MSG message{};
                 while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
                     DispatchMessageW(&message);
                 require(!IsWindow(carrier_window), "Private SDR window survived chain teardown");
+                if (auto_format != DXGI_FORMAT_UNKNOWN && mode == xivrender::HdrOutput::ScRgb16Float) {
+                    settings.hdr.automatic_display = true;
+                    xivrender::hdr::configure(settings, true);
+                    xivrender::fg::configure(settings, {}, true);
+                    require(SUCCEEDED(factory->CreateSwapChain(device.Get(), &desc, &chain)),
+                            "Automatic startup chain creation failed");
+                    size = sizeof(info);
+                    require(SUCCEEDED(chain->GetPrivateData(xivrender::hdr::output_info, &size, info))
+                            && info[0] == auto_format, "Wrong automatic format on first frame");
+                    require(SUCCEEDED(chain->Present(0, 0)), "Automatic startup Present failed");
+                    std::cout << "Automatic startup: " << xivrender::hdr::display_status() << "\n";
+                    settings.hdr.automatic_display = false;
+                    chain.Reset();
+                }
                 SetWindowPos(window, nullptr, 0, 0, 3840, 2160, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
         xivrender::hdr::remove_output();

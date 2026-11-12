@@ -22,11 +22,19 @@ struct TransportInfo {
     unsigned swap_effect, buffers;
 };
 HdrSettings options();
+struct DisplayInfo {
+    bool known = false, hdr = false;
+    unsigned bits = 0;
+    float peak = 0;
+};
+void set_display(DisplayInfo);
+HdrSettings display_settings(const Settings &);
+std::string display_status();
 void report(const char *);
 std::string status();
 bool attach(ID3D11DeviceContext *, std::string &error);
 void tag(ID3D11PixelShader *, const void *, size_t);
-void track_dlssg_ui(bool enabled);
+void track_fg_ui(bool enabled);
 void begin_effects(ID3D11Texture2D *, bool before_ui = false);
 void finish_frame();
 void shutdown();

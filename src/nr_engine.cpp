@@ -130,6 +130,14 @@ struct Engine::Impl {
         return nullptr;
     }
 
+    static void apply_tuning(ngx::Parameters &p, const NrPassProfile &tuning) {
+        p.Set("DLSSNR.Intensity", tuning.intensity);
+        p.Set("DLSSNR.LocalStructureStrength", tuning.structure);
+        p.Set("DLSSNR.LocalToneStrength", tuning.tone);
+        p.Set("DLSSNR.SkinStructureStrength", tuning.skin);
+        p.Set("DLSSNR.UseAutoMask", tuning.auto_mask ? 1u : 0u);
+    }
+
     void configure_parameters(unsigned index) {
         auto &p = *parameters[index];
         const auto &tuning = config.profiles[index];
@@ -141,11 +149,7 @@ struct Engine::Impl {
         p.Set("VisibilityNodeMask", 1u);
         p.Set("DLSSNR.Hint.Render.Preset", tuning.preset);
         p.Set("DLSSNR.Style", tuning.style);
-        p.Set("DLSSNR.Intensity", tuning.intensity);
-        p.Set("DLSSNR.LocalStructureStrength", tuning.structure);
-        p.Set("DLSSNR.LocalToneStrength", tuning.tone);
-        p.Set("DLSSNR.SkinStructureStrength", tuning.skin);
-        p.Set("DLSSNR.UseAutoMask", tuning.auto_mask ? 1u : 0u);
+        apply_tuning(p, tuning);
         p.Set("DLSSNR.UICorrection", 0u);
         p.Set("DLSSNR.ControlMask", static_cast<void *>(nullptr));
         for (const auto *prefix : {"Color", "Output", "Depth", "MVec"}) {
@@ -158,6 +162,13 @@ struct Engine::Impl {
         }
     }
 };
+
+static bool valid_profile(const NrPassProfile &p) {
+    return p.preset <= 3 && p.style <= 2 && std::isfinite(p.intensity) && p.intensity >= 0 && p.intensity <= 2 &&
+        std::isfinite(p.structure) && p.structure >= 0 && p.structure <= 2 &&
+        std::isfinite(p.tone) && p.tone >= 0 && p.tone <= 2 &&
+        std::isfinite(p.skin) && p.skin >= -1 && p.skin <= 2;
+}
 
 Engine::Engine() : impl_(std::make_unique<Impl>()) {}
 
@@ -187,10 +198,7 @@ bool Engine::Open(ID3D12Device *device, const EngineConfig &config, std::string 
         return s.reject(error, "NR requires a device, bounded dimensions and absolute private paths");
     for (unsigned i = 0; i < config.passes; ++i) {
         const auto &p = config.profiles[i];
-        if (p.preset > 3 || p.style > 2 || !std::isfinite(p.intensity) || p.intensity < 0 ||
-            p.intensity > 2 || !std::isfinite(p.structure) || p.structure < 0 || p.structure > 2 ||
-            !std::isfinite(p.tone) || p.tone < 0 || p.tone > 2 || !std::isfinite(p.skin) || p.skin < -1 ||
-            p.skin > 2)
+        if (!valid_profile(p))
             return s.reject(error, "NR pass profile is invalid");
     }
     try {
@@ -295,6 +303,14 @@ bool Engine::RecordEvaluate(ID3D12GraphicsCommandList *commands, const Evaluatio
         return s.reject(error, "NR evaluation requires a direct command list on its configured device");
     if (!s.vacant())
         return s.reject(error, "NR frame retirement capacity is busy", busy);
+    if (frame.live_profiles) {
+        for (unsigned i = 0; i < s.config.passes; ++i) {
+            const auto &profile = (*frame.live_profiles)[i];
+            if (!valid_profile(profile) || profile.style != s.config.profiles[i].style ||
+                profile.preset != s.config.profiles[i].preset)
+                return s.reject(error, "Incompatible live NR profile");
+        }
+    }
     if (frame.color == frame.output ||
         !image(s.device.Get(), frame.color, DXGI_FORMAT_R16G16B16A16_FLOAT, s.config.width, s.config.height,
                false) ||
@@ -340,6 +356,10 @@ bool Engine::RecordEvaluate(ID3D12GraphicsCommandList *commands, const Evaluatio
                 s.feedback->ClearOutput(commands, s.pending_descriptors.Get(), i, frame.output);
             }
             auto &p = *s.parameters[i];
+            if (frame.live_profiles && s.config.profiles[i] != (*frame.live_profiles)[i]) {
+                s.config.profiles[i] = (*frame.live_profiles)[i];
+                s.apply_tuning(p, s.config.profiles[i]);
+            }
             p.Set("DLSSNR.Color", color);
             p.Set("DLSSNR.Depth", frame.depth);
             p.Set("DLSSNR.MVec", frame.motion);

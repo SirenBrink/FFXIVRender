@@ -34,6 +34,8 @@ struct Evaluation {
     float feedback = 1.0f;
     unsigned bottleneck_interval = 1;
     bool first_pass_reuse_only = true;
+    const std::array<NrPassProfile, 8> *live_profiles = nullptr; // Consumed during recording.
+
 };
 
 struct EngineStatus {

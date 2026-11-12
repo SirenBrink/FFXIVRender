@@ -112,6 +112,8 @@ const std::vector<Field> &fields() {
     static const std::vector<Field> list = [] {
         std::vector<Field> result = {
             FIELD("general", "logging", logging),
+            FIELD("general", "nr_toggle_key", nr_toggle_key),
+            FIELD("general", "nr_toggle_modifiers", nr_toggle_modifiers),
             FIELD("dlss", "enabled", dlss.enabled),
             FIELD("dlss", "quality", dlss.quality),
             FIELD("dlss", "model_preset", dlss.model_preset),
@@ -159,11 +161,13 @@ const std::vector<Field> &fields() {
             FIELD("hdr", "enabled", hdr.enabled),
             FIELD("hdr", "output", hdr.output),
             FIELD("hdr", "peak_nits", hdr.peak_nits),
+            FIELD("hdr", "automatic_display", hdr.automatic_display),
             FIELD("hdr", "paper_white_nits", hdr.paper_white_nits),
             FIELD("hdr", "black_nits", hdr.black_nits),
             FIELD("hdr", "saturation", hdr.saturation),
             FIELD("hdr", "vibrance", hdr.vibrance),
             FIELD("hdr", "contrast", hdr.contrast),
+            FIELD("hdr", "renodx_grade", hdr.renodx_grade),
             FIELD("hdr", "preserve_reshade_highlights", hdr.preserve_reshade_highlights),
             FIELD("hdr", "screenshot_enabled", hdr.screenshot_enabled),
             FIELD("hdr", "screenshot_profile", hdr.screenshot_profile),
@@ -238,6 +242,8 @@ std::vector<std::string> normalize_settings(Settings &settings) {
             warnings.emplace_back(std::string(name) + ": unknown selection; default restored");
         }
     };
+    range(settings.nr_toggle_key, 0u, 254u, 0u, "general.nr_toggle_key");
+    range(settings.nr_toggle_modifiers, 0u, 7u, 0u, "general.nr_toggle_modifiers");
     enumeration(settings.dlss.quality, 6, defaults.dlss.quality, "dlss.quality");
     enumeration(settings.dlss.model_preset, 13, defaults.dlss.model_preset, "dlss.model_preset");
     enumeration(settings.fg.backend, 3, defaults.fg.backend, "frame_generation.backend");
@@ -312,7 +318,7 @@ std::vector<std::string> normalize_settings(Settings &settings) {
     return warnings;
 }
 
-LoadResult load_settings(const std::filesystem::path &path) {
+LoadResult load_settings(const std::filesystem::path &path, bool require_complete) {
     LoadResult result;
     std::ifstream stream(path, std::ios::binary);
     if (!stream) {
@@ -322,6 +328,8 @@ LoadResult load_settings(const std::filesystem::path &path) {
         return result;
     }
     result.found = true;
+    std::vector<bool> seen(require_complete ? fields().size() : 0);
+    bool has_schema = false;
     std::string section, line;
     unsigned line_number = 0;
     const Settings defaults;
@@ -351,10 +359,12 @@ LoadResult load_settings(const std::filesystem::path &path) {
                 result.warnings.emplace_back("Unsupported settings schema; defaults retained");
                 return result;
             }
+            has_schema = true;
             continue;
         }
         for (const auto &field : fields())
             if (field.section == section && field.key == key) {
+                if (require_complete) seen[&field - fields().data()] = true;
                 if (!field.set(result.settings, value)) {
                     field.set(result.settings, field.get(defaults));
                     result.warnings.emplace_back(section + "." + key + ": malformed value; default restored");
@@ -362,6 +372,8 @@ LoadResult load_settings(const std::filesystem::path &path) {
                 break;
             }
     }
+    if (require_complete && (!has_schema || std::find(seen.begin(), seen.end(), false) != seen.end()))
+        result.warnings.emplace_back("Incomplete settings profile");
     if (stream.bad()) {
         result.settings = defaults;
         result.warnings.emplace_back("Settings read failed; partial settings discarded");

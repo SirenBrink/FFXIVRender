@@ -16,6 +16,23 @@ struct OutputStall {
     }
 };
 
+// Two consecutive low samples release the provider. Require three healthy
+// samples with room for its per-pixel surfaces before recreating it.
+struct MemoryPressure {
+    bool paused = false;
+    unsigned consecutive = 0;
+    void sample(std::uint64_t free_bytes, std::uint64_t pixels) {
+        constexpr std::uint64_t mib = 1024 * 1024;
+        const bool change = paused ? free_bytes >= std::max(512 * mib, pixels * 64)
+                                   : free_bytes < 128 * mib;
+        consecutive = change ? consecutive + 1 : 0;
+        if (consecutive >= (paused ? 3u : 2u)) {
+            paused = !paused;
+            consecutive = 0;
+        }
+    }
+};
+
 struct ActivationBackoff {
     unsigned seconds = 0;
     std::uint64_t next = 0;

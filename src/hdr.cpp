@@ -1,6 +1,7 @@
 #include "xivrender/hdr.hpp"
 #include "xivrender/preview.hpp"
 #include "xivrender/hdr_composition.hpp"
+#include "xivrender/fg_policy.hpp"
 #include "xivrender/d3d11_identity.hpp"
 #include "xivrender/hdr_scene.hpp"
 #include "xivrender/app.hpp"
@@ -16,10 +17,24 @@ namespace xivrender::hdr {
 using Microsoft::WRL::ComPtr;
 namespace {
 std::atomic<bool> enabled{false};
-std::atomic<bool> dlssg_ui{false};
+std::atomic<bool> fg_ui{false};
 std::atomic<bool> presented_scene{false};
 std::mutex options_mutex;
 HdrSettings requested;
+FrameGeneration requested_provider = FrameGeneration::Off;
+DisplayInfo display;
+bool valid_peak() {
+    return std::isfinite(display.peak) && display.peak >= 80 && display.peak <= 10000;
+}
+HdrSettings resolve_display(HdrSettings hdr, FrameGeneration provider) {
+    if (!hdr.automatic_display) return hdr;
+    hdr.enabled = hdr.enabled && display.known && display.hdr;
+    hdr.output = display.bits > 10 && fg::supported_format(provider, DXGI_FORMAT_R16G16B16A16_FLOAT, true)
+        ? HdrOutput::ScRgb16Float : HdrOutput::Pq10;
+    if (display.hdr && valid_peak()) hdr.peak_nits = display.peak;
+    hdr.paper_white_nits = std::min(hdr.paper_white_nits, hdr.peak_nits);
+    return hdr;
+}
 std::string message = "HDR is disabled";
 thread_local bool inside = false;
 struct Entry {
@@ -126,7 +141,7 @@ template <class F> void route(ID3D11DeviceContext *c, F &&original) {
         return;
     }
     const auto preview_draw=[&]{preview::draw(c,original);};
-    if (!active() && !dlssg_ui.load(std::memory_order_relaxed)) { Entry guard; preview_draw(); return; }
+    if (!active() && !fg_ui.load(std::memory_order_relaxed)) { Entry guard; preview_draw(); return; }
     auto record = recording(c);
     if (!tracked(c, record)) {
         original();
@@ -180,7 +195,7 @@ void STDMETHODCALLTYPE on_region(ID3D11DeviceContext *c, ID3D11Resource *d, UINT
     if (!tracked(c, record))
         return;
     Entry guard;
-    scene::Copy(d, s, !sub && !from && !x && !y && !z && !b, c, record ? &record->graph : nullptr);
+    scene::Copy(d, s, !sub && !from && !x && !y && !z, c, record ? &record->graph : nullptr, b);
 }
 void STDMETHODCALLTYPE on_depth_clear(ID3D11DeviceContext*c,ID3D11DepthStencilView*v,UINT flags,FLOAT depth,UINT8 stencil){
     Call call;originals(c).clear_depth(c,v,flags,depth,stencil);
@@ -204,12 +219,14 @@ void STDMETHODCALLTYPE on_clear(ID3D11DeviceContext *c, ID3D11RenderTargetView *
     v->GetResource(&target);
     auto &s = scene::State();
     std::lock_guard lock(s.mutex);
+    if (auto *watch = record ? nullptr : scene::Watched(s, target.Get()))
+        *watch = {target.Get(), "clear"};
     scene::Invalidate(s, record ? &record->graph : nullptr, target.Get());
 }
 HRESULT STDMETHODCALLTYPE on_finish(ID3D11DeviceContext *c, BOOL restore, ID3D11CommandList **out) {
     Call call;
     const auto hr = originals(c).finish(c, restore, out);
-    if (FAILED(hr) || !out || !*out || (!active() && !dlssg_ui))
+    if (FAILED(hr) || !out || !*out || (!active() && !fg_ui))
         return hr;
     auto source = recording(c);
     if (!source)
@@ -226,7 +243,7 @@ HRESULT STDMETHODCALLTYPE on_finish(ID3D11DeviceContext *c, BOOL restore, ID3D11
 }
 void STDMETHODCALLTYPE on_execute(ID3D11DeviceContext *c, ID3D11CommandList *commands, BOOL restore) {
     Call call;
-    auto data = (active() || dlssg_ui) && !inside ? recording(commands) : ComPtr<Recording>{};
+    auto data = (active() || fg_ui) && !inside ? recording(commands) : ComPtr<Recording>{};
     if (!data || c != hooked.Get()) {
         originals(c).execute(c, commands, restore);
         return;
@@ -239,11 +256,11 @@ void STDMETHODCALLTYPE on_execute(ID3D11DeviceContext *c, ID3D11CommandList *com
     if (active()) scene::Publish(data->graph);
 }
 constexpr char hdr_source[] = XIVRENDER_HDR_COMPOSITION_HLSL XIVRENDER_HDR_OUTPUT_HLSL R"(
-cbuffer Settings:register(b0){ uint Width;uint Height;uint Mode;uint HasScene;uint2 Origin;uint HasMask;uint HasEffects;float4 Rect;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint Pq;uint Padding; };
+cbuffer Settings:register(b0){ uint Width;uint Height;uint Mode;uint HasScene;uint2 Origin;uint HasMask;uint HasEffects;float4 Rect;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint Pq;uint Grade; };
 Texture2D<float4> Source:register(t0);Texture2D<float4> Scene:register(t1);Texture2D<float4> Reference:register(t2);Texture2D<float4> Mask:register(t3);Texture2D<float4> Effects:register(t4);
 RWTexture2D<float4> Target:register(u0);
-float3 Decode(float3 v){return float3(v.r<=.04045?v.r/12.92:pow((v.r+.055)/1.055,2.4),v.g<=.04045?v.g/12.92:pow((v.g+.055)/1.055,2.4),v.b<=.04045?v.b/12.92:pow((v.b+.055)/1.055,2.4));}
-float3 encode(float3 v){v=max(v,0);return float3(v.r<=.0031308?v.r*12.92:1.055*pow(v.r,1/2.4)-.055,v.g<=.0031308?v.g*12.92:1.055*pow(v.g,1/2.4)-.055,v.b<=.0031308?v.b*12.92:1.055*pow(v.b,1/2.4)-.055);}
+float3 Decode(float3 v){return sign(v)*pow(abs(v),2.2);}
+float3 encode(float3 v){return pow(max(v,0),1/2.2);}
 float3 compress(float3 v){v=max(v,0);float p=max(v.r,max(v.g,v.b));if(p>.75){float e=p-.75;v*=(.75+.25*e/(.25+e))/p;}return saturate(encode(v));}
 float3 guide(Texture2D<float4> t,float2 uv){uint w,h;t.GetDimensions(w,h);float2 p=(Rect.xy+uv*Rect.zw)*float2(w,h)-.5;int2 a=int2(floor(p));float2 f=frac(p);int2 lo=int2(round(Rect.xy*float2(w,h))),hi=int2(round((Rect.xy+Rect.zw)*float2(w,h)))-1;return lerp(lerp(t.Load(int3(clamp(a,lo,hi),0)).rgb,t.Load(int3(clamp(a+int2(1,0),lo,hi),0)).rgb,f.x),lerp(t.Load(int3(clamp(a+int2(0,1),lo,hi),0)).rgb,t.Load(int3(clamp(a+1,lo,hi),0)).rgb,f.x),f.y);}
 [numthreads(8,8,1)]void Compute(uint3 id:SV_DispatchThreadID){
@@ -259,13 +276,13 @@ float4 Pixel(float4 position:SV_Position):SV_Target{
  uint2 p=uint2(position.xy);float3 s=Source.Load(int3(p,0)).rgb;
  float3 rgb=Decode(saturate(s))*Paper;
  if(HasScene){float3 h=Scene.Load(int3(p,0)).rgb,r=Decode(saturate(Reference.Load(int3(p,0)).rgb));float trans=HasMask?saturate(Mask.Load(int3(p,0)).r):1;float3 before=HasEffects?Decode(saturate(Effects.Load(int3(p,0)).rgb)):0;
- rgb=hdr_compose(rgb/Paper,h,r,trans,before,HasEffects,Paper,Peak);}
+ rgb=hdr_compose(rgb/Paper,h,r,trans,before,HasEffects,Paper,Peak,Grade);}
  return float4(hdr_output(rgb,Paper,Peak,Contrast,Saturation,Vibrance,Black,Pq),1);
 })";
 struct Constants {
     unsigned w, h, mode, has_scene, origin[2], has_mask, has_effects;
     float rect[4], paper, peak, contrast, saturation, vibrance, black;
-    unsigned pq, padding;
+    unsigned pq, grade;
 };
 static_assert(sizeof(Constants) == 80);
 struct Image {
@@ -284,6 +301,7 @@ struct Core {
     ComPtr<ID3D11Buffer> constants;
     Image input, sr_output, scene, reference, effects;
     bool ready = false, scene_valid = false, effects_valid = false, history_claimed = false;
+    bool input_matched = false, scene_matched = false;
     unsigned scene_w = 0, scene_h = 0;
 };
 Core &core() {
@@ -396,6 +414,7 @@ Constants constants(unsigned w, unsigned h) {
     c.w = w;
     c.h = h;
     c.rect[2] = c.rect[3] = 1;
+    c.grade = cfg.renodx_grade;
     c.paper = cfg.paper_white_nits;
     c.peak = cfg.peak_nits;
     c.contrast = cfg.contrast;
@@ -423,12 +442,15 @@ void dispatch(Core &s, const Constants &b, ID3D11ShaderResourceView *a, ID3D11Sh
 void configure(const Settings &s, bool startup) {
     std::lock_guard lock(options_mutex);
     requested = s.hdr;
+    requested_provider = s.fg.enabled ? s.fg.backend : FrameGeneration::Off;
     if (startup) {
+        display = {};
         enabled = s.hdr.enabled;
+        presented_scene = false;
         message = enabled ? "HDR enabled; waiting for scene and HDR presentation" : "HDR is disabled";
     }
 }
-void track_dlssg_ui(bool enable) { dlssg_ui = enable; }
+void track_fg_ui(bool enable) { fg_ui = enable; }
 bool active() {
     return enabled.load();
 }
@@ -451,7 +473,28 @@ bool warmup(ID3D11DeviceContext *c, unsigned w, unsigned h) {
 }
 HdrSettings options() {
     std::lock_guard lock(options_mutex);
-    return requested;
+    return resolve_display(requested, requested_provider);
+}
+HdrSettings display_settings(const Settings &s) {
+    if (!s.hdr.automatic_display) return s.hdr;
+    std::lock_guard lock(options_mutex);
+    return resolve_display(s.hdr, s.fg.enabled ? s.fg.backend : FrameGeneration::Off);
+}
+void set_display(DisplayInfo info) {
+    std::lock_guard lock(options_mutex);
+    display = info;
+}
+std::string display_status() {
+    std::lock_guard lock(options_mutex);
+    if (!display.known) return "Waiting for the game display's HDR information.";
+    if (!display.hdr) return "Windows reports SDR on the game display.";
+    const auto target = resolve_display(requested, requested_provider);
+    std::ostringstream line;
+    line << "Display link: " << display.bits << " bpc. Selected: "
+         << (target.output == HdrOutput::ScRgb16Float ? "16-bit scRGB" : "10-bit PQ")
+         << ", " << std::lround(target.peak_nits) << " nits"
+         << (valid_peak() ? "." : " (manual peak; display peak unavailable).");
+    return line.str();
 }
 void report(const char *text) {
     std::lock_guard lock(options_mutex);
@@ -622,8 +665,11 @@ bool prepare_dlss(ID3D11DeviceContext *c, ID3D11Texture2D *n, unsigned w, unsign
     b.origin[0] = x;
     b.origin[1] = y;
     if (captured &&
-        (!captured->srv || captured->crop[2] <= 0 || captured->crop[3] <= 0 ||
+        (!captured->srv || !captured->reference || captured->crop[2] <= 0 || captured->crop[3] <= 0 ||
          std::abs(double(captured->crop[2]) * h - double(captured->crop[3]) * w) > 2.0 * std::max(w, h)))
+        captured.reset();
+    auto ref = captured ? view(s, captured->reference.Get()) : nullptr;
+    if (!ref)
         captured.reset();
     if (captured) {
         b.has_scene = 1;
@@ -631,10 +677,8 @@ bool prepare_dlss(ID3D11DeviceContext *c, ID3D11Texture2D *n, unsigned w, unsign
             b.rect[i] = captured->crop[i] / float(i % 2 ? captured->height : captured->width);
     }
     Guard guard(s);
-    ComPtr<ID3D11ShaderResourceView> ref;
-    if (captured)
-        ref = view(s, captured->reference.Get());
     dispatch(s, b, src.Get(), captured ? captured->srv.Get() : nullptr, ref.Get(), s.input.uav.Get());
+    s.input_matched = b.has_scene != 0;
     s.history_claimed = true;
     out = {s.input.texture, s.sr_output.texture, s.scene.texture, w, h};
     report(captured ? "RenoDX scene HDR feeding native DLSS"
@@ -699,13 +743,14 @@ bool finish_dlss(ID3D11DeviceContext *c, ID3D11Texture2D *n, unsigned w, unsigne
     D3D11_BOX full{0, 0, 0, w, h, 1};
     s.context->CopySubresourceRegion(n, 0, x, y, 0, s.reference.texture.Get(), 0, &full);
     s.scene_valid = true;
+    s.scene_matched = s.input_matched;
     s.scene_w = w;
     s.scene_h = h;
     return true;
 }
 
 void begin_effects(ID3D11Texture2D *t, bool before_ui) {
-    if (!before_ui && (active() || dlssg_ui)) ui::SealFrame();
+    if (!before_ui && (active() || fg_ui)) ui::SealFrame();
     if (!active()) return;
     auto &s = core();
     std::lock_guard lock(s.mutex);
@@ -736,7 +781,7 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
     auto b = constants(w, h);
     b.pq = pq ? 1u : 0u;
     b.has_scene = s.scene_valid && s.scene_w == w && s.scene_h == h;
-    if (!hudless) presented_scene = b.has_scene != 0;
+    if (!hudless) presented_scene = b.has_scene && s.scene_matched;
     b.has_mask = mask ? 1u : 0u;
     b.has_effects = effects_before ? (effects && options().preserve_reshade_highlights ? 1u : 0u)
                                   : (s.effects_valid ? 1u : 0u);
@@ -766,7 +811,7 @@ void finish_frame() {
     s.effects_valid = false;
 }
 void shutdown() {
-    dlssg_ui = false;
+    fg_ui = false;
     enabled = false;
     std::lock_guard hooks_lock(hook_mutex);
     for (auto *t : native_hook_targets)

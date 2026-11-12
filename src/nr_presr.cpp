@@ -41,10 +41,16 @@ bool PreSr::Generate(ID3D11Device *d, Pipeline &pipeline, const FrameInput &inpu
         desc.Height=std::max(f.output_height,input.model_reference_height); desc.Format=source.Format;
         desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
         desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(d->CreateTexture2D(&desc,nullptr,&clean)) || FAILED(d->CreateTexture2D(&desc,nullptr,&edited)) ||
-            FAILED(d->CreateShaderResourceView(clean.Get(),nullptr,&clean_view)) ||
-            FAILED(d->CreateShaderResourceView(edited.Get(),nullptr,&edited_view))) {
-            Reset(); error="PreSR private input allocation failed"; return false;
+        HRESULT hr = d->CreateTexture2D(&desc, nullptr, &clean);
+        if (SUCCEEDED(hr)) hr = d->CreateTexture2D(&desc, nullptr, &edited);
+        if (SUCCEEDED(hr)) hr = d->CreateShaderResourceView(clean.Get(), nullptr, &clean_view);
+        if (SUCCEEDED(hr)) hr = d->CreateShaderResourceView(edited.Get(), nullptr, &edited_view);
+        if (FAILED(hr)) {
+            Reset();
+            settings = cfg;
+            error = "PreSR private input allocation failed: " + std::to_string(hr);
+            pipeline.Fault(error);
+            return false;
         }
     }
     ComPtr<ID3D11DeviceContext> context; d->GetImmediateContext(&context);

@@ -7,6 +7,7 @@
 #include "xivrender/process_modules.hpp"
 #include "xivrender/local_dlss.hpp"
 #include "xivrender/native_nr.hpp"
+#include "xivrender/nr_shortcut.hpp"
 #include "xivrender/hdr.hpp"
 #include "xivrender/screenshots.hpp"
 #include "xivrender/screenshot_trigger.hpp"
@@ -208,7 +209,7 @@ void log_summary(const char *reason) {
     if (settings_snapshot().hdr.enabled)
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
-    log_message("Rendering status (XIVRender 0.4.52; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.4.58; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -395,19 +396,24 @@ void request_settings(const Settings &desired) {
         previous = app().settings;
         app().settings = normalized;
     }
-    configure_logging(normalized.logging);
+    if (previous.logging != normalized.logging) configure_logging(normalized.logging);
     // Re-emit the current blocker even if logging was off during discovery.
     // This is a snapshot only: logging changes must not reset rendering.
     if (normalized.logging && !previous.logging) log_summary("logging enabled");
-    auto previous_rendering = previous;
-    previous_rendering.logging = normalized.logging;
-    if (previous_rendering == normalized) return;
-    hdr::configure(normalized);
-    preview::configure(app().native_allowed && app().preview_allowed && normalized.preview.dlss,normalized.preview.nr_instance_limit);
-    preview::effects::configure(normalized.preview.dlss && normalized.preview.effects);
-    screenshots::configure(normalized.hdr.enabled && normalized.hdr.screenshot_enabled,
-                           normalized.hdr.screenshot_profile==ScreenshotProfile::IccOnlyPq);
-    fg::configure(normalized);
+    if (previous.hdr != normalized.hdr || previous.fg != normalized.fg)
+        hdr::configure(normalized);
+    if (previous.preview != normalized.preview) {
+        preview::configure(app().native_allowed && app().preview_allowed && normalized.preview.dlss,
+                           normalized.preview.nr_instance_limit);
+        preview::effects::configure(normalized.preview.dlss && normalized.preview.effects);
+    }
+    if (previous.hdr.enabled != normalized.hdr.enabled ||
+        previous.hdr.screenshot_enabled != normalized.hdr.screenshot_enabled ||
+        previous.hdr.screenshot_profile != normalized.hdr.screenshot_profile)
+        screenshots::configure(normalized.hdr.enabled && normalized.hdr.screenshot_enabled,
+                               normalized.hdr.screenshot_profile == ScreenshotProfile::IccOnlyPq);
+    if (previous.fg != normalized.fg || previous.dlss != normalized.dlss || previous.hdr != normalized.hdr)
+        fg::configure(normalized);
     if (previous.dlss != normalized.dlss) {
         ffxiv::finish_frame();
         const auto epoch = ++app().epoch;
@@ -418,7 +424,7 @@ void request_settings(const Settings &desired) {
                     ", automatic mip=" + std::to_string(normalized.dlss.automatic_mip_bias));
         ffxiv::settings_changed();
     }
-    if (previous.nr != normalized.nr)
+    if (previous.nr.enabled != normalized.nr.enabled || previous.nr.runtime_id != normalized.nr.runtime_id)
         log_message("NR request: enabled=" + std::to_string(normalized.nr.enabled) + ", runtime=" +
                     normalized.nr.runtime_id + ", model_scale=" + std::to_string(normalized.nr.model_scale) +
                     ", passes=" + std::to_string(normalized.nr.passes) +
@@ -477,6 +483,20 @@ bool load_nr_slot(unsigned slot, NeuralRenderingSettings &nr, std::string &error
     return load_nr_profile(app().root / L"XIVRender/profiles" / ("NR-" + std::to_string(slot) + ".ini"), nr,
                            error);
 }
+bool save_full_slot(unsigned slot, const Settings &settings, std::string &error) {
+    if (slot < 1 || slot > 8) { error = "Invalid settings profile slot"; return false; }
+    return save_settings(app().root / L"XIVRender/profiles" / ("Settings-" + std::to_string(slot) + ".ini"), settings, error);
+}
+bool load_full_slot(unsigned slot, Settings &settings, std::string &error) {
+    if (slot < 1 || slot > 8) { error = "Invalid settings profile slot"; return false; }
+    const auto profile = load_settings(app().root / L"XIVRender/profiles" / ("Settings-" + std::to_string(slot) + ".ini"), true);
+    if (!profile.found || !profile.warnings.empty()) {
+        error = profile.warnings.empty() ? "Settings profile slot is empty" : profile.warnings.front();
+        return false;
+    }
+    settings = profile.settings;
+    return true;
+}
 bool save_requested_settings(std::string &error) {
     return save_settings(app().config, settings_snapshot(), error);
 }
@@ -485,6 +505,22 @@ void request_rescan() {
 }
 void on_reshade_present(reshade::api::effect_runtime *runtime) {
     if(app().stopping || preview::effects::private_call() || runtime->get_device()->get_api()!=reshade::api::device_api::d3d11)return;
+    // Poll only the foreground game runtime; private previews and secondary windows must never toggle NR.
+    if (app().main_window && app().main_window == runtime->get_hwnd() && app().native_allowed) {
+        auto &state = app();
+        unsigned key, modifiers;
+        {
+            std::lock_guard lock(state.mutex);
+            key = state.settings.nr_toggle_key;
+            modifiers = state.settings.nr_toggle_modifiers;
+        }
+        static NrShortcut shortcut;
+        if (shortcut.poll(*runtime, key, modifiers, GetForegroundWindow() == state.main_window)) {
+            auto settings = settings_snapshot();
+            settings.nr.enabled = !settings.nr.enabled;
+            request_settings(settings);
+        }
+    }
     preview::effects::observe(runtime);
     depth::finish_frame(runtime);
     screenshots::poll_key(runtime,[](auto*r,const char*s,const char*k,char*v,size_t*n){return reshade::get_config_value(r,s,k,v,n);},app().root);
@@ -510,7 +546,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     app().settings = loaded.settings;
     configure_logging(app().settings.logging);
     native_nr::set_root(app().root);
-    log_message("0.4.52: supplied DLSS runtime selection and process-local NVIDIA SR override filtering");
+    log_message("0.4.58: XeFG HUD, dynamic factor, HDR and memory recovery");
     for (const auto &warning : loaded.warnings)
         log_message(warning);
     if (MH_Initialize() != MH_OK) {

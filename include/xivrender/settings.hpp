@@ -106,6 +106,7 @@ inline NrPassProfile nr_pass_profile(const NeuralRenderingSettings &s, unsigned 
 
 struct HdrSettings {
     bool enabled = false;
+    bool automatic_display = false;
     HdrOutput output = HdrOutput::Pq10;
     float peak_nits = 1000.0f;
     float paper_white_nits = 203.0f;
@@ -113,6 +114,7 @@ struct HdrSettings {
     float saturation = 1.0f;
     float vibrance = 0.0f;
     float contrast = 1.0f;
+    bool renodx_grade = true;
     bool preserve_reshade_highlights = true;
     bool screenshot_enabled = true;
     ScreenshotProfile screenshot_profile = ScreenshotProfile::IccOnlyPq;
@@ -139,6 +141,8 @@ struct PreviewSettings {
 
 struct Settings {
     bool logging = true;
+    unsigned nr_toggle_key = 0;
+    unsigned nr_toggle_modifiers = 0; // Ctrl = 1, Shift = 2, Alt = 4.
     DlssSettings dlss;
     FrameGenerationSettings fg;
     NeuralRenderingSettings nr;
@@ -157,7 +161,7 @@ struct LoadResult {
 // Invalid fields are restored independently to their defaults. No runtime
 // request is applied here: adapters must still validate their capabilities.
 std::vector<std::string> normalize_settings(Settings &settings);
-LoadResult load_settings(const std::filesystem::path &path);
+LoadResult load_settings(const std::filesystem::path &path, bool require_complete = false);
 // Rejects invalid settings; a failed write leaves the previous file intact.
 bool save_settings(const std::filesystem::path &path, const Settings &settings, std::string &error);
 
