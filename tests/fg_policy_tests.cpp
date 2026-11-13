@@ -142,11 +142,40 @@ int main() {
     DynamicFactor capped;
     capped.update(40, 120, 6, false, 5, 0);
     for (unsigned t = 40; t <= 4000; t += 40)
-        assert(capped.update(1000. * 5 / 120, 120, 6, true, 5, t, true, true) == 5);
-    assert(capped.update(1000. * 5 / 120, 120, 6, true, 5, 4040, true, true) == 4);
+        assert(capped.update(1000. * 5 / 120, 120, 6, true, 5, t, true) == 5);
+    assert(capped.update(1000. * 5 / 120, 120, 6, true, 5, 4040, true) == 4);
     for (unsigned t = 4080; t <= 4520; t += 40)
-        assert(capped.update(42, 120, 6, true, 5, t, true, true) == 4);
-    assert(capped.update(42, 120, 6, true, 5, 4560, true, true) == 5);
+        assert(capped.update(42, 120, 6, true, 5, t, true) == 4);
+    assert(capped.update(42, 120, 6, true, 5, 4560, true) == 5);
+    // A 144 FPS target with an external 135 FPS ceiling. The source speeds up
+    // at lower factors, until 3X is the minimum that can maintain throughput.
+    DynamicFactor external_limit;
+    unsigned live_factor = external_limit.update(44, 144, 6, false, 6, 0);
+    for (unsigned t = 40; t <= 30000; t += 40) {
+        const double interval = std::max(20., 1000. * live_factor / 135.) + (t % 80 ? .6 : -.6);
+        live_factor = external_limit.update(interval, 144, 6, true, 6, t, true);
+    }
+    assert(live_factor == 3);
+    unsigned sustained_six = 0;
+    for (unsigned t = 30040; t <= 51000; t += 40) {
+        live_factor = external_limit.update(45., 144, 6, true, 6, t, true);
+        if (t >= 38000 && live_factor == 6) ++sustained_six;
+    }
+    // A failed downshift can occupy 0.5 s before rollback.
+    assert(live_factor == 6 && sustained_six > 290);
+    DynamicFactor background_limit;
+    unsigned background_factor = background_limit.update(200, 144, 6, false, 6, 0);
+    for (unsigned t = 200; t <= 30000; t += 100) {
+        const double interval = 1000. * background_factor / 30.;
+        background_factor = background_limit.update(interval, 144, 6, true, 6, t, true);
+    }
+    assert(background_factor == 2);
+    // Focus returns. At 40 real FPS the previous background target would
+    // leave the foreground at 2X/80 indefinitely.
+    for (unsigned t = 30040; t <= 48000; t += 40)
+        background_factor = background_limit.update(std::max(25., 1000. * background_factor / 144.),
+                                                   144, 6, true, 6, t, true);
+    assert(background_factor == 4);
     DynamicFactor boundary;
     for (std::uint64_t now = 0; now < 20000; now += 16)
         assert(boundary.update(now % 32 ? 16 : 17, 120, 4, true, 2, now) == 2);

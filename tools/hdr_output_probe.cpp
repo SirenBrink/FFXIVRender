@@ -105,6 +105,69 @@ ComPtr<ID3D11Texture2D> captured_scene(ID3D11Device *device, ID3D11DeviceContext
             "Native scene draw was not captured through ReShade");
     return target;
 }
+// Exercise the reported DLSS extents in padded native textures. Seed FP16
+// scene and SDR reference with different values so an SDR fallback cannot pass.
+void scaled_scene(ID3D11Device *device, ID3D11DeviceContext *context) {
+    using namespace xivrender::hdr;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = 3840; desc.Height = 2160;
+    desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    const auto texture = [&] {
+        ComPtr<ID3D11Texture2D> result;
+        require(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &result)), "Scaled input allocation failed");
+        return result;
+    };
+    auto src = texture(), dst = texture();
+    auto slot = std::make_shared<scene::Slot>();
+    require(scene::Allocate(*slot, device, desc), "Scaled HDR allocation failed");
+    std::vector<std::array<std::uint16_t, 4>> pixels(size_t(desc.Width) * desc.Height);
+    for (unsigned y = 0; y < desc.Height; ++y)
+        for (unsigned x = 0; x < desc.Width; ++x)
+            pixels[size_t(y)*desc.Width+x] = {std::uint16_t(x%2 ? 0x4000 : 0x3e00),
+                std::uint16_t(y%2 ? 0x3e00 : 0x4000), 0x4000, 0x3c00};
+    context->UpdateSubresource(slot->hdr.Get(), 0, nullptr, pixels.data(), desc.Width*8, 0);
+    std::fill(pixels.begin(), pixels.end(), std::array<std::uint16_t,4>{0x3800,0x3800,0x3800,0x3c00});
+    context->UpdateSubresource(slot->reference.Get(), 0, nullptr, pixels.data(), desc.Width*8, 0);
+    context->UpdateSubresource(src.Get(), 0, nullptr, pixels.data(), desc.Width*8, 0);
+    auto &state = scene::State();
+    state.aliases[src.Get()] = {src, slot};
+    DlssInput input;
+    for (const auto extent : {std::array<UINT,2>{3840,2160}, {2954,1662}, {2560,1440}, {3424,1926}}) {
+        const auto [w,h] = extent;
+        const UINT left = w == desc.Width ? 0 : 7, top = left ? 11 : 0;
+        const UINT x = left ? 13 : 0, y = left ? 18 : 0;
+        slot->crop = {float(left),float(top),float(w),float(h)};
+        const D3D11_BOX box{left,top,0,left+w,top+h,1};
+        context->CopySubresourceRegion(dst.Get(),0,x,y,0,src.Get(),0,&box);
+        require(prepare_dlss(context,dst.Get(),w,h,x,y,3840,2160,input), "Scaled HDR input preparation failed");
+        require(status().find("feeding native DLSS") != std::string::npos, "Scaled copy lost scene HDR");
+        D3D11_TEXTURE2D_DESC staging_desc = desc;
+        staging_desc.Width = staging_desc.Height = 1;
+        staging_desc.BindFlags = 0; staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> sample;
+        require(SUCCEEDED(device->CreateTexture2D(&staging_desc,nullptr,&sample)), "Scaled readback allocation failed");
+        for (const auto at : {std::array<UINT,2>{0,0}, {w/2,h/2}, {w-1,h-1}}) {
+            D3D11_BOX pixel{at[0],at[1],0,at[0]+1,at[1]+1,1};
+            context->CopySubresourceRegion(sample.Get(),0,0,0,0,input.color.Get(),0,&pixel);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            require(SUCCEEDED(context->Map(sample.Get(),0,D3D11_MAP_READ,0,&mapped)), "Scaled readback failed");
+            const auto value = static_cast<const std::uint16_t *>(mapped.pData);
+            // gamma 2.2 decoding: 2.0 -> 4.59, 1.5 -> 2.44.
+            const bool correct = value[0] > 0x4000 && value[1] > 0x4000 &&
+                (value[0] > 0x4400) == bool((left+at[0])%2) &&
+                (value[1] > 0x4400) == !bool((top+at[1])%2);
+            context->Unmap(sample.Get(),0);
+            require(correct, "Scaled DLSS colour lost FP16 intensity or sampled the wrong texel");
+        }
+        if (x)
+            require(!scene::Find(dst.Get(),x-1,y,w,h), "Scaled input exposed stale pixels outside copy");
+    }
+    finish_frame();
+    std::cout << "PASS: DLAA, Ultra Quality, Quality and DRS FP16 subrects in a 4K texture\n";
+}
 void deferred_scene(ID3D11Device *device, ID3D11DeviceContext *immediate, ID3D11Texture2D *source) {
     using namespace xivrender::hdr;
     scene::EndFrame();
@@ -167,6 +230,20 @@ void deferred_scene(ID3D11Device *device, ID3D11DeviceContext *immediate, ID3D11
     immediate->ExecuteCommandList(root.Get(), TRUE);
     immediate->ExecuteCommandList(copy.Get(), TRUE);
     require(bool(scene::Find(b.Get())), "Cached scene lists failed to replay");
+    // Replay a cached copy against the source viewport from this execution.
+    // A later DRS shrink must not expose pixels from a previous wider frame.
+    const D3D11_BOX part{17,9,0,497,279,1};
+    second->CopySubresourceRegion(b.Get(), 0, 23, 19, 0, a.Get(), 0, &part);
+    ComPtr<ID3D11CommandList> partial;
+    require(SUCCEEDED(second->FinishCommandList(FALSE, &partial)), "Partial copy list finish failed");
+    immediate->ExecuteCommandList(partial.Get(), FALSE);
+    require(bool(scene::Find(b.Get(),23,19,480,270)) && !scene::Find(b.Get(),22,19,480,270),
+            "Deferred partial HDR copy has incorrect destination coverage");
+    auto source_capture = scene::Find(a.Get());
+    source_capture->crop[2] = 400;
+    immediate->ExecuteCommandList(partial.Get(), FALSE);
+    require(bool(scene::Find(b.Get(),23,19,383,270)) && !scene::Find(b.Get(),23,19,384,270),
+            "Cached copy ignored the current source viewport");
     immediate->ExecuteCommandList(clear.Get(), FALSE);
     require(!scene::Find(b.Get()) && bool(scene::Find(a.Get())),
             "Deferred clear failed to invalidate only its target");
@@ -356,6 +433,10 @@ int main(int argc, char **argv) {
                 if (argc > 2 && std::string_view(argv[2]) == "--deferred")
                     deferred_scene(device.Get(), context.Get(), dlss_color.Get());
                 dlss_color = captured_scene(device.Get(), context.Get(), dlss_color.Get());
+                if (count == 1 && mode == xivrender::HdrOutput::Pq10) {
+                    scaled_scene(device.Get(), context.Get());
+                    dlss_color = captured_scene(device.Get(), context.Get(), dlss_color.Get());
+                }
                 ComPtr<ID3D11Texture2D> copied;
                 dlss_color->GetDesc(&input_desc);
                 require(SUCCEEDED(device->CreateTexture2D(&input_desc, nullptr, &copied)), "Scene copy allocation failed");
@@ -364,7 +445,10 @@ int main(int argc, char **argv) {
                 require(bool(xivrender::hdr::scene::Find(copied.Get())), "Explicit full scene copy lost HDR");
                 --region.right;
                 context->CopySubresourceRegion(copied.Get(), 0, 0, 0, 0, dlss_color.Get(), 0, &region);
-                require(!xivrender::hdr::scene::Find(copied.Get()), "Partial overwrite retained stale HDR");
+                require(bool(xivrender::hdr::scene::Find(copied.Get(), 0, 0, 639, 360)),
+                        "Partial scene copy lost its active subrect");
+                require(!xivrender::hdr::scene::Find(copied.Get(), 0, 0, 640, 360),
+                        "Partial overwrite exposed a stale HDR column");
                 ++region.right;
                 context->CopySubresourceRegion(copied.Get(), 0, 0, 0, 0, dlss_color.Get(), 0, &region);
                 dlss_color = copied;

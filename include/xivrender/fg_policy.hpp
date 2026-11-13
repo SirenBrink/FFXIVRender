@@ -74,10 +74,11 @@ class DynamicFactor {
     std::uint64_t changed_ = 0, candidate_since_ = 0;
     unsigned candidate_ = 0, current_ = 2, target_ = 0;
     bool tracking_ = false, probing_ = false;
-    std::uint64_t probe_after_ = 0, at_cap_since_ = 0;
+    std::uint64_t probe_after_ = 0;
+    double probe_reference_ = 0, learned_target_ = 0;
   public:
     unsigned update(double ms, unsigned target, unsigned maximum, bool enabled, unsigned fixed,
-                    std::uint64_t now, bool fast_downshift = false, bool output_limited = false) {
+                    std::uint64_t now, bool fast_downshift = false) {
         const auto ceiling = std::max(2u, maximum);
         const auto bounded = std::clamp(current_, 2u, ceiling);
         if (!enabled) {
@@ -87,37 +88,51 @@ class DynamicFactor {
         }
         if (!tracking_ || bounded != current_ || target != target_) {
             current_ = bounded; target_ = target; changed_ = now;
-            average_ = 0; candidate_ = 0; tracking_ = true; probing_ = false; at_cap_since_ = 0; probe_after_ = now + 4000;
+            average_ = 0; candidate_ = 0; tracking_ = true; probing_ = false; learned_target_ = 0; probe_after_ = now + 4000;
         }
         if (!std::isfinite(ms) || ms < 1 || ms > 250 || !target || now < changed_) {
             average_ = 0; candidate_ = 0; changed_ = now;
+            if (probing_) current_ = std::min(ceiling, current_ + 1);
+            probing_ = false; learned_target_ = 0; probe_after_ = now + 4000;
             return current_;
         }
         // Port the locally tested OptiScaler policy: elapsed-time smoothing,
         // asymmetric headroom and dwell, one step at a time, 3s between changes.
         average_ += average_ ? (ms - average_) * (1.0 - std::exp(-ms / 500.0)) : ms;
         const auto fps = 1000.0 / average_;
-        // At the cap, wall time includes the limiter. Try one lower factor
-        // after stable delivery; promptly restore it if the target is missed.
-        const bool at_cap = fast_downshift && output_limited &&
-                            std::abs(fps * current_ - target) <= target * .025;
-        if (!at_cap) at_cap_since_ = 0;
-        else if (!at_cap_since_) at_cap_since_ = now;
-        if (at_cap && current_ > 2 && !probing_ && now - at_cap_since_ >= 2000 && now >= probe_after_ &&
-            now - changed_ >= 4000) {
-            --current_; probing_ = true; at_cap_since_ = 0; changed_ = now; candidate_ = 0; average_ = 0;
-            return current_;
-        }
-        if (probing_ && now - changed_ >= 500) {
+        const double output = fps * current_;
+        // A driver, the game, XeLL or VRR can pace the real frames. Try a lower
+        // factor against the throughput we actually delivered, including when an
+        // external limit is below the requested target.
+        if (probing_) {
+            if (now - changed_ < 500) return current_;
             probing_ = false;
-            if (fps * current_ < target * .93) {
+            if (output < probe_reference_ * .96) {
                 current_ = std::min(ceiling, current_ + 1);
-                probe_after_ = now + 30000; changed_ = now; candidate_ = 0; average_ = 0;
+                changed_ = now;
+                probe_after_ = now + 8000;
+                candidate_ = 0;
+                average_ = 0;
                 return current_;
             }
+            learned_target_ = probe_reference_;
         }
+        if (fast_downshift && current_ > 2 && now >= probe_after_ && now - changed_ >= 4000 &&
+            (current_ == ceiling || output >= (learned_target_ ? learned_target_ : target) * .93)) {
+            probe_reference_ = std::min<double>(output, target);
+            --current_;
+            changed_ = now;
+            candidate_ = 0;
+            average_ = 0;
+            probing_ = true;
+            return current_;
+        }
+        // A higher rate can signal that a background or driver cap was lifted.
+        // Resume seeking the configured target, even when 2X currently falls short.
+        if (learned_target_ && output > learned_target_ * 1.08) learned_target_ = 0;
+        const double delivery_target = learned_target_ ? learned_target_ : target;
         unsigned wanted = current_;
-        if (current_ < ceiling && fps * current_ < target * .93) ++wanted;
+        if (current_ < ceiling && output < delivery_target * .93) ++wanted;
         else {
             const double headroom = fast_downshift ? 1.05 : 1.10;
             while (wanted > 2 && fps * (wanted - 1) > target * headroom) {

@@ -278,7 +278,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     static std::string save_message;
     bool changed = false;
 
-    ImGui::TextUnformatted("XIVRender 0.4.58");
+    ImGui::TextUnformatted("XIVRender 0.4.60");
     if (!status.evaluations)
         ImGui::TextWrapped("Enable DLSS in FFXIV's graphics settings to use these controls.");
     ImGui::TextWrapped("%s", rendering_status::dlss(status, GetTickCount64()).c_str());
@@ -620,7 +620,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
             ImGui::TextWrapped("%s", status.signatures.c_str());
     }
     if (ImGui::Button("Copy rendering status")) {
-        const auto details = std::string("XIVRender 0.4.58\n") +
+        const auto details = std::string("XIVRender 0.4.60\n") +
             rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message, GetTickCount64()) +
             "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status();
         ImGui::SetClipboardText(details.c_str());

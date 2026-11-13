@@ -107,6 +107,7 @@ struct Audit {
     std::mutex mutex;
     bool enabled = true;
     bool timing_only = false;
+    bool hud_panel = false;
     float limit=0;
     bool uniform=false;
     bool factor_cycle=false,gpu_vary=false;
@@ -427,6 +428,7 @@ struct Audit {
         unsigned motion_advances = 0;
         double minimum_advance = std::numeric_limits<double>::infinity(), maximum_advance = 0;
         double previous_centroid = -1;
+        unsigned panel_rows = 0, damaged_panel_rows = 0;
         double excess_mass=0, partial_pixels=0;unsigned quality_samples=0;
         std::vector<double> centroid_positions;
         std::vector<bool> seen(submitted + 1);
@@ -442,6 +444,18 @@ struct Audit {
                 const auto *p = pixels + (row ? sample->second_row : 0) + std::size_t(x) * 4;
                 return std::array<unsigned, 3>{p[bgra ? 2 : 0], p[1], p[bgra ? 0 : 2]};
             };
+            if (hud_panel && observations > 10) {
+                ++panel_rows;
+                // Green is confined to the translucent panel on this row. Check
+                // both inside and outside its vertical edges on every Present.
+                bool damaged = false;
+                for (unsigned x = 180; x < 420; ++x) {
+                    const auto green = rgb(x, 0)[1];
+                    if (x >= 200 && x < 400) damaged |= green < 90 || green > 145;
+                    else damaged |= green > 50;
+                }
+                if (damaged) ++damaged_panel_rows;
+            }
             unsigned code = 0;
             bool exact_code = true;
             for (unsigned bit = 0; bit < 16; ++bit) {
@@ -513,6 +527,11 @@ struct Audit {
                 }
                 previous_centroid = centroid;
             }
+        }
+        if (hud_panel) {
+            std::cout << "Translucent HUD edge damage: " << damaged_panel_rows << "/" << panel_rows << " rows\n";
+            require(panel_rows > submitted && damaged_panel_rows == 0, "Generated frames lost translucent HUD coverage");
+            require(status.rest_captures >= submitted - 2, "Missing REST scene captures in HUD fixture");
         }
         auto distinct_positions = centroid_positions;
         if(foreground_step==16){
@@ -745,7 +764,7 @@ int wmain(int argc, wchar_t **argv) {
     try {
         require(argc >= 3, "Usage: fg_sequence_probe runtime backend[1=DLSSG/2=XeFG/3=FSR] "
                            "[factor=2] [frames=120] [width=1280] [height=720] "
-                           "[--dynamic] [--timing-only]");
+                           "[--dynamic] [--timing-only] [--hud-panel]");
         const unsigned backend = unsigned(_wtoi(argv[2]));
         const unsigned factor = argc > 3 ? unsigned(_wtoi(argv[3])) : 2;
         const unsigned frames = argc > 4 ? unsigned(_wtoi(argv[4])) : 120;
@@ -755,9 +774,10 @@ int wmain(int argc, wchar_t **argv) {
         float limit=0;
         bool gpu_cadence=false,uniform=false,factor_cycle=false,gpu_vary=false,record_timing=false;
         unsigned gpu_period=28;
-        bool display_test=false;
+        bool display_test=false, hud_panel=false;
         for (int index = 7; index < argc; ++index) {
             const std::wstring_view flag(argv[index]);
+            if(flag==L"--hud-panel"){hud_panel=true;camera_pan=true;continue;}
             if(flag==L"--display-test"){display_test=true;continue;}
             if(flag==L"--fast-motion"){foreground_step=16;foreground_width=96;foreground_half_width=47.5;continue;}
             if(flag==L"--gpu-cadence"){gpu_cadence=true;continue;}
@@ -773,6 +793,7 @@ int wmain(int argc, wchar_t **argv) {
             dynamic |= flag == L"--dynamic";
             timing_only |= flag == L"--timing-only";
         }
+        require(!hud_panel || (backend == 2 && !timing_only), "HUD panel test requires a XeFG pixel readback");
         require(backend >= 1 && backend <= 3 && factor >= 2 && factor <= 6,
                 "Invalid provider or requested FG multiplier");
         require(backend != 3 || factor == 2 || enabler, "FSR FG currently supports 2X only");
@@ -813,6 +834,7 @@ int wmain(int argc, wchar_t **argv) {
         checked(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Sequence probe DXGI factory");
         Audit observer;
         observer.window = window;
+        observer.hud_panel = hud_panel;
         observer.timing_only = timing_only;observer.limit=limit;observer.uniform=uniform;
         observer.factor_cycle=factor_cycle;observer.gpu_vary=gpu_vary;
         observer.initial_factor=factor;observer.gpu_period=gpu_period;
@@ -870,6 +892,7 @@ int wmain(int argc, wchar_t **argv) {
             auto scene = texture(device.Get(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM);
             auto depth = texture(device.Get(), padded_width, padded_height, DXGI_FORMAT_R32_FLOAT);
             auto motion = texture(device.Get(), padded_width, padded_height, DXGI_FORMAT_R32G32_FLOAT);
+            auto finished = hud_panel ? texture(device.Get(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM) : nullptr;
             ComPtr<ID3D11Resource> final_resource;
             output.target()->GetResource(&final_resource);
             ComPtr<ID3D11Texture2D> final;
@@ -990,7 +1013,20 @@ int wmain(int argc, wchar_t **argv) {
                         std::fill_n(pixels.data() + std::size_t(y) * width + 8 + bit * 8, 8,
                                     frame & (1u << bit) ? std::array<unsigned char, 4>{230, 13, 13, 255}
                                                         : std::array<unsigned char, 4>{13, 13, 230, 255});
-                context->UpdateSubresource(final.Get(), 0, nullptr, pixels.data(), width * 4, 0);
+                if (hud_panel) {
+                    xivrender::fg::before_effects(scene.Get());
+                    xivrender::fg::rest_capture(scene.Get(), frame);
+                    for (unsigned y = 4; y < 20; ++y)
+                        for (unsigned x = 200; x < 400; ++x) {
+                            auto &pixel = pixels[std::size_t(y) * width + x];
+                            for (unsigned channel = 0; channel < 3; ++channel)
+                                pixel[channel] = static_cast<unsigned char>((pixel[channel] + 225) / 2);
+                        }
+                    context->UpdateSubresource(finished.Get(), 0, nullptr, pixels.data(), width * 4, 0);
+                    require(output.prepare_colour(finished.Get(), error), error);
+                } else {
+                    context->UpdateSubresource(final.Get(), 0, nullptr, pixels.data(), width * 4, 0);
+                }
                 if (timing_only)
                     timing.present = qpc_now();
                 checked(output.present(0, DXGI_PRESENT_ALLOW_TEARING, true), "Provider Present");

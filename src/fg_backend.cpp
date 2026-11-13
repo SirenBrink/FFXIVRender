@@ -315,6 +315,9 @@ class Streamline final : public Backend {
     unsigned reflex_limit_us = 0;
     bool ui_recomposition = false;
     bool pending_input_tags = false;
+    bool last_present_succeeded = false;
+    // Non-owning, valid for the lifetime of the output.
+    ID3D12CommandQueue *dlss_present_queue = nullptr;
     sl::DLSSGOptions last_options{};
     bool have_options = false;
     sl::ViewportHandle viewport{0};
@@ -375,7 +378,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.4.58";
+        p.engineVersion = "XIVRender-0.4.60";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -578,6 +581,8 @@ class Streamline final : public Backend {
         if (!check(proxy_factory->CreateSwapChainForHwnd(queue.Get(), window, &n, nullptr, nullptr, &c),
                    "Streamline swapchain", error))
             return false;
+        dlss_present_queue = queue.Get();
+        last_present_succeeded = false;
         interpolation_output_created = true;
         if (FAILED(c.As(&chain)))
             return false;
@@ -607,6 +612,7 @@ class Streamline final : public Backend {
         enabled = enabled && token;
         sl::DLSSGOptions o{};
         o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+        o.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
         o.onErrorCallback = [](const sl::APIError &e) {
             diagnostics::event("sdk.dxgi_error", 0, unsigned(e.hres));
         };
@@ -800,16 +806,30 @@ class Streamline final : public Backend {
             }
         }
     }
+    HRESULT present(IDXGISwapChain4 *chain, unsigned interval, unsigned flags) override {
+        const HRESULT result = chain->Present(interval, flags);
+        last_present_succeeded = result == S_OK;
+        return result;
+    }
     bool after_present(ID3D12CommandQueue *q, std::string &error) override {
         if (!interpolation_loaded || !interpolation_api_ready) {
             error = "DLSS-G present status requested while its plugin is unloaded";
             return false;
         }
         sl::DLSSGState s{};
-        if (state(viewport, s, nullptr) != sl::Result::eOk) {
-            error = "DLSS-G status query failed";
+        const auto query = state(viewport, s, nullptr);
+        // Streamline blocks the presenting D3D12 queue until interpolation completes.
+        // Presenter's post-Present signal runs on that same queue, and the D3D11
+        // producer waits for its value before overwriting or releasing the input set.
+        // A failed Present or a different queue cannot establish this dependency.
+        const bool ordered = last_present_succeeded && q && q == dlss_present_queue;
+        last_present_succeeded = false;
+        if (query != sl::Result::eOk) {
+            error = "DLSS-G status query failed: result=" + std::to_string(int(query));
             last_count = 0;
-            return !pending_input_tags;
+            if (pending_input_tags && !ordered) return false;
+            pending_input_tags = false;
+            return true;
         }
         last_count = s.numFramesActuallyPresented;
         diagnostics::event("dlssg.state", 0, last_count, unsigned(s.status),
@@ -826,7 +846,7 @@ class Streamline final : public Backend {
                        "DLSS-G input retirement", error))
                 return false;
         if (s.status != sl::DLSSGStatus::eOk && pending_input_tags &&
-            !s.lastPresentInputsProcessingCompletionFenceValue) {
+            !s.lastPresentInputsProcessingCompletionFenceValue && !ordered) {
             error = "DLSS-G status bits=" + std::to_string(unsigned(s.status)) +
                     " without a retirement fence for tagged inputs";
             return false;
@@ -868,6 +888,7 @@ class Streamline final : public Backend {
             if (result != sl::Result::eOk)
                 teardown_failure("DLSS-G output resource retirement", int(result));
         }
+        dlss_present_queue = nullptr;
         release_presenting_queue();
         have_previous = false;
     }
@@ -1049,6 +1070,9 @@ class Xe final : public Backend {
             return false;
         XE_CALL(xefgSwapChainD3D12InitFromSwapChainDesc, context, window, &n, nullptr, queue.Get(),
                 factory.Get(), &p);
+        // Intel leaves composition disabled by default even with a HUDless UI mode.
+        XE_CALL(xefgSwapChainSetUiCompositionState, context, XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED);
+        diagnostics::event("xefg.hud_composition.enabled");
         XE_CALL(xefgSwapChainD3D12GetSwapChainPtr, context, __uuidof(IDXGISwapChain4),
                 reinterpret_cast<void **>(chain.GetAddressOf()));
         presenting_chain = chain.Get();

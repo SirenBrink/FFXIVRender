@@ -1,3 +1,17 @@
+## 0.4.60 - XeFG HUD composition, dynamic factors and DLSS-G recovery
+
+XeFG now enables Intel's UI composition after creating the HUD-less swapchain. A 6X camera-pan test draws a stationary translucent panel over a moving checkerboard and reads back a row crossing both panel edges on each native Present. Of 339 rows checked after warmup, 248 failed with composition disabled and zero failed with composition enabled. The Empyreum map in gameplay still needs confirmation.
+
+Dynamic XeFG tests one lower factor against recent output even when a driver or background FPS limit hides rendering headroom. It restores the higher factor if estimated output falls by more than 4 percent. Policy tests cover a 135 FPS external limit, a 30 FPS background limit, increased rendering load and a return to foreground.
+
+DLSS-G explicitly uses Streamline's blocking D3D12 presenting queue. After a successful Present, the producer waits for that queue's completion signal before reusing its inputs. This allows a failed status query to skip reporting that frame and retry on subsequent frames. A test with an injected query failure on a tagged frame recovered on the next tagged Present. The test ran in a hidden window at 1X. Sustained DLSS-G recovery during gameplay still needs confirmation.
+
+## 0.4.59 - Scene HDR at scaled DLSS resolutions
+
+FFXIV can copy only the active render rectangle into a larger DLSS color texture. The previous capture path discarded copies that did not cover the entire allocation. It now mirrors the source box and destination offset in the FP16 lighting and SDR reference textures. DLSS reads the exact native input texels when the capture covers its full evaluation rectangle. A larger request that extends outside the current capture still takes the SDR fallback.
+
+A hardware probe reproduced DLAA, 2954x1662 Ultra Quality, 2560x1440 Quality and a 3424x1926 DRS sample in a 3840x2160 texture. It checked HDR values and texel alignment at the corners and center and rejected reads outside the active region. The reporter's in-game quality switches still need confirmation.
+
 ## 0.4.58 - XeFG HUD, HDR scene grading and memory recovery
 
 XeFG uses the same HDR reconstruction for the REST HUD-less capture and the finished frame. Native UI transmittance protects translucent edges. A difference between the REST capture and final SDR image also protects UI missed by the native mask, including third-party overlays drawn between those captures.

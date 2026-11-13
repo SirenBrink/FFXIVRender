@@ -943,8 +943,7 @@ struct Presenter::Impl final : Global::Sink {
                             : packet.dynamic ? backend->maximum()
                                              : dynamic.update(packet.milliseconds, packet.target_fps,
                                                               backend->maximum(), cfg.dynamic, cfg.factor, GetTickCount64(),
-                                                              provider == FrameGeneration::XeFG,
-                                                              cfg.max_output_fps > 0 && cfg.max_output_fps < cfg.target_fps + 1);
+                                                              provider == FrameGeneration::XeFG);
         const bool attempted_interpolation = enabled;
         if (!quarantined && !backend->prepare(slot.commands.Get(), packet, factor, enabled, error)) {
             backend->stop();

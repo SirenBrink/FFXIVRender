@@ -209,7 +209,8 @@ void log_summary(const char *reason) {
     if (settings_snapshot().hdr.enabled)
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
-    log_message("Rendering status (XIVRender 0.4.58; process=" + std::to_string(GetCurrentProcessId()) +
+    const auto fg_config = settings_snapshot().fg;
+    log_message("Rendering status (XIVRender 0.4.60; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -219,6 +220,10 @@ void log_summary(const char *reason) {
                     ", real=" + std::to_string(fg_status.real_frames) + ", displayed=" +
                     std::to_string(fg_status.displayed) + ", failures=" + std::to_string(fg_status.failures) +
                     ", latency=" + fg_status.latency_name +
+                    ", dynamic requested=" + std::to_string(fg_config.dynamic) +
+                    ", target fps=" + std::to_string(fg_config.target_fps) +
+                    ", output cap=" + std::to_string(fg_config.max_output_fps) +
+                    ", REST captures=" + std::to_string(fg_status.rest_captures) +
                     ", native dynamic=" + std::to_string(fg_status.native_dynamic) +
                     ", provider=" + std::to_string(unsigned(fg_status.provider)) +
                     ", live changes=" + std::to_string(fg_status.provider_changes) +
@@ -546,7 +551,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     app().settings = loaded.settings;
     configure_logging(app().settings.logging);
     native_nr::set_root(app().root);
-    log_message("0.4.58: XeFG HUD, dynamic factor, HDR and memory recovery");
+    log_message("0.4.60: enable XeFG HUD composition, adapt dynamic factors and recover DLSS-G status");
     for (const auto &warning : loaded.warnings)
         log_message(warning);
     if (MH_Initialize() != MH_OK) {

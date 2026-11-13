@@ -195,7 +195,7 @@ void STDMETHODCALLTYPE on_region(ID3D11DeviceContext *c, ID3D11Resource *d, UINT
     if (!tracked(c, record))
         return;
     Entry guard;
-    scene::Copy(d, s, !sub && !from && !x && !y && !z, c, record ? &record->graph : nullptr, b);
+    scene::Copy(d, s, !sub && !from && !z, c, record ? &record->graph : nullptr, b, x, y);
 }
 void STDMETHODCALLTYPE on_depth_clear(ID3D11DeviceContext*c,ID3D11DepthStencilView*v,UINT flags,FLOAT depth,UINT8 stencil){
     Call call;originals(c).clear_depth(c,v,flags,depth,stencil);
@@ -256,17 +256,16 @@ void STDMETHODCALLTYPE on_execute(ID3D11DeviceContext *c, ID3D11CommandList *com
     if (active()) scene::Publish(data->graph);
 }
 constexpr char hdr_source[] = XIVRENDER_HDR_COMPOSITION_HLSL XIVRENDER_HDR_OUTPUT_HLSL R"(
-cbuffer Settings:register(b0){ uint Width;uint Height;uint Mode;uint HasScene;uint2 Origin;uint HasMask;uint HasEffects;float4 Rect;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint Pq;uint Grade; };
+cbuffer Settings:register(b0){ uint Width;uint Height;uint Mode;uint HasScene;uint2 Origin;uint HasMask;uint HasEffects;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint Pq;uint Grade; };
 Texture2D<float4> Source:register(t0);Texture2D<float4> Scene:register(t1);Texture2D<float4> Reference:register(t2);Texture2D<float4> Mask:register(t3);Texture2D<float4> Effects:register(t4);
 RWTexture2D<float4> Target:register(u0);
 float3 Decode(float3 v){return sign(v)*pow(abs(v),2.2);}
 float3 encode(float3 v){return pow(max(v,0),1/2.2);}
 float3 compress(float3 v){v=max(v,0);float p=max(v.r,max(v.g,v.b));if(p>.75){float e=p-.75;v*=(.75+.25*e/(.25+e))/p;}return saturate(encode(v));}
-float3 guide(Texture2D<float4> t,float2 uv){uint w,h;t.GetDimensions(w,h);float2 p=(Rect.xy+uv*Rect.zw)*float2(w,h)-.5;int2 a=int2(floor(p));float2 f=frac(p);int2 lo=int2(round(Rect.xy*float2(w,h))),hi=int2(round((Rect.xy+Rect.zw)*float2(w,h)))-1;return lerp(lerp(t.Load(int3(clamp(a,lo,hi),0)).rgb,t.Load(int3(clamp(a+int2(1,0),lo,hi),0)).rgb,f.x),lerp(t.Load(int3(clamp(a+int2(0,1),lo,hi),0)).rgb,t.Load(int3(clamp(a+1,lo,hi),0)).rgb,f.x),f.y);}
 [numthreads(8,8,1)]void Compute(uint3 id:SV_DispatchThreadID){
  if(any(id.xy>=uint2(Width,Height)))return;
  float4 s=Source.Load(int3(Origin+id.xy,0));
- if(Mode==0){float3 base=Decode(saturate(s.rgb));if(HasScene){float2 uv=(id.xy+.5)/float2(Width,Height);float3 ref=Decode(saturate(guide(Reference,uv))),hdr=sign(guide(Scene,uv))*pow(abs(guide(Scene,uv)),2.2);float3 relative=base/max(ref,1e-6);base=ref>1e-6?relative*hdr:hdr;}Target[id.xy]=float4(clamp(base,-60000,60000),1);}
+ if(Mode==0){float3 base=Decode(saturate(s.rgb));if(HasScene){int3 texel=int3(Origin+id.xy,0);float3 ref=Decode(saturate(Reference.Load(texel).rgb)),encoded=Scene.Load(texel).rgb;float3 hdr=sign(encoded)*pow(abs(encoded),2.2);float3 relative=base/max(ref,1e-6);base=ref>1e-6?relative*hdr:hdr;}Target[id.xy]=float4(clamp(base,-60000,60000),1);}
  else if(Mode==2)Target[id.xy]=float4(hdr_to2020(s.rgb),s.a);
  else if(Mode==3)Target[id.xy]=float4(hdr_to709(s.rgb),s.a);
  else Target[id.xy]=float4(compress(s.rgb),1);
@@ -281,10 +280,10 @@ float4 Pixel(float4 position:SV_Position):SV_Target{
 })";
 struct Constants {
     unsigned w, h, mode, has_scene, origin[2], has_mask, has_effects;
-    float rect[4], paper, peak, contrast, saturation, vibrance, black;
+    float paper, peak, contrast, saturation, vibrance, black;
     unsigned pq, grade;
 };
-static_assert(sizeof(Constants) == 80);
+static_assert(sizeof(Constants) == 64);
 struct Image {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11ShaderResourceView> srv;
@@ -413,7 +412,6 @@ Constants constants(unsigned w, unsigned h) {
     Constants c{};
     c.w = w;
     c.h = h;
-    c.rect[2] = c.rect[3] = 1;
     c.grade = cfg.renodx_grade;
     c.paper = cfg.paper_white_nits;
     c.peak = cfg.peak_nits;
@@ -660,22 +658,14 @@ bool prepare_dlss(ID3D11DeviceContext *c, ID3D11Texture2D *n, unsigned w, unsign
     auto src = view(s, n);
     if (!src)
         return false;
-    auto captured = scene::Find(n);
+    auto captured = scene::Find(n, x, y, w, h);
     auto b = constants(w, h);
     b.origin[0] = x;
     b.origin[1] = y;
-    if (captured &&
-        (!captured->srv || !captured->reference || captured->crop[2] <= 0 || captured->crop[3] <= 0 ||
-         std::abs(double(captured->crop[2]) * h - double(captured->crop[3]) * w) > 2.0 * std::max(w, h)))
-        captured.reset();
     auto ref = captured ? view(s, captured->reference.Get()) : nullptr;
-    if (!ref)
+    if (!ref || !captured->srv)
         captured.reset();
-    if (captured) {
-        b.has_scene = 1;
-        for (unsigned i = 0; i < 4; ++i)
-            b.rect[i] = captured->crop[i] / float(i % 2 ? captured->height : captured->width);
-    }
+    b.has_scene = captured ? 1u : 0u;
     Guard guard(s);
     dispatch(s, b, src.Get(), captured ? captured->srv.Get() : nullptr, ref.Get(), s.input.uav.Get());
     s.input_matched = b.has_scene != 0;

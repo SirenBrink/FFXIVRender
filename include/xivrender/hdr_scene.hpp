@@ -66,8 +66,7 @@ struct Slot {
     std::shared_ptr<Slot> owner; // Pins stable GPU storage for command-list metadata.
     UINT width = 0, height = 0, stage = 0;
     ULONGLONG lastUse = 0;
-    D3D11_VIEWPORT viewport{};
-    std::array<float, 4> crop{};
+    std::array<float, 4> crop{}; // Valid texels in native texture coordinates.
     DXGI_FORMAT referenceFormat = DXGI_FORMAT_UNKNOWN;
 };
 struct Alias {
@@ -80,6 +79,8 @@ struct Operation {
     std::shared_ptr<Slot> image;
     // Recorded GPU commands refer to these exact source textures until the list is discarded.
     std::shared_ptr<Slot> input_storage;
+    D3D11_BOX copied{};
+    UINT dest_x = 0, dest_y = 0;
 };
 struct Graph {
     std::unordered_map<ID3D11Resource *, Alias> aliases;
@@ -227,6 +228,22 @@ inline std::shared_ptr<Slot> Upstream(Data &s, Graph *graph, ID3D11Resource *nat
     auto found = s.aliases.find(native);
     return found == s.aliases.end() ? nullptr : found->second.image;
 }
+// The native copy does not rescale. Intersect the pixels it reads with the
+// captured viewport, then translate that intersection into the destination.
+inline bool CopyCrop(Slot &dest, const Slot &src, const D3D11_BOX &box, UINT x, UINT y) {
+    const auto &r = src.crop;
+    const float left = std::max(float(box.left), r[0]);
+    const float top = std::max(float(box.top), r[1]);
+    const float right = std::min(float(box.right), r[0] + r[2]);
+    const float bottom = std::min(float(box.bottom), r[1] + r[3]);
+    dest.crop = {left - box.left + x, top - box.top + y, right - left, bottom - top};
+    return right > left && bottom > top;
+}
+inline bool Covers(const Slot &scene, UINT x, UINT y, UINT width, UINT height) {
+    const auto &r = scene.crop;
+    return r[2] > 0 && r[3] > 0 && x >= r[0] && y >= r[1] &&
+           float(x) + width <= r[0] + r[2] && float(y) + height <= r[1] + r[3];
+}
 inline void Publish(const Graph &graph) {
     auto &s = State();
     std::lock_guard lock(s.mutex);
@@ -243,8 +260,13 @@ inline void Publish(const Graph &graph) {
         }
         auto snapshot = std::make_shared<Slot>(*op.image);
         if (op.kind == Operation::Kind::Copy && input != s.aliases.end()) {
-            snapshot->crop = input->second.image->crop;
-            snapshot->viewport = input->second.image->viewport;
+            // The list may execute with a different active DRS viewport. Its
+            // GPU commands still read the storage bound at recording time.
+            if (input->second.image->hdr != op.input_storage->hdr ||
+                !CopyCrop(*snapshot, *input->second.image, op.copied, op.dest_x, op.dest_y)) {
+                s.aliases.erase(op.target.Get());
+                continue;
+            }
         }
         s.aliases[op.target.Get()] = {op.target, snapshot};
         s.latest = snapshot;
@@ -486,7 +508,6 @@ template <class F> inline void AfterDraw(ID3D11DeviceContext *c, F &&draw, Graph
     c->PSSetShader(original.Get(), nullptr, 0);
     slot->lastUse = GetTickCount64();
     slot->stage = stage;
-    slot->viewport = viewport;
     slot->crop = {left, top, right - left, bottom - top};
     auto snapshot = std::make_shared<Slot>(*slot);
     snapshot->owner = slot;
@@ -501,8 +522,9 @@ template <class F> inline void AfterDraw(ID3D11DeviceContext *c, F &&draw, Graph
     }
 }
 
-inline void Copy(ID3D11Resource *dest, ID3D11Resource *source, bool full,
-                 ID3D11DeviceContext *context = nullptr, Graph *graph = nullptr, const D3D11_BOX *box = nullptr) {
+inline void Copy(ID3D11Resource *dest, ID3D11Resource *source, bool base_subresources,
+                 ID3D11DeviceContext *context, Graph *graph = nullptr, const D3D11_BOX *box = nullptr,
+                 UINT x = 0, UINT y = 0) {
     if (!Requested() || !dest || !source || dest == source)
         return;
     auto &s = State();
@@ -510,14 +532,8 @@ inline void Copy(ID3D11Resource *dest, ID3D11Resource *source, bool full,
     auto upstream = Upstream(s, graph, source);
     if (auto *watch = graph ? nullptr : Watched(s, dest))
         *watch = {dest, upstream ? "copy from captured scene" : "copy from untracked source"};
-    // Full-surface boxes and null boxes describe the same native 2D copy.
-    if (!full || !upstream || (box && (box->left || box->top || box->front || box->back != 1 ||
-        box->right != upstream->width || box->bottom != upstream->height))) {
+    if (!base_subresources || !upstream) {
         Invalidate(s, graph, dest);
-        return;
-    }
-    if (!context) {
-        s.aliases[dest] = {dest, upstream};
         return;
     }
     ComPtr<ID3D11Texture2D> texture;
@@ -527,9 +543,12 @@ inline void Copy(ID3D11Resource *dest, ID3D11Resource *source, bool full,
         return;
     }
     texture->GetDesc(&desc);
-    if (desc.Width != upstream->width || desc.Height != upstream->height || desc.MipLevels != 1 ||
-        desc.ArraySize != 1 || desc.SampleDesc.Count != 1 ||
-        Typed(desc.Format) != upstream->referenceFormat) {
+    const D3D11_BOX region = box ? *box : D3D11_BOX{0, 0, 0, upstream->width, upstream->height, 1};
+    if (desc.MipLevels != 1 || desc.ArraySize != 1 || desc.SampleDesc.Count != 1 ||
+        Typed(desc.Format) != upstream->referenceFormat || region.front || region.back != 1 ||
+        region.right > upstream->width || region.bottom > upstream->height ||
+        region.left >= region.right || region.top >= region.bottom || x > desc.Width || y > desc.Height ||
+        region.right - region.left > desc.Width - x || region.bottom - region.top > desc.Height - y) {
         Invalidate(s, graph, dest);
         return;
     }
@@ -538,24 +557,27 @@ inline void Copy(ID3D11Resource *dest, ID3D11Resource *source, bool full,
         Invalidate(s, graph, dest);
         return;
     }
-    context->CopyResource(storage->hdr.Get(), upstream->hdr.Get());
-    context->CopyResource(storage->reference.Get(), upstream->reference.Get());
     auto snapshot = std::make_shared<Slot>(*storage);
     snapshot->owner = storage;
-    snapshot->crop = upstream->crop;
-    snapshot->viewport = upstream->viewport;
+    const bool valid = CopyCrop(*snapshot, *upstream, region, x, y);
+    if (!valid && !graph) {
+        Invalidate(s, graph, dest);
+        return;
+    }
+    context->CopySubresourceRegion(storage->hdr.Get(), 0, x, y, 0, upstream->hdr.Get(), 0, &region);
+    context->CopySubresourceRegion(storage->reference.Get(), 0, x, y, 0, upstream->reference.Get(), 0, &region);
     if (graph) {
         graph->aliases[dest] = {dest, snapshot};
-        graph->operations.push_back({Operation::Kind::Copy, dest, source, snapshot, upstream});
+        graph->operations.push_back({Operation::Kind::Copy, dest, source, snapshot, upstream, region, x, y});
     } else
         s.aliases[dest] = {dest, snapshot};
 }
-inline std::shared_ptr<Slot> Find(ID3D11Resource *native) {
+inline std::shared_ptr<Slot> Find(ID3D11Resource *native, UINT x = 0, UINT y = 0, UINT w = 0, UINT h = 0) {
     auto &s = State();
     std::lock_guard lock(s.mutex);
     ++s.requests;
     const auto it = s.aliases.find(native);
-    if (it == s.aliases.end()) {
+    if (it == s.aliases.end() || !it->second.image || (w && !Covers(*it->second.image, x, y, w, h))) {
         auto *watch = Watched(s, native);
         s.last_miss = watch ? *watch : WriterWatch{native};
         if (!watch && native) {
