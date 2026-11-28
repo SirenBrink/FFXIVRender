@@ -1,5 +1,6 @@
 param([Parameter(Mandatory=$true)][string]$Archive)
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $taskOutput = Join-Path $taskRoot 'runtime/fg/dlssg_sm86'
 $taskExpected = '7489A89BF593CDA243D95C62E6D8B75905D9774E27B7B2D53B91625A79C05CA4'
@@ -43,9 +44,10 @@ HotkeyDynamic=
 HotkeyFollowGame=
 HotkeyRestoreINI=
 '@ | Set-Content -LiteralPath (Join-Path $taskOutput 'ReShade.ini') -Encoding ascii
-    [ordered]@{
+    $taskManifestJson = ([ordered]@{
         package = 'SilyNoMeta v0.3.5-5'; file = 'dlssg_sm86.dll'; sha256 = $taskExpected
         bytes = 33231360; control = 'FollowGame'; source = 'https://github.com/SilyNoMeta/dlssg_for_sm86'
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskOutput 'manifest.json') -Encoding utf8
+    } | ConvertTo-Json) + [Environment]::NewLine
+    [IO.File]::WriteAllText((Join-Path $taskOutput 'manifest.json'), $taskManifestJson, [Text.UTF8Encoding]::new($false))
 } finally { $taskZip.Dispose() }
 Write-Output "Prepared verified private compatibility runtime at $taskOutput"

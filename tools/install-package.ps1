@@ -42,9 +42,9 @@ foreach($entry in $manifest.files){
         $preserved.Add($entry.target);continue
     }
     if($entry.mode -eq 'guides'){
-        $headers=Join-Path $gameRoot 'reshade-shaders/Shaders/iMMERSE/MartysMods'
-        if(-not((Test-Path -LiteralPath (Join-Path $headers 'mmx_deferred.fxh')) -and (Test-Path -LiteralPath (Join-Path $headers 'mmx_camera.fxh')))){
-            Write-Output 'Native guides shader retained in the package: install your iMMERSE shader pack first. See INSTALL.md.';continue
+        $shaders=Join-Path $gameRoot 'reshade-shaders/Shaders'
+        if(-not(Test-Path -LiteralPath (Join-Path $shaders 'ReShade.fxh'))){
+            Write-Output 'Native guides shader retained in the package: install standard ReShade shaders (ReShade.fxh) first. See INSTALL.md.';continue
         }
     }
     $planned.Add($entry)
@@ -66,9 +66,9 @@ try {
     foreach($entry in $planned){$installed.Add((Set-XivInstallFile $transaction (Within $packageRoot $entry.source) $entry.target))}
     $receipt=[ordered]@{version=$manifest.version;source_commit=$manifest.source_commit;backup_directory=$backup;files=$installed.ToArray();preserved=$preserved.ToArray()}
     $receiptPath=Join-Path $backup 'package-installation.json'
-    $receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $receiptPath -Encoding utf8
+    [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 6) + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
     Set-XivInstallFile $transaction $receiptPath 'XIVRender/package-installation.json' | Out-Null
-    $transaction | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $backup 'transaction.json') -Encoding utf8
+    [IO.File]::WriteAllText((Join-Path $backup 'transaction.json'), ($transaction | ConvertTo-Json -Depth 6) + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
 } catch {
     $installError=$_
     $rollbackErrors=@(Restore-XivInstallTransaction $transaction)

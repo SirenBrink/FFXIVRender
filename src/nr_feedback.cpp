@@ -2,6 +2,7 @@
 #include <d3dcompiler.h>
 #include <cstdint>
 #include <limits>
+#include <vector>
 namespace xivrender::nr {
 using Microsoft::WRL::ComPtr;
 namespace {
@@ -38,6 +39,7 @@ struct Feedback::Impl {
     ComPtr<ID3D12DescriptorHeap> clear_cpu;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pipeline;
+    std::vector<ComPtr<ID3D12DescriptorHeap>> free_heaps;
     unsigned width = 0, height = 0, stride = 0;
     bool used = false;
 };
@@ -96,10 +98,21 @@ bool Feedback::Initialize(ID3D12Device *d, unsigned w, unsigned h, std::string &
 bool Feedback::Begin(ID3D12Resource *a, ID3D12Resource *b, unsigned passes,
                      ComPtr<ID3D12DescriptorHeap> &heap, std::string &error) {
     auto &s = *impl_;
-    D3D12_DESCRIPTOR_HEAP_DESC d{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4 * (passes - 1),
-                                 D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    if (!check(s.device->CreateDescriptorHeap(&d, IID_PPV_ARGS(&heap)), error))
-        return false;
+    const UINT needed = 4 * (passes - 1);
+    heap.Reset();
+    for (auto it = s.free_heaps.begin(); it != s.free_heaps.end(); ++it) {
+        if (*it && (*it)->GetDesc().NumDescriptors >= needed) {
+            heap = std::move(*it);
+            s.free_heaps.erase(it);
+            break;
+        }
+    }
+    if (!heap) {
+        D3D12_DESCRIPTOR_HEAP_DESC d{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, needed,
+                                     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        if (!check(s.device->CreateDescriptorHeap(&d, IID_PPV_ARGS(&heap)), error))
+            return false;
+    }
     auto handle = heap->GetCPUDescriptorHandleForHeapStart();
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -121,6 +134,16 @@ bool Feedback::Begin(ID3D12Resource *a, ID3D12Resource *b, unsigned passes,
         handle.ptr += s.stride;
     }
     return true;
+}
+void Feedback::Reclaim(ComPtr<ID3D12DescriptorHeap> &&heap) noexcept {
+    if (!heap)
+        return;
+    auto &s = *impl_;
+    if (s.free_heaps.size() < 8)
+        try {
+            s.free_heaps.push_back(std::move(heap));
+        } catch (...) {
+        }
 }
 ID3D12Resource *Feedback::Mix(ID3D12GraphicsCommandList *c, ID3D12DescriptorHeap *heap, unsigned pass,
                               float feedback) {

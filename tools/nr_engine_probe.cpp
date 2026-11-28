@@ -1,5 +1,6 @@
 // Isolated Engine GPU test. No game, Streamline, registry or driver patches.
 #include "xivrender/nr_engine.hpp"
+#include "xivrender/utf8_path.hpp"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -222,8 +223,8 @@ std::vector<Sample> reuse_sequence(ID3D12Device *device, const xivrender::nr::En
             frame.motion = inputs[i].motion.Get();
             frame.motion_scale_x = 3840;
             frame.motion_scale_y = 2160;
-            frame.reset = i == 0 || std::stoi(captures[i].filename().string()) !=
-                                        std::stoi(captures[i - 1].filename().string()) + 1;
+            frame.reset = i == 0 || std::stoi(xivrender::utf8_path(captures[i].filename())) !=
+                                        std::stoi(xivrender::utf8_path(captures[i - 1].filename())) + 1;
         }
         frame.bottleneck_interval = interval;
         frame.first_pass_reuse_only = false;
@@ -431,7 +432,7 @@ int wmain(int argc, wchar_t **argv) {
             const auto root = std::filesystem::path(argv[4]);
             std::ifstream list(root / L"frames.txt");
             for (std::string line; std::getline(list, line);) {
-                const auto name = std::filesystem::path(line.substr(0, line.find('\t'))).filename().string();
+                const auto name = xivrender::utf8_path(std::filesystem::path(line.substr(0, line.find('\t'))).filename());
                 if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos ||
                     dirs.size() == 256)
                     throw std::runtime_error("Invalid capture manifest");

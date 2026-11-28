@@ -73,6 +73,24 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual(len(result['parse_errors']), 1)
             self.assertEqual(len(result['unfinished_calls']), 2)
 
+    def test_rotated_continuation_without_session_requires_clean_shutdown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'session.jsonl'
+            rows = [dict(kind='continuation', schema=1, qpc_frequency=1000, version='0.4.62'),
+                    dict(kind='present.begin', seq=500, qpc=2000, tid=1, generation=1),
+                    dict(kind='present.end', seq=501, qpc=2002, tid=1, generation=1, a=2, d=1)]
+            path.write_text('\n'.join(map(json.dumps, rows)), encoding='utf-8')
+            result = module.analyze(path)
+            self.assertTrue(result['earlier_records_rotated_out'])
+            self.assertTrue(result['shutdown_marker_supported'])
+            self.assertFalse(result['clean_shutdown'])
+            # Legacy continuation without explicit version still enforces clean_shutdown.
+            rows[0] = dict(kind='continuation', schema=1, qpc_frequency=1000)
+            path.write_text('\n'.join(map(json.dumps, rows)), encoding='utf-8')
+            result = module.analyze(path)
+            self.assertTrue(result['shutdown_marker_supported'])
+            self.assertFalse(result['clean_shutdown'])
+
 
 if __name__ == '__main__':
     unittest.main()

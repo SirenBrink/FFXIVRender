@@ -1,4 +1,5 @@
 #include "xivrender/fg_diagnostics.hpp"
+#include "xivrender/utf8_path.hpp"
 #include <windows.h>
 #include <array>
 #include <atomic>
@@ -79,7 +80,7 @@ void write_loop() noexcept {
         output << "{\"schema\":1,\"kind\":\"session\",\"pid\":" << GetCurrentProcessId()
                << ",\"qpc_frequency\":" << frequency.QuadPart << ",\"utc\":\""
                << utc.wYear << '-' << utc.wMonth << '-' << utc.wDay << 'T' << utc.wHour << ':'
-               << utc.wMinute << ':' << utc.wSecond << "Z\",\"version\":\"0.4.60\"}\n";
+               << utc.wMinute << ':' << utc.wSecond << "Z\",\"version\":\"0.4.62\"}\n";
         std::uint64_t bytes = 0;
         for (;;) {
             std::deque<Record> batch;
@@ -123,7 +124,8 @@ void write_loop() noexcept {
                     if (ec) { s.failure = unsigned(ec.value()); return; }
                 }
                 output.open(s.file, std::ios::binary | std::ios::trunc);
-                output << "{\"kind\":\"continuation\",\"schema\":1,\"qpc_frequency\":" << frequency.QuadPart << "}\n";
+                output << "{\"kind\":\"continuation\",\"schema\":1,\"qpc_frequency\":" << frequency.QuadPart
+                       << ",\"version\":\"0.4.62\"}\n";
             }
         }
     } catch (...) { s.failure = ERROR_UNHANDLED_EXCEPTION; }
@@ -219,6 +221,6 @@ void shutdown() noexcept {
     stop_session();
     s.directory.clear();
 }
-std::string path() { std::lock_guard lock(state().mutex); return state().file.string(); }
+std::string path() { std::lock_guard lock(state().mutex); return utf8_path(state().file); }
 unsigned error() noexcept { return state().failure.load(); }
 }

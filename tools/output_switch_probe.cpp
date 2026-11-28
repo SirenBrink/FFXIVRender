@@ -15,16 +15,19 @@ void require(bool value, const char *message) {
 }
 int wmain(int argc, wchar_t **argv) {
     try {
-        require(argc >= 2, "Usage: output_switch_probe <runtime> [--providers]");
+        require(argc >= 2, "Usage: output_switch_probe <runtime> [--providers | --capture-test]");
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        const bool capture_test = argc > 2 && std::wstring_view(argv[2]) == L"--capture-test";
+        const bool providers = argc > 2 && std::wstring_view(argv[2]) == L"--providers";
         WNDCLASSW wc{};
         wc.lpfnWndProc = DefWindowProcW;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpszClassName = L"XIVRender output transition validation";
         RegisterClassW(&wc);
-        HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"",
-            WS_POPUP, -32000, -32000, 1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
+        HWND window = CreateWindowExW(capture_test ? WS_EX_APPWINDOW : WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"XIVRender Capture Test",
+            WS_POPUP, capture_test ? 0 : -32000, capture_test ? 0 : -32000, 1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
         require(window != nullptr, "Hidden test window failed");
+        if (capture_test) ShowWindow(window, SW_SHOWNOACTIVATE);
         ComPtr<ID3D11Device> device;
         ComPtr<ID3D11DeviceContext> context;
         require(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
@@ -38,7 +41,7 @@ int wmain(int argc, wchar_t **argv) {
         hdr::configure(s, true);
         require(MH_Initialize() == MH_OK, "MinHook failed");
         std::string error;
-        require(hdr::install_output(error), error.c_str());
+        require(hdr::install_output(error, L"XIVRender output transition validation"), error.c_str());
         DXGI_SWAP_CHAIN_DESC desc{};
         desc.BufferDesc = {1280, 720, {60, 1}, DXGI_FORMAT_R8G8B8A8_UNORM};
         desc.SampleDesc.Count = 1;
@@ -47,6 +50,19 @@ int wmain(int argc, wchar_t **argv) {
         desc.OutputWindow = window;
         desc.Windowed = TRUE;
         desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        // A helper window can be the same size and use the same DXGI factory.
+        HWND helper = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, -32000, -32000,
+                                      1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
+        require(helper != nullptr, "Helper window creation failed");
+        desc.OutputWindow = helper;
+        ComPtr<IDXGISwapChain> helper_chain;
+        require(SUCCEEDED(factory->CreateSwapChain(device.Get(), &desc, &helper_chain)), "Helper chain failed");
+        UINT helper_bytes = 2 * sizeof(UINT), helper_info[2]{};
+        require(helper_chain->GetPrivateData(hdr::output_info, &helper_bytes, helper_info) == DXGI_ERROR_NOT_FOUND,
+                "Unrelated swapchain acquired XIVRender output");
+        helper_chain.Reset();
+        DestroyWindow(helper);
+        desc.OutputWindow = window;
         ComPtr<IDXGISwapChain> chain;
         require(SUCCEEDED(factory->CreateSwapChain(device.Get(), &desc, &chain)), "Cold SDR output failed");
         std::cout << "Compatibility: " << fg::status().compatibility << '\n';
@@ -54,16 +70,38 @@ int wmain(int argc, wchar_t **argv) {
         require(SUCCEEDED(chain->GetBuffer(0, IID_PPV_ARGS(&buffer))), "SDR carrier missing");
         ComPtr<ID3D11RenderTargetView> target;
         require(SUCCEEDED(device->CreateRenderTargetView(buffer.Get(), nullptr, &target)), "RTV failed");
+        if (capture_test) {
+            require(hdr::attach(context.Get(), error), error.c_str());
+            UINT size = 2 * sizeof(UINT), format[2]{};
+            require(SUCCEEDED(chain->GetPrivateData(hdr::output_info, &size, format)), "Capture test bypassed XIVRender");
+            for (unsigned i = 0; i < 1100; ++i) {
+                if (i == 400 || i == 650 || i == 900) {
+                    s.hdr.enabled = i != 900;
+                    s.hdr.output = i == 650 ? HdrOutput::ScRgb16Float : HdrOutput::Pq10;
+                    fg::configure(s);
+                    hdr::configure(s);
+                }
+                MSG message;
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                const float color[]{float((i / 30) % 2), .25f, float((i / 30 + 1) % 2), 1};
+                context->ClearRenderTargetView(target.Get(), color);
+                require(SUCCEEDED(chain->Present(0, 0)), "Capture-test Present failed");
+                Sleep(16);
+            }
+        }
         // Keep ReShade/game references alive throughout every format/provider
         // change. No ResizeBuffers or game feature restart is permitted here.
         for (unsigned cycle = 0; cycle < 2; ++cycle) {
             for (unsigned phase = 0; phase < 6; ++phase) {
                 s.hdr.enabled = phase >= 1 && phase <= 3;
                 s.hdr.output = phase == 2 ? HdrOutput::ScRgb16Float : HdrOutput::Pq10;
-                s.fg.enabled = argc > 2 && phase >= 2 && phase <= 4;
+                s.fg.enabled = providers && phase >= 2 && phase <= 4;
                 s.fg.backend = phase == 2 ? FrameGeneration::FsrFG
                                : phase == 3 ? FrameGeneration::XeFG : FrameGeneration::DlssG;
-                s.fg.reflex = argc > 2 && phase == 5;
+                s.fg.reflex = providers && phase == 5;
                 fg::configure(s);
                 hdr::configure(s);
                 for (unsigned frame = 0; frame < 4; ++frame) {

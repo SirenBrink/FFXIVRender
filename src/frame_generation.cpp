@@ -753,7 +753,7 @@ struct Presenter::Impl final : Global::Sink {
         settings.hdr = committed_output_settings(hdr::display_settings(settings), format);
         if (valid) {
             const bool isolated = have_rest;
-            if (isolated && settings.hdr.enabled && !retirement_unknown && ((provider == FrameGeneration::FsrFG && creation.fsr_mfg) || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
+            if (isolated && settings.hdr.enabled && !retirement_unknown && (provider == FrameGeneration::FsrFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
                 // Colour-difference HUD detection treats mismatched scene
                 // grading as UI and replaces generated motion with the real
                 // frame. Use exactly the real frame's HDR reconstruction,
@@ -868,7 +868,7 @@ struct Presenter::Impl final : Global::Sink {
         }
         packet.ui_coverage = nullptr;
         if (colour_ready && valid && !retirement_unknown &&
-            ((settings.hdr.enabled && provider == FrameGeneration::FsrFG && creation.fsr_mfg) || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
+            (provider == FrameGeneration::FsrFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
             // Even with REST, late scene effects or reconstruction rounding
             // can differ from the finished frame. Enabler's colour-difference
             // UI extraction then leaves real-frame fragments on moving objects.
@@ -1884,7 +1884,7 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
         return false;
     next->backend->retain_device(next->device12.Get(), next->queue.Get());
     impl_ = std::move(next);
-    hdr::track_fg_ui(impl_->provider == FrameGeneration::DlssG || impl_->provider == FrameGeneration::XeFG);
+    hdr::track_fg_ui(impl_->provider != FrameGeneration::Off);
     ++generation_;
     diagnostics::context(unsigned(impl_->provider), generation_);
     diagnostics::event("handoff.committed", 0, impl_->backend->maximum(), unsigned(format),

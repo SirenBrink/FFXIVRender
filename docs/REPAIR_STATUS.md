@@ -1,3 +1,17 @@
+## 0.4.62 - OBS Game Capture
+
+With ReShade and the bundled REST active, launching OBS 33.0.1 during presentation reproduced an access violation in the isolated renderer when OBS created its temporary D3D12 device and queue. Filtering REST's D3D12 device-lifetime callbacks kept the renderer alive. The recording was still black until XIVRender supplied a D3D11 capture chain.
+
+During an active OBS Game Capture session, the private presenter copies the fully composed real frame to a hidden child swapchain. The capture follows SDR, HDR10 PQ and scRGB format changes. Display presentation and generated frames continue through the selected provider. The capture copy uses the real-frame cadence. The addon also confines preview processing to game contexts, filters auxiliary windows and performs the DLSS cache filename check without large loader-stack buffers.
+
+All 31 automated tests passed. Portable OBS attached to the running output probe with the installed ReShade and REST, acquired each of the three formats and recorded the changing test image. This checks the capture path in an isolated renderer. In-game capture, HDR recording calibration and performance with active frame generation need gameplay confirmation.
+
+## 0.4.61 - Dynamic XeFG factor transitions
+
+XeFG keeps interpolation enabled across a multiplier change. The output limiter adopts the new interval after Intel's count-change call returns so it can finish pacing the previous burst. The dynamic controller discards the first timing sample after a switch and can raise the multiplier directly to meet a sustained shortfall. When a lower factor misses the target repeatedly, it spaces its trials up to two minutes apart. Evidence of sufficient headroom still triggers the usual fast downshift.
+
+The 6X to 2X to 6X hardware test kept the output cap and recovered steady pacing in both directions. The switching hitch remains measurable. On the tested system the longest source frames around the two switches were 124 and 128 ms, with native Present submission gaps of 85 and 101 ms. Intel's live count update can still block the presenting thread. The improvement is fewer costly switches, including fewer repeated lower-factor trials under steady load. A separate 6X translucent HUD test passed all 339 sampled rows.
+
 ## 0.4.60 - XeFG HUD composition, dynamic factors and DLSS-G recovery
 
 XeFG now enables Intel's UI composition after creating the HUD-less swapchain. A 6X camera-pan test draws a stationary translucent panel over a moving checkerboard and reads back a row crossing both panel edges on each native Present. Of 339 rows checked after warmup, 248 failed with composition disabled and zero failed with composition enabled. The Empyreum map in gameplay still needs confirmation.

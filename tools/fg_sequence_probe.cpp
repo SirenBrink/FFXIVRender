@@ -299,6 +299,23 @@ struct Audit {
                   << ", submitting-thread changes=" << changing_threads << '\n';
         timing_statistics("Native Present submission interval (after source10)", native_intervals);
         timing_statistics("Native Present CPU duration (after source10)", native_durations);
+        if (factor_cycle) {
+            // The steady phases below deliberately exclude the actual switches.
+            // Also measure the longest source frame and native gap at each change.
+            for (unsigned boundary : {submitted / 3 + 1, submitted * 2 / 3 + 1}) {
+                double worst_source = 0, worst_gap = 0;
+                for (const auto &source : sources)
+                    if (source.frame >= boundary && source.frame < boundary + 5)
+                        worst_source = std::max(worst_source, qpc_ms(source.end - source.begin));
+                const auto from = sources.at(boundary - 1).begin;
+                const auto until = sources.at(boundary + 4).begin;
+                for (std::size_t i = 1; i < ordered.size(); ++i)
+                    if (ordered[i]->entered >= from && ordered[i - 1]->entered < until)
+                        worst_gap = std::max(worst_gap, qpc_ms(ordered[i]->entered - ordered[i - 1]->entered));
+                std::cout << "Factor transition at source " << boundary << ": longest source / native gap = "
+                          << worst_source << " / " << worst_gap << " ms\n";
+            }
+        }
         if(factor_cycle||gpu_vary){
             std::array<double,3> phase_medians{};
             for(unsigned phase=0;phase<3;++phase){

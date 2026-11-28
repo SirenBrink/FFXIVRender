@@ -40,6 +40,7 @@
     "    return mul(fromAP1,max(0,mul(toAP1,rgb)));\n" \
     "}\n" \
     "float3 hdr_reference_grade(float3 rgb) {\n" \
+    "    if(!all(isfinite(rgb)))return 0;\n" \
     "    float y=dot(rgb,float3(.212639,.7151687,.0721923));\n" \
     "    if(y<=0)return rgb;\n" \
     "    float contrast=.18*pow(y/.18,1.1);\n" \

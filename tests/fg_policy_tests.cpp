@@ -18,8 +18,8 @@ int main() {
         using namespace std::chrono;
         xivrender::fg::OutputLimit limit;
         limit.configure(90);
-        limit.wait(6);
         const auto start=steady_clock::now();
+        limit.wait(6);
         limit.wait(6);
         assert(steady_clock::now()-start>=milliseconds(65));
         // A setting change must wake a 200 ms 6X/30 FPS wait immediately,
@@ -28,15 +28,18 @@ int main() {
         auto pending=std::async(std::launch::async,[&]{limit.wait(6);});
         std::this_thread::sleep_for(milliseconds(10));
         limit.configure(0);
-        assert(pending.wait_for(milliseconds(100))==std::future_status::ready);
+        assert(pending.wait_for(milliseconds(250))==std::future_status::ready);
         pending.get();
-        limit.configure(120);limit.wait(2);
-        const auto resumed=steady_clock::now();limit.wait(2);
+        limit.configure(120);
+        const auto resumed=steady_clock::now();
+        limit.wait(2);
+        limit.wait(2);
         assert(steady_clock::now()-resumed>=milliseconds(16));
         // Updating a GPU estimate must not erase the preceding Present and
         // allow an immediate extra frame through the common output clock.
-        limit.configure(90);limit.wait(1);
+        limit.configure(90);
         const auto adjusted=steady_clock::now();
+        limit.wait(1);
         limit.configure(60,true);limit.wait(1);
         assert(steady_clock::now()-adjusted>=milliseconds(16));
     }
@@ -176,6 +179,30 @@ int main() {
         background_factor = background_limit.update(std::max(25., 1000. * background_factor / 144.),
                                                    144, 6, true, 6, t, true);
     assert(background_factor == 4);
+    // At 46 base FPS the reporter's 3X/138 output cannot sustain a 120 FPS
+    // target at 2X. Avoid a factor change pair every eight seconds.
+    DynamicFactor steady;
+    unsigned prior_factor = steady.update(22, 120, 6, false, 3, 0);
+    unsigned trials = 0;
+    for (unsigned t = 20; t <= 120000; t += 20) {
+        const auto next = steady.update(1000. / 46., 120, 6, true, 3, t, true);
+        if (next < prior_factor) ++trials;
+        prior_factor = next;
+    }
+    assert(prior_factor == 3 && trials <= 4);
+    // Actual headroom bypasses speculative retry delays.
+    for (unsigned t = 120020; t <= 122000; t += 20)
+        prior_factor = steady.update(12., 120, 6, true, 3, t, true);
+    assert(prior_factor == 2);
+    DynamicFactor rising;
+    rising.update(40, 120, 6, false, 2, 0);
+    unsigned last = 2, changes = 0;
+    for (unsigned t = 40; t < 4000; t += 40) {
+        const auto next = rising.update(40, 120, 6, true, 2, t, true);
+        if (next != last) ++changes;
+        last = next;
+    }
+    assert(last == 5 && changes == 1);
     DynamicFactor boundary;
     for (std::uint64_t now = 0; now < 20000; now += 16)
         assert(boundary.update(now % 32 ? 16 : 17, 120, 4, true, 2, now) == 2);

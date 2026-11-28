@@ -71,6 +71,20 @@ int main(int argc, char **argv) {
     invalid = modules;
     Find(invalid, "nvngx_dlssg.dll").version = V(999, 1);
     assert(ValidateDescriptors(root, invalid).fg_ready);
+    {
+        auto compat = modules;
+        Find(compat, "nvngx_dlssnr.dll").path = root / "nr" / "310.9.16-compat" / "nvngx_dlssnr.dll";
+        assert(ValidateDescriptors(root, compat).nr_ready);
+        Find(compat, "nvngx_dlssnr.dll").path = root / "nr" / "310.8-compat" / "nvngx_dlssnr.dll";
+        assert(ValidateDescriptors(root, compat).nr_ready);
+        Find(compat, "nvngx_dlssnr.dll").path = root / "nr" / "unverified" / "nvngx_dlssnr.dll";
+        assert(!ValidateDescriptors(root, compat).nr_ready);
+        const std::filesystem::path unicode_root = L"C:\\XIVRender-\u30c6\u30b9\u30c8-\u0424";
+        std::vector<ModuleDescriptor> unicode_modules;
+        for (const auto &m : modules)
+            unicode_modules.push_back({m.name, unicode_root / m.name, m.exists, m.version});
+        assert(ValidateDescriptors(unicode_root, unicode_modules).fg_ready);
+    }
     const auto absent = InspectBundle(root / L"missing");
     assert(!absent.fg_ready && !absent.dlss_ready && !absent.nr_ready);
     if (argc > 1) {

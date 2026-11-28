@@ -65,11 +65,17 @@ int wmain(int argc,wchar_t**argv){
     const bool depthCheck=argc>4;
     // The fixture is deliberately isolated from installed shader search paths.
     // Only standard ReShade.fxh and our owned provider are present: no Pro headers.
+    const auto projectRoot = std::filesystem::path(__FILE__).parent_path().parent_path();
+    std::filesystem::path gameRoot = "F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game";
+    if (wchar_t envGame[32768]{}; GetEnvironmentVariableW(L"XIVRENDER_GAME_DIR", envGame, 32768))
+        gameRoot = envGame;
+    else if (std::filesystem::exists(std::filesystem::path(argv[1]).parent_path() / "reshade-shaders"))
+        gameRoot = std::filesystem::path(argv[1]).parent_path();
     if(!real){
-        const std::filesystem::path source="C:/Games/FF14/XIVRender/shaders";
+        const std::filesystem::path source = projectRoot / "shaders";
         for(const auto name:{"XIVRender_Guides.fx","XIVRender_Guides.fxh"})
             std::filesystem::copy_file(source/name,directory/name,std::filesystem::copy_options::overwrite_existing);
-        std::filesystem::copy_file("F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game/reshade-shaders/Shaders/ReShade.fxh",directory/"ReShade.fxh",std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(gameRoot/"reshade-shaders/Shaders/ReShade.fxh",directory/"ReShade.fxh",std::filesystem::copy_options::overwrite_existing);
     }
     std::ofstream shader(directory/"GuideCheck.fx");shader<<R"(
 #include "XIVRender_Guides.fxh"
@@ -109,11 +115,11 @@ technique Check{pass{VertexShader=VS;PixelShader=PS;}pass{VertexShader=VS;PixelS
         // installed trees compiled duplicate copies with identical cache keys.
         // Stage a private shader tree; never edit the user's installed shaders.
         const auto shaderRoot=directory/"Shaders";
-        std::filesystem::copy("F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game/reshade-shaders/Shaders",shaderRoot,
+        std::filesystem::copy(gameRoot/"reshade-shaders/Shaders",shaderRoot,
             std::filesystem::copy_options::recursive|std::filesystem::copy_options::overwrite_existing);
-        std::filesystem::copy_file("C:/Games/FF14/XIVRender/shaders/XIVRender_Guides.fx",shaderRoot/"XIVRender_Guides.fx",std::filesystem::copy_options::overwrite_existing);
-        std::filesystem::copy_file("C:/Games/FF14/XIVRender/shaders/XIVRender_Guides.fxh",shaderRoot/"XIVRender_Guides.fxh",std::filesystem::copy_options::overwrite_existing);
-        pe::current.config="[GENERAL]\nEffectSearchPaths="+pe::utf8(shaderRoot)+"/**\nTextureSearchPaths=F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game/reshade-shaders/Textures/**\nPerformanceMode=1\nSkipLoadingDisabledEffects=1\n";
+        std::filesystem::copy_file(projectRoot/"shaders/XIVRender_Guides.fx",shaderRoot/"XIVRender_Guides.fx",std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(projectRoot/"shaders/XIVRender_Guides.fxh",shaderRoot/"XIVRender_Guides.fxh",std::filesystem::copy_options::overwrite_existing);
+        pe::current.config="[GENERAL]\nEffectSearchPaths="+pe::utf8(shaderRoot)+"/**\nTextureSearchPaths="+pe::utf8(gameRoot/"reshade-shaders/Textures")+"/**\nPerformanceMode=1\nSkipLoadingDisabledEffects=1\n";
     }
     pe::current.active=true;pe::current.revision=1;
     xivrender::preview::set_ngx({allocate,destroy,create,evaluate,release});xivrender::preview::configure(true,2);
@@ -190,7 +196,7 @@ technique Check{pass{VertexShader=VS;PixelShader=PS;}pass{VertexShader=VS;PixelS
     if(depthCheck){
         auto pixels=readback(d.Get(),c.Get(),s.slots[0].composed.texture.Get());
         std::ofstream out(directory/"depth-result.rgba",std::ios::binary);out.write(reinterpret_cast<char*>(pixels.data()),pixels.size());out.close();
-        std::cout<<"Captured preview depth shader pixels saved: "<<(directory/"depth-result.rgba").string()<<'\n';
+        std::cout<<"Captured preview depth shader pixels saved: "<<pe::utf8(directory/"depth-result.rgba")<<'\n';
     }
     assert(GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64")&&suppressed()>0&&forwarded()>main_before);
     const auto after=readback(d.Get(),c.Get(),hud.texture.Get());const UINT hw=w*4+64;

@@ -6,6 +6,7 @@ param(
     [switch]$ValidateOnly
 )
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $taskCache = Join-Path $taskRoot '.cache'
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $taskRoot 'runtime/fg' }

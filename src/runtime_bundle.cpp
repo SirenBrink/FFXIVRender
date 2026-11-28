@@ -1,4 +1,5 @@
 #include <xivrender/runtime_bundle.hpp>
+#include <xivrender/utf8_path.hpp>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -154,8 +155,14 @@ BundleReport ValidateDescriptors(const std::filesystem::path &root, std::vector<
                      "Duplicate runtime descriptor; refusing ambiguous module " + module.name);
             continue;
         }
-        if (!module.path.is_absolute() || PathKey(module.path.parent_path()) != PathKey(report.root) ||
-            Lower(module.path.filename().string()) != module.name) {
+        const auto parent = PathKey(module.path.parent_path());
+        const bool valid_parent =
+            parent == PathKey(report.root) ||
+            (module.name == "nvngx_dlssnr.dll" &&
+             (parent == PathKey(report.root / "nr" / "310.9.16-compat") ||
+              parent == PathKey(report.root / "nr" / "310.8-compat")));
+        if (!module.path.is_absolute() || !valid_parent ||
+            Lower(utf8_path(module.path.filename())) != module.name) {
             module.exists = false;
             AddIssue(report, IssueCode::wrong_directory, module.name,
                      "Runtime file is not the named module directly inside the selected folder: " +
@@ -203,8 +210,20 @@ BundleReport InspectBundle(const std::filesystem::path &root) {
     modules.reserve(names.size());
     for (const auto *name : names) {
         ModuleDescriptor module{name, selected / name};
-        error.clear();
-        module.exists = std::filesystem::is_regular_file(module.path, error) && !error;
+        if (std::string_view(name) == "nvngx_dlssnr.dll") {
+            for (const auto &candidate : {selected / "nr" / "310.9.16-compat" / name,
+                                          selected / "nr" / "310.8-compat" / name, selected / name}) {
+                error.clear();
+                if (std::filesystem::is_regular_file(candidate, error) && !error) {
+                    module.path = candidate;
+                    module.exists = true;
+                    break;
+                }
+            }
+        } else {
+            error.clear();
+            module.exists = std::filesystem::is_regular_file(module.path, error) && !error;
+        }
         if (module.exists)
             module.version = ReadVersion(module.path);
         modules.push_back(std::move(module));

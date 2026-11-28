@@ -19,6 +19,7 @@
 #include "xivrender/d3d11_work.hpp"
 #include "xivrender/process_modules.hpp"
 #include "xivrender/dlss_identity.hpp"
+#include "xivrender/utf8_path.hpp"
 #include <MinHook.h>
 #include <nvsdk_ngx.h>
 #include <wrl/client.h>
@@ -645,7 +646,7 @@ HMODULE find_runtime() {
                     last_ambiguity = now;
                     log_message(
                         "Multiple non-private native DLSS SR runtimes are loaded; interception withheld: " +
-                        found_path.string() + " and " + candidate.string());
+                        utf8_path(found_path) + " and " + utf8_path(candidate));
                 }
                 return nullptr;
             }
@@ -658,7 +659,7 @@ HMODULE find_runtime() {
     if (found && (found_path != reported_selection || ignored_private != reported_private)) {
         reported_selection = found_path;
         reported_private = ignored_private;
-        log_message("Native DLSS SR selected: " + found_path.string() +
+        log_message("Native DLSS SR selected: " + utf8_path(found_path) +
                     "; private provider/helper modules excluded=" + std::to_string(ignored_private));
     }
     if (!found) startup("No recognized game DLSS SR runtime found in " + std::to_string(modules.size()) +

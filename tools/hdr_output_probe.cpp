@@ -324,7 +324,7 @@ int main(int argc, char **argv) {
         settings.hdr.enabled = true;
         xivrender::hdr::configure(settings, true);
         std::string error;
-        require(xivrender::hdr::install_output(error), error.c_str());
+        require(xivrender::hdr::install_output(error, L"XIVRender HDR isolated probe"), error.c_str());
         for (const unsigned count : {1u, 2u})
             for (const auto mode : {xivrender::HdrOutput::Pq10, xivrender::HdrOutput::ScRgb16Float}) {
                 settings.hdr.output = mode;

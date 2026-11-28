@@ -19,4 +19,10 @@ $taskErrors=@(Restore-XivInstallTransaction $taskTransaction)
 if($taskErrors.Count){throw ($taskErrors -join '; ')}
 if([IO.File]::ReadAllText($taskOriginal) -ne 'original bytes' -or (Test-Path -LiteralPath (Join-Path $taskGame 'nested/new.bin'))){throw 'Rollback failed.'}
 if(@(Get-ChildItem -LiteralPath $taskGame -Recurse -Filter '.xivrender-stage-*').Count){throw 'Staged file leaked.'}
-Write-Output 'PASS: atomic replacement, locked-target failure, full rollback, new-file removal and destination containment'
+$taskReadOnly=Join-Path $taskGame 'readonly.bin';[IO.File]::WriteAllText($taskReadOnly,'old readonly')
+[IO.File]::SetAttributes($taskReadOnly,[IO.FileAttributes]::ReadOnly)
+$taskRoTransaction=New-XivInstallTransaction $taskGame $taskBackup
+Set-XivInstallFile $taskRoTransaction $taskSource 'readonly.bin'|Out-Null
+if([IO.File]::ReadAllText($taskReadOnly) -ne 'new bytes'){throw 'ReadOnly target replacement failed.'}
+Remove-Item -LiteralPath $taskRun -Recurse -Force
+Write-Output 'PASS: atomic replacement, ReadOnly handling, locked-target failure, full rollback, new-file removal and destination containment'

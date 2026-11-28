@@ -3,7 +3,7 @@ $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if (Get-Process ffxiv_dx11 -ErrorAction SilentlyContinue) { throw 'Close FFXIV before hardware validation.' }
 $taskProbe = Join-Path $taskRoot 'build/fg_probe.exe'
 $taskRuntime = Join-Path $taskRoot 'runtime'
-$taskPython = 'C:\Users\Comfy\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe'
+$taskPython = if ($env:XIVRENDER_PYTHON) { $env:XIVRENDER_PYTHON } else { (Get-Command python -ErrorAction Stop).Source }
 $taskCases = @(
     @{name='gpu-cadence';args=@('3','sdr','--wait-focus','1280','720','--direct','--hidden','--enabler','--benchmark','--gpu-cadence-test','--d12-debug')},
     @{name='gpu-cadence-extended';args=@('3','sdr','--wait-focus','1280','720','--direct','--hidden','--enabler','--benchmark','--gpu-cadence-test','--d12-debug','--extended-mfg')},

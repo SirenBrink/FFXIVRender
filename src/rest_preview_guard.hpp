@@ -15,6 +15,7 @@ inline std::atomic<uint64_t> forwarded{0};
 inline std::atomic<HMODULE> owner{nullptr};
 inline std::mutex mutex;
 inline std::vector<void*> callbacks;
+inline std::vector<void(*)()> resetters;
 inline std::array<void*,3> exports{};
 using Register=void(*)(reshade::addon_event,void*);
 using Overlay=void(*)(const char*,void(*)(reshade::api::effect_runtime*));
@@ -23,6 +24,12 @@ inline Register original_register=nullptr;
 inline Overlay original_overlay=nullptr;
 inline Unregister original_unregister=nullptr;
 
+// REST owns one set of game buffers. Capture tools briefly create a D3D12
+// device inside this D3D11 host. Its teardown cannot release those buffers.
+template<class... Args> bool foreign_device(Args...) { return false; }
+inline bool foreign_device(reshade::api::device *device) {
+    return device && device->get_api() != reshade::api::device_api::d3d11;
+}
 bool from_rest(void* address){
     HMODULE module=nullptr;wchar_t path[32768]{};
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -41,11 +48,15 @@ template<class R,class... A> struct Bank<R(*)(A...)>{
     inline static std::array<std::atomic<Fn>,32> originals{};
     inline static size_t count=0;
     template<size_t I> static R call(A... args){
-        if(private_depth){++suppressed;if constexpr(!std::is_void_v<R>)return R{};else return;}
+        if(private_depth || foreign_device(args...)){++suppressed;if constexpr(!std::is_void_v<R>)return R{};else return;}
         if(auto fn=originals[I].load()){++forwarded;return fn(std::forward<A>(args)...);}
         if constexpr(!std::is_void_v<R>)return R{};
     }
     template<size_t... I>static constexpr auto entries(std::index_sequence<I...>){return std::array<Fn,sizeof...(I)>{&call<I>...};}
+    static void reset(){
+        for(size_t i=0;i<count;++i)originals[i].store(nullptr);
+        count=0;
+    }
     static bool attach(void* address){
         constexpr auto wrappers=entries(std::make_index_sequence<32>{});
         if(count==wrappers.size())return false;
@@ -53,6 +64,7 @@ template<class R,class... A> struct Bank<R(*)(A...)>{
         if(MH_CreateHook(address,reinterpret_cast<void*>(wrappers[count]),&trampoline)!=MH_OK)return false;
         originals[count]=reinterpret_cast<Fn>(trampoline);
         if(MH_EnableHook(address)!=MH_OK){originals[count]=nullptr;MH_RemoveHook(address);return false;}
+        if(count==0 && std::find(resetters.begin(),resetters.end(),&reset)==resetters.end())resetters.push_back(&reset);
         ++count;callbacks.push_back(address);return true;
     }
 };
@@ -66,6 +78,7 @@ template<class Fn>void protect(void* callback){
 void register_event(reshade::addon_event event,void* callback){
     if(from_rest(callback))switch(event){
 #define GUARD(e) case reshade::addon_event::e:protect<reshade::addon_event_traits<reshade::addon_event::e>::decl>(callback);break
+        GUARD(init_device);GUARD(destroy_device);
         GUARD(init_effect_runtime);GUARD(destroy_effect_runtime);
         GUARD(reshade_present);GUARD(reshade_begin_effects);GUARD(reshade_finish_effects);
         GUARD(reshade_reloaded_effects);GUARD(reshade_set_uniform_value);GUARD(reshade_set_technique_state);
@@ -83,7 +96,9 @@ void register_overlay(const char* name,void(*callback)(reshade::api::effect_runt
 }
 void remove_callbacks(){
     std::lock_guard lock(mutex);
-    for(auto target:callbacks){MH_DisableHook(target);MH_RemoveHook(target);}callbacks.clear();owner=nullptr;
+    for(auto target:callbacks){MH_DisableHook(target);MH_RemoveHook(target);}
+    for(auto reset:resetters)reset();
+    callbacks.clear();owner=nullptr;
 }
 void unregister_addon(void* module){
     original_unregister(module);
@@ -99,15 +114,29 @@ bool initialize(HMODULE host){
     exports={reinterpret_cast<void*>(GetProcAddress(host,"ReShadeRegisterEvent")),
         reinterpret_cast<void*>(GetProcAddress(host,"ReShadeRegisterOverlay")),
         reinterpret_cast<void*>(GetProcAddress(host,"ReShadeUnregisterAddon"))};
-    if(!exports[0]||!exports[1]||!exports[2])return false;
-    if(MH_CreateHook(exports[0],reinterpret_cast<void*>(&register_event),reinterpret_cast<void**>(&original_register))!=MH_OK ||
-       MH_CreateHook(exports[1],reinterpret_cast<void*>(&register_overlay),reinterpret_cast<void**>(&original_overlay))!=MH_OK ||
-       MH_CreateHook(exports[2],reinterpret_cast<void*>(&unregister_addon),reinterpret_cast<void**>(&original_unregister))!=MH_OK)return false;
-    for(auto target:exports)if(MH_EnableHook(target)!=MH_OK)return false;
+    if(!exports[0]||!exports[1]||!exports[2]){exports={};return false;}
+    const std::array<void*,3> replacements{
+        reinterpret_cast<void*>(&register_event),
+        reinterpret_cast<void*>(&register_overlay),
+        reinterpret_cast<void*>(&unregister_addon)};
+    const std::array<void**,3> originals{
+        reinterpret_cast<void**>(&original_register),
+        reinterpret_cast<void**>(&original_overlay),
+        reinterpret_cast<void**>(&original_unregister)};
+    size_t created=0;
+    for(;created<exports.size();++created)
+        if(MH_CreateHook(exports[created],replacements[created],originals[created])!=MH_OK)break;
+    bool ok=created==exports.size();
+    if(ok)for(auto target:exports)if(MH_EnableHook(target)!=MH_OK){ok=false;break;}
+    if(!ok){
+        for(size_t i=0;i<created;++i){MH_DisableHook(exports[i]);MH_RemoveHook(exports[i]);*originals[i]=nullptr;}
+        exports={};return false;
+    }
     ready=true;return true;
 }
 void shutdown(){
     ready=false;remove_callbacks();
     for(auto target:exports)if(target){MH_DisableHook(target);MH_RemoveHook(target);}
+    exports={};original_register=nullptr;original_overlay=nullptr;original_unregister=nullptr;
 }
 }

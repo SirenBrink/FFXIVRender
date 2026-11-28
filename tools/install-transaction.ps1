@@ -15,20 +15,24 @@ function Save-XivInstallOriginal($Transaction,[string]$Relative) {
     $exists=Test-Path -LiteralPath $target
     if($exists){
         if(-not [IO.File]::Exists($target)){throw "Install target is not a file: $Relative"}
-        New-Item -ItemType Directory -Force (Split-Path $saved) | Out-Null
+        [IO.Directory]::CreateDirectory((Split-Path $saved)) | Out-Null
         [IO.File]::Copy($target,$saved,$true)
     }
     $Transaction.Entries.Add([pscustomobject]@{Target=$target;Backup=$saved;Existed=$exists})
     $Transaction.Seen[$target]=$true
 }
 function Copy-XivInstallAtomic([string]$Source,[string]$Target) {
-    New-Item -ItemType Directory -Force (Split-Path $Target) | Out-Null
+    [IO.Directory]::CreateDirectory((Split-Path $Target)) | Out-Null
     $stage=Join-Path (Split-Path $Target) ('.xivrender-stage-'+[Guid]::NewGuid().ToString('N'))
     try {
         $expected=(Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash
         [IO.File]::Copy($Source,$stage,$false)
         if((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $expected){throw 'Staged install hash mismatch.'}
-        if([IO.File]::Exists($Target)){[IO.File]::Replace($stage,$Target,[NullString]::Value)}else{[IO.File]::Move($stage,$Target)}
+        if([IO.File]::Exists($Target)){
+            $attributes=[IO.File]::GetAttributes($Target)
+            if($attributes -band [IO.FileAttributes]::ReadOnly){[IO.File]::SetAttributes($Target,$attributes -band (-bnot [IO.FileAttributes]::ReadOnly))}
+            [IO.File]::Replace($stage,$Target,[NullString]::Value)
+        }else{[IO.File]::Move($stage,$Target)}
         if((Get-FileHash -LiteralPath $Target -Algorithm SHA256).Hash -ne $expected){throw 'Installed file hash mismatch.'}
     } finally {if([IO.File]::Exists($stage)){[IO.File]::Delete($stage)}}
 }

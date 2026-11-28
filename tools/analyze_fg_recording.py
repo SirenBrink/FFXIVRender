@@ -118,7 +118,7 @@ def analyze(path):
                 parse_errors=invalid, generations=generations, warnings=warnings,
                 seconds=seconds,
                 version=version, clean_shutdown=bool(events['session.end']),
-                shutdown_marker_supported=version not in (None, '0.4.9'),
+                shutdown_marker_supported=version not in (None, '0.4.9') or bool(events['continuation']),
                 phases={name: distribution(values) for name, values in phase_times.items()},
                 unfinished_calls=list(pending.values()) + [row for stack in scope_pending.values() for row in stack],
                 note='Long Present is not by itself a root cause. Compare warnings, input gaps, settings and handoff generations.')

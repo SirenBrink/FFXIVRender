@@ -3,6 +3,7 @@ param(
     [ValidateRange(15,180)][int]$Seconds = 120,
     [string]$CaptureDirectory,
     [string]$SessionName,
+    [string]$GameDirectory = '',
     [switch]$SetupCheck,
     [switch]$Elevate,
     [switch]$Watchdog
@@ -13,7 +14,7 @@ $taskWpr = Join-Path $env:SystemRoot 'System32/wpr.exe'
 $taskNvidia = Join-Path $env:SystemRoot 'System32/nvidia-smi.exe'
 $taskPresentMon = Join-Path $taskRoot '.cache/presentmon-2.6.0/PresentMon-2.6.0-x64.exe'
 $taskProfile = Join-Path $PSScriptRoot 'XIVRenderTiming.wprp'
-$taskGame = 'F:/GamesSSD/Steam/steamapps/common/FINAL FANTASY XIV Online/game'
+$taskGame = if ($GameDirectory) { [IO.Path]::GetFullPath($GameDirectory).TrimEnd('\','/') } elseif ($env:XIVRENDER_GAME_DIR) { [IO.Path]::GetFullPath($env:XIVRENDER_GAME_DIR).TrimEnd('\','/') } else { '' }
 $taskShell = (Get-Process -Id $PID).Path
 $taskAdministrator = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
@@ -50,11 +51,12 @@ if($Watchdog) {
 }
 if($ProcessId -le 0){throw 'Provide the running FFXIV process ID.'}
 $taskProcess=Get-Process -Id $ProcessId -ErrorAction Stop
+if (-not $taskGame) { $taskGame = Split-Path -Parent ([IO.Path]::GetFullPath($taskProcess.Path)) }
 if($taskProcess.ProcessName -ne 'ffxiv_dx11' -or [IO.Path]::GetFullPath($taskProcess.Path) -ne [IO.Path]::GetFullPath((Join-Path $taskGame 'ffxiv_dx11.exe'))) {
     throw 'Recorder target is not the installed FFXIV executable.'
 }
 if($Elevate -and -not $taskAdministrator) {
-    $taskArgs=@('-NoProfile','-File',('"'+$PSCommandPath+'"'),'-ProcessId',"$ProcessId",'-Seconds',"$Seconds",'-CaptureDirectory',('"'+$CaptureDirectory+'"'),'-SessionName',$SessionName)
+    $taskArgs=@('-NoProfile','-File',('"'+$PSCommandPath+'"'),'-ProcessId',"$ProcessId",'-Seconds',"$Seconds",'-CaptureDirectory',('"'+$CaptureDirectory+'"'),'-SessionName',$SessionName,'-GameDirectory',('"'+$taskGame+'"'))
     $taskHelper=Start-Process -FilePath $taskShell -ArgumentList $taskArgs -Verb RunAs -WindowStyle Hidden -PassThru
     [pscustomobject]@{RecorderProcessId=$taskHelper.Id;CaptureDirectory=$CaptureDirectory;SessionName=$SessionName;DurationSeconds=$Seconds}
     exit 0

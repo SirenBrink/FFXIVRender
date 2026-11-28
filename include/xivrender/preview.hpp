@@ -9,6 +9,7 @@ void tag(ID3D11PixelShader *,unsigned crc);
 void draw(ID3D11DeviceContext *,const std::function<void()> &);
 void copy(ID3D11DeviceContext *,ID3D11Resource *,ID3D11Resource *,bool full);
 void clear_depth(ID3D11DeviceContext *,ID3D11DepthStencilView *,UINT);
+bool queries_active() noexcept;
 void query(ID3D11Asynchronous *,bool begin);
 void tick();
 void shutdown();

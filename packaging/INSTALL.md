@@ -1,4 +1,4 @@
-# XIVRender 0.4.60
+# XIVRender 0.4.62
 
 XIVRender prefers the supplied `nvngx_dlss.dll` beside the addon for NVIDIA cached SR model requests. Keep that DLL in the game folder beside `ffxiv_dx11.exe`. The addon filters NVIDIA's public SR override setting queries inside the game process, while leaving saved NVIDIA profiles unchanged. Restart after installing; existing live DLSS handles are never migrated between model DLLs. A missing/unrecognized local DLL or late addon load is reported under Diagnostics and Copy rendering status.
 
@@ -14,6 +14,10 @@ There is no installer and no Python, PowerShell, or tools folder is needed. Exis
 The root **nvngx_dlss.dll** is the DLSS library the game loads at startup. Keep both that copy and **XIVRender/runtime/nvngx_dlss.dll**: the private copy alone cannot restore native DLSS if the root copy has been purged. Both supplied copies are identical. Do not move any other private runtime DLLs into the game root.
 
 Disable conflicting rendering replacements such as OptiScaler, its FFXIV Companion plugin, and an independent RenoDX HDR controller before using XIVRender. Hardware capabilities determine which features are available.
+
+## OBS Game Capture
+
+Select FFXIV in an OBS Game Capture source. XIVRender supplies the composed game image at the real-frame rate. With 10-bit PQ output, set the source's 10-bit RGB color space to Rec. 2100 (PQ) for correct interpretation. Install both XIVRender addon files when upgrading.
 
 ## REST HUD capture
 

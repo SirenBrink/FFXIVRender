@@ -6,6 +6,7 @@ param(
     [string]$SevenZip = 'C:\Program Files\7-Zip\7z.exe'
 )
 $ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $taskRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $taskCache=Join-Path $taskRoot '.cache'
 $taskRuntime=Join-Path $taskRoot 'runtime'
@@ -52,10 +53,12 @@ if($Compat3108NrArchive){
     & $SevenZip e -y "-o$taskCompat" $Compat3108NrArchive nvngx_dlssnr.dll
     if($LASTEXITCODE -ne 0){throw 'Compatibility NR 310.8 extraction failed'}
 }
+$taskPrefix=$taskRuntime.TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar
 $taskRecords=Get-ChildItem -LiteralPath $taskRuntime -Recurse -File | Where-Object Extension -eq '.dll' | ForEach-Object {
-    [pscustomobject]@{file=[IO.Path]::GetRelativePath($taskRuntime,$_.FullName);version=$_.VersionInfo.FileVersion;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash;bytes=$_.Length}
+    [pscustomobject]@{file=$_.FullName.Substring($taskPrefix.Length).Replace('\','/');version=$_.VersionInfo.FileVersion;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash;bytes=$_.Length}
 }
-[pscustomobject]@{sdk='2.14.16';sdk_archive_sha256=(Get-FileHash -LiteralPath $SdkArchive -Algorithm SHA256).Hash;modules=@($taskRecords)} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $taskRuntime 'manifest.json') -Encoding utf8
+$taskJson=([pscustomobject]@{sdk='2.14.16';sdk_archive_sha256=(Get-FileHash -LiteralPath $SdkArchive -Algorithm SHA256).Hash;modules=@($taskRecords)} | ConvertTo-Json -Depth 6) + [Environment]::NewLine
+[IO.File]::WriteAllText((Join-Path $taskRuntime 'manifest.json'), $taskJson, [Text.UTF8Encoding]::new($false))
 'Prepared private runtime files. No libraries were installed into the game.'
 
 & (Join-Path $PSScriptRoot "prepare-d3d12-runtime.ps1")

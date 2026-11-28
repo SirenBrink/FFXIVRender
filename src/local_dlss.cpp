@@ -5,7 +5,6 @@
 #include <windows.h>
 #include <winternl.h>
 #include <MinHook.h>
-#include <array>
 #include <atomic>
 #include <vector>
 
@@ -24,19 +23,26 @@ bool started = false, setting_hook = false;
 std::string initial_status;
 thread_local bool inside = false;
 
-size_t normalize(std::wstring_view in, wchar_t *out, size_t capacity) noexcept {
-    if (in.starts_with(L"\\\\?\\") || in.starts_with(L"\\??\\")) in.remove_prefix(4);
-    size_t n = 0;
-    for (wchar_t c : in) {
-        if (!c || n + 1 >= capacity) return 0;
-        if (c == L'/') c = L'\\';
-        if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
-        if (c == L'\\' && n && out[n-1] == L'\\') continue;
-        out[n++] = c;
-    }
-    while (n && out[n-1] == L'\\') --n;
-    out[n] = 0;
-    return n;
+// Compare path components in place. This also runs on third-party loader
+// threads, whose remaining stack can be much smaller than the game's.
+bool separator(wchar_t c) noexcept { return c == L'/' || c == L'\\'; }
+std::wstring_view component(std::wstring_view &path) noexcept {
+    const auto n = path.find_first_of(L"/\\");
+    const auto part = path.substr(0, n);
+    path.remove_prefix(part.size());
+    while (!path.empty() && separator(path.front())) path.remove_prefix(1);
+    return part;
+}
+bool equal_ascii(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    const auto lower = [](wchar_t c) { return c >= L'A' && c <= L'Z' ? c + (L'a' - L'A') : int(c); };
+    for (size_t i = 0; i < a.size(); ++i)
+        if (lower(a[i]) != lower(b[i])) return false;
+    return true;
+}
+std::wstring_view without_namespace(std::wstring_view path) noexcept {
+    if (path.starts_with(L"\\\\?\\") || path.starts_with(L"\\??\\")) path.remove_prefix(4);
+    return path;
 }
 NTSTATUS NTAPI load(PWSTR search, PULONG flags, PUNICODE_STRING name, PHANDLE module) {
     // Do not allocate, inspect files, log, acquire renderer locks, or initialize
@@ -87,20 +93,21 @@ bool local_identity(const std::filesystem::path &path) {
 }
 }
 bool cache_request(std::wstring_view request, std::wstring_view root) noexcept {
-    std::array<wchar_t, 32768> path{}, base{};
-    const auto n = normalize(request, path.data(), path.size());
-    const auto b = normalize(root, base.data(), base.size());
-    if (!n || !b || n <= b || path[b] != L'\\' || std::wstring_view(path.data(), b) != std::wstring_view(base.data(), b)) return false;
-    auto suffix = std::wstring_view(path.data() + b + 1, n - b - 1);
-    const auto slash = suffix.find(L'\\');
-    if (!slash || slash == suffix.npos) return false;
-    for (auto c : suffix.substr(0, slash)) if (c < L'0' || c > L'9') return false;
-    suffix.remove_prefix(slash + 1);
-    if (!suffix.starts_with(L"files\\")) return false;
-    suffix.remove_prefix(6);
-    if (suffix.size() <= 4 || !suffix.ends_with(L".bin")) return false;
-    for (auto c : suffix.substr(0, suffix.size()-4))
-        if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'_' || c == L'-')) return false;
+    if (request.size() >= 32768 || root.size() >= 32768 || request.size() < 5 ||
+        !equal_ascii(request.substr(request.size() - 4), L".bin")) return false;
+    request = without_namespace(request);
+    root = without_namespace(root);
+    if (root.empty() || request.find(L'\0') != request.npos || root.find(L'\0') != root.npos) return false;
+    while (!root.empty()) {
+        if (!equal_ascii(component(request), component(root))) return false;
+    }
+    const auto version = component(request);
+    if (version.empty()) return false;
+    for (auto c : version) if (c < L'0' || c > L'9') return false;
+    if (!equal_ascii(component(request), L"files") || request.size() <= 4) return false;
+    for (auto c : request.substr(0, request.size() - 4))
+        if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+              (c >= L'0' && c <= L'9') || c == L'_' || c == L'-')) return false;
     return true;
 }
 bool start(const std::filesystem::path &local, const std::filesystem::path &cache, std::string &error) {

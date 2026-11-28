@@ -22,7 +22,8 @@ void validate(const std::filesystem::path &path,bool icc){
 }
 int main(){
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-    const auto root=std::filesystem::temp_directory_path()/L"xivrender-screenshot-test";
+    const auto base_root=std::filesystem::temp_directory_path()/(L"xivrender-screenshot-test-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
+    const auto root=base_root/L"\u30c6\u30b9\u30c8-\u0424";
     std::filesystem::create_directories(root);
     for(bool icc:{false,true}){
         const uint32_t pixel=512u|(512u<<10)|(512u<<20);
@@ -49,8 +50,9 @@ int main(){
     catch(...){std::cerr<<"FAIL: screenshot path error escaped render callback\n";return 1;}
     xivrender::screenshots::request(source,32,16);
     for(unsigned i=0;i<1000;++i){xivrender::screenshots::present(context.Get(),target.Get());context->Flush();if(xivrender::screenshots::status().starts_with("Saved"))break;std::this_thread::sleep_for(std::chrono::milliseconds(2));}
-    assert(xivrender::screenshots::status().starts_with("Saved"));
+    assert(xivrender::screenshots::status().starts_with("Saved") && xivrender::screenshots::completed()==1);
     validate(root/(source.stem().wstring()+L"-HDR.png"),false);
     xivrender::screenshots::shutdown();CoUninitialize();
-    std::cout<<"PASS: asynchronous HDR readback, PNG CRC/metadata, ICC/PQ and scRGB luminance\n";
+    std::error_code cleanup_ec;std::filesystem::remove_all(base_root,cleanup_ec);
+    std::cout<<"PASS: asynchronous HDR readback, Unicode path encoding, PNG CRC/metadata, ICC/PQ and scRGB luminance\n";
 }

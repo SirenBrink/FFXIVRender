@@ -1,4 +1,7 @@
 #pragma once
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <cstdlib>

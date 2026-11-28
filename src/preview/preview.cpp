@@ -461,6 +461,9 @@ void draw(ID3D11DeviceContext*c,const std::function<void()>&f){
 }
 void copy(ID3D11DeviceContext*c,ID3D11Resource*d,ID3D11Resource*s,bool full){if(requested && ngx_ready && !stopping)FfxivPreviewDLSS::Copy(c,d,s,full);}
 void clear_depth(ID3D11DeviceContext*c,ID3D11DepthStencilView*v,UINT flags){if(requested && ngx_ready && !stopping)FfxivPreviewDLSS::ClearDepth(c,v,flags);}
+bool queries_active() noexcept {
+    return requested.load(std::memory_order_relaxed) || FfxivPreviewMotion::activeQueries.load(std::memory_order_relaxed) != 0;
+}
 void query(ID3D11Asynchronous*a,bool begin){
     Microsoft::WRL::ComPtr<ID3D11Query> q;if(!a || FAILED(a->QueryInterface(IID_PPV_ARGS(&q))))return;
     D3D11_QUERY_DESC desc{};q->GetDesc(&desc);if(!FfxivPreviewMotion::BlocksReplay(desc.Query))return;

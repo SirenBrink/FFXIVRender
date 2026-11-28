@@ -76,6 +76,13 @@ bool conflicting_addon() {
         if (GetProcAddress(module, "OptiScaler_ExternalHudlessVersion") ||
             GetProcAddress(module, "OptiScaler_GetHudlessAPI"))
             return true;
+        const auto name = module_path(module).filename().wstring();
+        if (_wcsicmp(name.c_str(), L"FFXIVOptiScalerCompanion.dll") == 0)
+            return true;
+        if (name.size() >= 6 && _wcsnicmp(name.c_str(), L"renodx", 6) == 0 &&
+            (_wcsicmp(module_path(module).extension().c_str(), L".addon64") == 0 ||
+             _wcsicmp(module_path(module).extension().c_str(), L".addon") == 0))
+            return true;
     }
     return false;
 }
@@ -165,7 +172,7 @@ void on_swapchain(reshade::api::swapchain *chain, bool) {
     if (a.main_window && !IsWindow(a.main_window))
         a.main_window = nullptr;
     RECT client{};
-    if (!GetClientRect(window, &client) || client.right - client.left < 640 ||
+    if (!hdr::matches_output_window(window) || !GetClientRect(window, &client) || client.right - client.left < 640 ||
         client.bottom - client.top < 360)
         return;
     if (!window || !IsWindow(window) || !GetWindowThreadProcessId(window, &pid) ||
@@ -210,7 +217,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.4.60; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.4.62; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -305,7 +312,7 @@ void destroy_swapchain(reshade::api::swapchain *chain, bool resize) {
         // last device/manager reference. Otherwise unload can be held in a cycle.
         a.main_chain = nullptr;
         {
-            fg::diagnostics::Scope phase("shutdown.native_nr");
+            fg::diagnostics::Scope nr_phase("shutdown.native_nr");
             native_nr::shutdown();
         }
         mip::detach();
@@ -340,10 +347,15 @@ void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, c
         log_summary("periodic");
     }
 }
+bool game_effects(reshade::api::effect_runtime *runtime) {
+    return !preview::effects::private_call() &&
+        runtime->get_device()->get_api() == reshade::api::device_api::d3d11 &&
+        hdr::matches_output_window(static_cast<HWND>(runtime->get_hwnd()));
+}
 void rest_technique(reshade::api::effect_runtime *r, reshade::api::effect_technique technique,
                     reshade::api::command_list *c, reshade::api::resource_view target,
                     reshade::api::resource_view) {
-    if(preview::effects::private_call())return;
+    if (!game_effects(r)) return;
     const auto frame = rest::frame();
     if (!frame || r->get_device()->get_api() != reshade::api::device_api::d3d11) return;
     char name[128]{};
@@ -357,15 +369,15 @@ void rest_technique(reshade::api::effect_runtime *r, reshade::api::effect_techni
     fg::rest_capture(reinterpret_cast<ID3D11Texture2D *>(resource.handle), frame);
 }
 void reload_effects(reshade::api::effect_runtime *r) {
-    if(preview::effects::private_call())return;
+    if (!game_effects(r)) return;
     rest::begin(0);
     depth::reload_runtime(r);
 }
-void init_effects(reshade::api::effect_runtime *r){if(!preview::effects::private_call())depth::initialize_runtime(r);}
-void destroy_effects(reshade::api::effect_runtime *r){if(!preview::effects::private_call())depth::forget_runtime(r);}
+void init_effects(reshade::api::effect_runtime *r){if (game_effects(r)) depth::initialize_runtime(r);}
+void destroy_effects(reshade::api::effect_runtime *r){if (game_effects(r)) depth::forget_runtime(r);}
 void begin_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
                    reshade::api::resource_view v, reshade::api::resource_view s) {
-    if(preview::effects::private_call())return;
+    if (!game_effects(r)) return;
     mip::update(false, 0, 0);
     if (hdr::active() || fg::output_requested()) {
         const auto resource = r->get_device()->get_resource_from_view(v);
@@ -378,7 +390,7 @@ void begin_effects(reshade::api::effect_runtime *r, reshade::api::command_list *
 }
 void end_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
                  reshade::api::resource_view v, reshade::api::resource_view s) {
-    if(preview::effects::private_call())return;
+    if (!game_effects(r)) return;
     fg::diagnostics::event("reshade.effects.end");
     fg::diagnostics::SlowScope phase("reshade.effects_restore");
     depth::end_effects(r, c, v, s);
@@ -509,7 +521,7 @@ void request_rescan() {
     app().rescan = true;
 }
 void on_reshade_present(reshade::api::effect_runtime *runtime) {
-    if(app().stopping || preview::effects::private_call() || runtime->get_device()->get_api()!=reshade::api::device_api::d3d11)return;
+    if(app().stopping || !game_effects(runtime))return;
     // Poll only the foreground game runtime; private previews and secondary windows must never toggle NR.
     if (app().main_window && app().main_window == runtime->get_hwnd() && app().native_allowed) {
         auto &state = app();
@@ -551,7 +563,13 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     app().settings = loaded.settings;
     configure_logging(app().settings.logging);
     native_nr::set_root(app().root);
-    log_message("0.4.60: enable XeFG HUD composition, adapt dynamic factors and recover DLSS-G status");
+    log_message("0.4.62: isolate game rendering from capture devices");
+    if (!rest::phase_module())
+        log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");
+    else if ((GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64") ||
+              GetModuleHandleW(L"ReshadeEffectShaderToggler.addon")) &&
+             !rest::bridge_ready())
+        log_message("Warning: ReshadeEffectShaderToggler loaded before 00_XIVRenderPhase.addon64; check addon load order");
     for (const auto &warning : loaded.warnings)
         log_message(warning);
     if (MH_Initialize() != MH_OK) {

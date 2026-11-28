@@ -55,6 +55,8 @@ bool present(ID3D11DeviceContext *, ID3D11Texture2D *sdr, ID3D11RenderTargetView
 // real frame, with an explicitly paired pre-effect image and no UI coverage.
 // The swapchain transport preserves native SDR buffers and presents HDR only
 // after ReShade effects and overlay. No second game Present or frame cap.
-bool install_output(std::string &error);
+bool matches_output_window(HWND window);
+// The window class name must remain valid while output interception is installed.
+bool install_output(std::string &error, const wchar_t *window_class = L"FFXIVGAME");
 void remove_output();
 } // namespace xivrender::hdr

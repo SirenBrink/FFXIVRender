@@ -17,6 +17,7 @@ if($Prepare){
     $taskRun=Join-Path $taskBuild ('reshade-fg-repro/'+$Backend+'-'+$Format+'-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
     New-Item -ItemType Directory -Path $taskRun -Force | Out-Null
     $taskSources=[ordered]@{
+        phase=Join-Path $taskBuild '00_XIVRenderPhase.addon64'
         addon=Join-Path $taskBuild 'XIVRender.addon64'
         probe=Join-Path $taskBuild 'fg_desktop_probe.exe'
         observer=Join-Path $taskBuild 'NRDeviceObserver.addon64'
@@ -33,9 +34,9 @@ if($Prepare){
             if($taskEntry.Key -in @('rest','rest_config')){continue}
             throw "Missing FG test input: $($taskEntry.Value)"
         }
-        if($taskEntry.Key -in @('addon','probe','observer') -and (Get-Item $taskEntry.Value).LastWriteTimeUtc -gt (Get-Item (Join-Path $taskBuild 'tests-passed.stamp')).LastWriteTimeUtc){throw 'Rebuild and pass tests before FG validation.'}
+        if($taskEntry.Key -in @('phase','addon','probe','observer') -and (Get-Item $taskEntry.Value).LastWriteTimeUtc -gt (Get-Item (Join-Path $taskBuild 'tests-passed.stamp')).LastWriteTimeUtc){throw 'Rebuild and pass tests before FG validation.'}
         $taskHashes[$taskEntry.Key]=(Get-FileHash -LiteralPath $taskEntry.Value).Hash
-        if($taskEntry.Key -in @('probe','observer','reshade','rest','rest_config')){Copy-Item -LiteralPath $taskEntry.Value -Destination $taskRun}
+        if($taskEntry.Key -in @('phase','probe','observer','reshade','rest','rest_config')){Copy-Item -LiteralPath $taskEntry.Value -Destination $taskRun}
     }
     if((Get-Item $taskSources.reshade).VersionInfo.ProductName -ne 'ReShade'){throw 'A genuine installed ReShade is required.'}
     $taskCase="$Format $Backend $Width $Height 1 " + ((Join-Path $taskRoot 'runtime') -replace '\\','/')

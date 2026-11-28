@@ -7,6 +7,7 @@
 #include "xivrender/native_nr.hpp"
 #include "xivrender/app.hpp"
 #include "xivrender/d3d12_identity.hpp"
+#include "xivrender/utf8_path.hpp"
 #include <d3d11_4.h>
 #include <dxgi1_4.h>
 #include <windows.h>
@@ -370,7 +371,7 @@ int wmain(int argc, wchar_t **argv) {
              {runtime / L"XIVRender_nvngx.dll_nr.dll", runtime / L"nr/310.9.16-compat/nvngx_dlssnr.dll",
               runtime / L"nr/310.8-compat/nvngx_dlssnr.dll"})
             require(std::filesystem::is_regular_file(path),
-                    "Required private probe file missing: " + path.string());
+                    "Required private probe file missing: " + xivrender::utf8_path(path));
         Fixture fixture;
         static std::uint64_t budget = 0;
         const bool memory_test = argc == 5 && std::wstring_view(argv[4]) == L"--memory-recovery";

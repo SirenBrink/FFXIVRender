@@ -39,7 +39,7 @@ struct CarrierWindow {
         else
             PostMessageW(window, WM_CLOSE, 0, 0);
     }
-    HRESULT create(const DXGI_SWAP_CHAIN_DESC &logical) {
+    HRESULT create(const DXGI_SWAP_CHAIN_DESC &logical, bool child = false) {
         WNDCLASSW wc{};
         // Use an OS window procedure, so asynchronous closure cannot call
         // addon code during unload. No visible window or message worker.
@@ -52,9 +52,88 @@ struct CarrierWindow {
         GetClientRect(logical.OutputWindow, &client);
         width = logical.BufferDesc.Width ? logical.BufferDesc.Width : UINT(std::max(1L, client.right));
         height = logical.BufferDesc.Height ? logical.BufferDesc.Height : UINT(std::max(1L, client.bottom));
-        window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, -32000,
-                                 -32000, int(width), int(height), nullptr, nullptr, wc.hInstance, nullptr);
+        window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"", child ? WS_CHILD : WS_POPUP,
+                                 child ? 0 : -32000, child ? 0 : -32000, int(width), int(height), child ? logical.OutputWindow : nullptr, nullptr, wc.hInstance, nullptr);
         return window ? S_OK : fail(HRESULT_FROM_WIN32(GetLastError()), "SDR transport hidden window");
+    }
+};
+// OBS discovers D3D12 queues through a temporary device. ReShade may wrap
+// that queue while the display presenter uses a native one. Publish the
+// fully composed real frame on a D3D11 chain while this process is captured.
+class CaptureOutput {
+    CarrierWindow host;
+    ComPtr<IDXGISwapChain> capture;
+    ULONGLONG next_poll = 0;
+    bool requested = false;
+    UINT width = 0, height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+public:
+    void present(ID3D11Device *device, ID3D11DeviceContext *context, HWND window,
+                 ID3D11RenderTargetView *source, DXGI_FORMAT output_format, UINT w, UINT h) {
+        const auto now = GetTickCount64();
+        if (now >= next_poll) {
+            next_poll = now + 500;
+            requested = false;
+            if (GetModuleHandleW(L"graphics-hook64.dll")) {
+                wchar_t name[64]{};
+                swprintf_s(name, L"CaptureHook_KeepAlive%lu", GetCurrentProcessId());
+                if (HANDLE session = OpenMutexW(SYNCHRONIZE, FALSE, name)) {
+                    requested = true;
+                    CloseHandle(session);
+                }
+            }
+            if (!requested) capture.Reset();
+        }
+        if (!requested || !source) return;
+        const bool reconfigure = !capture || format != output_format || width != w || height != h;
+        if (capture && reconfigure) {
+            if (FAILED(capture->ResizeBuffers(0, w, h, output_format, 0))) capture.Reset();
+        }
+        if (!capture) {
+            DXGI_SWAP_CHAIN_DESC desc{};
+            desc.OutputWindow = window;
+            desc.BufferDesc.Width = w;
+            desc.BufferDesc.Height = h;
+            if (!host.window && FAILED(host.create(desc, true))) { retry(now); return; }
+            desc.OutputWindow = host.window;
+            desc.BufferDesc.Format = output_format;
+            desc.SampleDesc.Count = 1;
+            desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            desc.BufferCount = 2;
+            desc.Windowed = TRUE;
+            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            ComPtr<IDXGIDevice> dxgi;
+            ComPtr<IDXGIAdapter> adapter;
+            ComPtr<IDXGIFactory> factory;
+            if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) || FAILED(dxgi->GetAdapter(&adapter)) ||
+                FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))) ||
+                FAILED(factory->CreateSwapChain(device, &desc, &capture))) { retry(now); return; }
+        }
+        if (reconfigure) {
+            ComPtr<IDXGISwapChain3> modern;
+            const auto space = output_format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                                   ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                   : output_format == DXGI_FORMAT_R10G10B10A2_UNORM
+                                         ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                         : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            if (SUCCEEDED(capture.As(&modern))) modern->SetColorSpace1(space);
+            width = w;
+            height = h;
+            format = output_format;
+        }
+        ComPtr<ID3D11Texture2D> destination;
+        if (FAILED(capture->GetBuffer(0, IID_PPV_ARGS(&destination)))) { retry(now); return; }
+        ComPtr<ID3D11Resource> frame;
+        source->GetResource(&frame);
+        context->CopyResource(destination.Get(), frame.Get());
+        const auto hr = capture->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) retry(now);
+    }
+private:
+    void retry(ULONGLONG now) {
+        capture.Reset();
+        requested = false;
+        next_poll = now + 2000;
     }
 };
 // Cache the factory so a stationary window does not enumerate GPUs every poll.
@@ -115,6 +194,7 @@ class Output final : public IDXGISwapChain4 {
     std::unique_ptr<fg::Presenter> generator;
     std::uint64_t generator_generation = 0;
     DisplayProbe display_probe;
+    CaptureOutput capture_output;
     ULONGLONG ordinary_retry = 0;
     std::vector<ComPtr<ID3D11Texture2D>> buffers;
     std::vector<ComPtr<ID3D11RenderTargetView>> targets;
@@ -176,6 +256,8 @@ class Output final : public IDXGISwapChain4 {
                                  logical.BufferDesc.Width, logical.BufferDesc.Height, pq)) return E_FAIL;
                 screenshots::present(context.Get(),generator->target());
             }
+            capture_output.present(device.Get(), context.Get(), logical.OutputWindow, generator->target(),
+                                   output_format, logical.BufferDesc.Width, logical.BufferDesc.Height);
             return S_OK;
         }
         // The ordinary D3D11 fallback has no provider handoff to switch formats.
@@ -420,8 +502,6 @@ class Output final : public IDXGISwapChain4 {
                 return DXGI_ERROR_WAS_STILL_DRAWING;
             }
         }
-        targets.clear();
-        buffers.clear();
         auto next = logical;
         if (count)
             next.BufferCount = count;
@@ -432,6 +512,8 @@ class Output final : public IDXGISwapChain4 {
         RECT client{};
         if ((!w || !h) && !GetClientRect(logical.OutputWindow, &client))
             return E_INVALIDARG;
+        targets.clear();
+        buffers.clear();
         if (!w)
             w = UINT(std::max(1L, client.right));
         if (!h)
@@ -478,7 +560,7 @@ class Output final : public IDXGISwapChain4 {
     }
     UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override {
         std::lock_guard lock(output_mutex);
-        if (!chain)
+        if (!chain || buffers.empty())
             return 0;
         return logical.SwapEffect == DXGI_SWAP_EFFECT_DISCARD ||
                        logical.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL
@@ -708,8 +790,9 @@ Create original = nullptr;
 CreateHwnd original_hwnd = nullptr;
 std::vector<void *> hooks;
 thread_local bool creating = false;
+const wchar_t *output_window_class = L"FFXIVGAME";
 bool eligible(IUnknown *d, HWND window, const DXGI_SWAP_CHAIN_DESC &desc, ComPtr<ID3D11Device> &device) {
-    if (creating || !window || desc.SampleDesc.Count != 1 ||
+    if (creating || !d || !matches_output_window(window) || desc.SampleDesc.Count != 1 ||
         (desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) ||
         (desc.SwapEffect != DXGI_SWAP_EFFECT_DISCARD && desc.SwapEffect != DXGI_SWAP_EFFECT_SEQUENTIAL) ||
         (desc.BufferDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
@@ -890,7 +973,12 @@ HRESULT STDMETHODCALLTYPE create_hwnd(IDXGIFactory2 *f, IUnknown *d, HWND window
     return original_hwnd(f, d, window, desc, full, restrict_to, out);
 }
 } // namespace
-bool install_output(std::string &error) {
+bool matches_output_window(HWND window) {
+    wchar_t name[256]{};
+    return window && GetClassNameW(window, name, int(std::size(name))) && wcscmp(name, output_window_class) == 0;
+}
+bool install_output(std::string &error, const wchar_t *window_class) {
+    output_window_class = window_class;
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
         error = "HDR DXGI factory unavailable";

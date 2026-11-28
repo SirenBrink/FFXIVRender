@@ -8,6 +8,7 @@
 #define LOG_WARN(...) do {} while(false)
 #include "xivrender/fg_preset_cache.hpp"
 #include "xivrender/fg_preset.hpp"
+#include "xivrender/utf8_path.hpp"
 #include <MinHook.h>
 #include <bcrypt.h>
 #include <TlHelp32.h>
@@ -56,11 +57,22 @@ struct Lifecycle {
     std::array<uintptr_t,2> copies{};
     explicit operator bool()const{return create && copy && defaults && read && copies[0] && copies[1];}
 };
+const IMAGE_NT_HEADERS* ValidNtHeaders(HMODULE module){
+    const auto base=reinterpret_cast<uintptr_t>(module);
+    if(!base)return nullptr;
+    const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if(dos->e_magic!=IMAGE_DOS_SIGNATURE || dos->e_lfanew<=0 || dos->e_lfanew>16*1024*1024)return nullptr;
+    const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS*>(base+dos->e_lfanew);
+    if(nt->Signature!=IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC)return nullptr;
+    return nt;
+}
 Lifecycle LocateLifecycle(HMODULE module){
     const auto base=reinterpret_cast<uintptr_t>(module);
-    const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS*>(base+dos->e_lfanew);
+    const auto* nt=ValidNtHeaders(module);
+    if(!nt || nt->OptionalHeader.NumberOfRvaAndSizes<=IMAGE_DIRECTORY_ENTRY_EXCEPTION)return {};
     const auto& exception=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    if(!exception.VirtualAddress || !exception.Size || exception.VirtualAddress>=nt->OptionalHeader.SizeOfImage ||
+       exception.Size>nt->OptionalHeader.SizeOfImage-exception.VirtualAddress)return {};
     const auto* functions=reinterpret_cast<const RUNTIME_FUNCTION*>(base+exception.VirtualAddress);
     const auto count=exception.Size/sizeof(RUNTIME_FUNCTION);
     auto owner=[&](uintptr_t address)->uintptr_t{
@@ -171,7 +183,7 @@ const char* UnavailableReason(){
 bool Ensure(){
     static std::mutex mutex;std::lock_guard lock(mutex);
     if(original)return true;
-    static bool attempted=false;if(attempted)return false;attempted=true;
+    static bool terminalFailure=false;if(terminalFailure)return false;
     HMODULE module=observedProvider.load(std::memory_order_acquire);
     if(!module){
         // Multiple DLLs with the same basename can coexist; the actual provider
@@ -187,16 +199,20 @@ bool Ensure(){
         }
     }
     if(!module){status.store(Status::MissingProvider);LOG_WARN("DLSS-G live presets: active provider unidentified; live change blocked");return false;}
+    terminalFailure=true;
     wchar_t providerPath[32768]{};GetModuleFileNameW(module,providerPath,32768);
-    LOG_INFO("DLSS-G live preset provider: {}",std::filesystem::path(providerPath).string());
+    LOG_INFO("DLSS-G live preset provider: {}",xivrender::utf8_path(std::filesystem::path(providerPath)));
     if(!Supported(module)){status.store(Status::UnsupportedProvider);LOG_WARN("DLSS-G live presets: active provider is unverified; live change blocked");return false;}
     status.store(Status::Failed);
-    auto base=reinterpret_cast<uintptr_t>(module);const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS*>(base+dos->e_lfanew);
+    auto base=reinterpret_cast<uintptr_t>(module);
+    const auto* nt=ValidNtHeaders(module);
+    if(!nt){status.store(Status::BadSignature);return false;}
     uintptr_t address=0;
     const auto* sections=IMAGE_FIRST_SECTION(nt);
     for(unsigned i=0;i<nt->FileHeader.NumberOfSections;++i){
-        const auto& section=sections[i];if(!(section.Characteristics&IMAGE_SCN_MEM_EXECUTE))continue;
+        const auto& section=sections[i];
+        if(!(section.Characteristics&IMAGE_SCN_MEM_EXECUTE) || section.VirtualAddress>=nt->OptionalHeader.SizeOfImage ||
+           section.Misc.VirtualSize>nt->OptionalHeader.SizeOfImage-section.VirtualAddress)continue;
         const auto found=FindReader({reinterpret_cast<const unsigned char*>(base+section.VirtualAddress),section.Misc.VirtualSize});
         if(found){if(address)return false;address=found;}
     }

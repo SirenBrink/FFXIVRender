@@ -237,7 +237,11 @@ void forget_runtime(api::effect_runtime *runtime) {
     data.bindings.erase(runtime);
     data.effects.erase(runtime);
     data.scales.erase(runtime);
-    if (data.bindings.empty()) {
+    data.output_sized_consumer = false;
+    for (const auto &[other, cached] : data.effects)
+        if (cached.output_sized && !cached.manual)
+            data.output_sized_consumer = true;
+    if (data.bindings.empty() && data.effects.empty()) {
         data.motion_ready=false;data.motion.Reset();
         data.guide_consumer=false;
         data.image.Reset();

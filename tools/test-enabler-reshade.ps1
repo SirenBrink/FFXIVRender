@@ -1,10 +1,11 @@
 param([string]$PresetPath = '', [string]$ShaderDirectory = '', [switch]$ShaderDirectoryOnly,
       [ValidateRange(0,1)][int]$SkipDisabledEffects = 1,
       [ValidateRange(128,4096)][int]$Width = 1280,
-      [ValidateRange(128,4096)][int]$Height = 720, [switch]$NativeGuides, [switch]$RtgiScaleTest)
+      [ValidateRange(128,4096)][int]$Height = 720, [switch]$NativeGuides, [switch]$RtgiScaleTest,
+      [string]$GameDirectory = 'F:\GamesSSD\Steam\steamapps\common\FINAL FANTASY XIV Online\game')
 $ErrorActionPreference = 'Stop'
 $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$taskGame = 'F:\GamesSSD\Steam\steamapps\common\FINAL FANTASY XIV Online\game'
+$taskGame = [IO.Path]::GetFullPath($GameDirectory).TrimEnd('\','/')
 if (Get-Process ffxiv_dx11 -ErrorAction SilentlyContinue) { throw 'Close FFXIV before isolated validation.' }
 $taskRun = Join-Path $taskRoot ('build/enabler-reshade/run-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 New-Item -ItemType Directory -Path $taskRun -Force | Out-Null
@@ -48,7 +49,7 @@ if ($PresetPath) {
         $taskSearchPaths="$taskGame\,$taskShaderTree\**"
     }
     # References user-owned shader assets locally. No paid content is packaged.
-    @"
+    $taskIni = @"
 [GENERAL]
 EffectSearchPaths=$taskSearchPaths
 TextureSearchPaths=$taskGame\,$taskGame\reshade-shaders\Textures\**
@@ -56,7 +57,8 @@ PresetPath=$taskRunPreset
 PerformanceMode=1
 SkipLoadingDisabledEffects=$SkipDisabledEffects
 NoReloadOnInit=0
-"@ | Set-Content -LiteralPath (Join-Path $taskRun 'ReShade.ini') -Encoding utf8
+"@
+    [IO.File]::WriteAllText((Join-Path $taskRun 'ReShade.ini'), $taskIni + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
 }
 $taskGuideArgs=@(if($NativeGuides){'--guides-test'})
 if($RtgiScaleTest){if(-not $NativeGuides){throw 'RTGI scale validation requires NativeGuides.'};$taskGuideArgs+='--rtgi-scale-test'}

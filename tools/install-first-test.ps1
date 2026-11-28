@@ -218,6 +218,7 @@ function InstallFile([string]$Source, [string]$Relative) {
 # Explicit production whitelist. Never copy build directories or mock fixtures.
 try {
 InstallFile $taskAddon 'XIVRender.addon64'
+InstallFile (Join-Path $taskRoot 'shaders/XIVRender_Hudless.fx') 'reshade-shaders/Shaders/XIVRender_Hudless.fx'
 InstallFile (Join-Path $taskRoot 'shaders/XIVRender_Guides.fx') 'reshade-shaders/Shaders/XIVRender_Guides.fx'
 InstallFile (Join-Path $taskRoot 'shaders/XIVRender_Guides.fxh') 'reshade-shaders/Shaders/XIVRender_Guides.fxh'
 InstallFile (Join-Path $taskRoot 'build/00_XIVRenderPhase.addon64') '00_XIVRenderPhase.addon64'
@@ -244,35 +245,21 @@ InstallFile (Join-Path $taskRoot 'docs/FSR_MFG_PACING.md') 'XIVRender/FSR_MFG_PA
 InstallFile (Join-Path $taskRoot 'tools/analyze_fg_recording.py') 'XIVRender/tools/analyze_fg_recording.py'
 InstallFile (Join-Path $taskRoot 'include/xivrender/renodx/LICENSE') 'XIVRender/renodx/LICENSE'
 InstallFile (Join-Path $taskRoot 'include/xivrender/renodx/NOTICE.md') 'XIVRender/renodx/NOTICE.md'
-if ($EnableHdrTest) {
+function UpdateConfigEntry([string]$ModeFlag, [string]$FailureMessage) {
     Save-XivInstallOriginal $taskTransaction 'XIVRender.ini'
     $taskConfig = Destination 'XIVRender.ini'
-    & (Join-Path $taskRoot 'build/configure_settings.exe') $taskConfig --hdr-test
-    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare HDR test settings.' }
-    $taskFiles.Add([pscustomobject]@{file='XIVRender.ini';sha256=(Get-FileHash -LiteralPath $taskConfig).Hash;bytes=(Get-Item -LiteralPath $taskConfig).Length})
+    & (Join-Path $taskRoot 'build/configure_settings.exe') $taskConfig $ModeFlag
+    if ($LASTEXITCODE -ne 0) { throw $FailureMessage }
+    $taskUpdated = [pscustomobject]@{file='XIVRender.ini';sha256=(Get-FileHash -LiteralPath $taskConfig -Algorithm SHA256).Hash;bytes=(Get-Item -LiteralPath $taskConfig).Length}
+    for ($i = $taskFiles.Count - 1; $i -ge 0; --$i) {
+        if ($taskFiles[$i].file -eq 'XIVRender.ini') { $taskFiles.RemoveAt($i) }
+    }
+    $taskFiles.Add($taskUpdated)
 }
-if ($EnableFsrMfgTest) {
-    Save-XivInstallOriginal $taskTransaction 'XIVRender.ini'
-    $taskConfig = Destination 'XIVRender.ini'
-    & (Join-Path $taskRoot 'build/configure_settings.exe') $taskConfig --fsr-mfg
-    if ($LASTEXITCODE -ne 0) { throw 'Could not enable the FSR MFG option.' }
-    $taskFiles.Add([pscustomobject]@{file='XIVRender.ini';sha256=(Get-FileHash -LiteralPath $taskConfig).Hash;bytes=(Get-Item -LiteralPath $taskConfig).Length})
-}
-if($EnableFgTest){
-    Save-XivInstallOriginal $taskTransaction 'XIVRender.ini'
-    $taskConfig=Destination 'XIVRender.ini'
-    & (Join-Path $taskRoot 'build/configure_settings.exe') $taskConfig --fg-test
-    if($LASTEXITCODE -ne 0){throw 'Could not prepare FG test settings.'}
-    $taskFiles.Add([pscustomobject]@{file='XIVRender.ini';sha256=(Get-FileHash -LiteralPath $taskConfig).Hash;bytes=(Get-Item -LiteralPath $taskConfig).Length})
-}
-
-if ($EnablePreSrTest) {
-    Save-XivInstallOriginal $taskTransaction 'XIVRender.ini'
-    $taskConfig = Destination 'XIVRender.ini'
-    & (Join-Path $taskRoot 'build/configure_settings.exe') $taskConfig --presr-test
-    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare PreSR test settings.' }
-    $taskFiles.Add([pscustomobject]@{file='XIVRender.ini';sha256=(Get-FileHash -LiteralPath $taskConfig).Hash;bytes=(Get-Item -LiteralPath $taskConfig).Length})
-}
+if ($EnableHdrTest) { UpdateConfigEntry '--hdr-test' 'Could not prepare HDR test settings.' }
+if ($EnableFsrMfgTest) { UpdateConfigEntry '--fsr-mfg' 'Could not enable the FSR MFG option.' }
+if ($EnableFgTest) { UpdateConfigEntry '--fg-test' 'Could not prepare FG test settings.' }
+if ($EnablePreSrTest) { UpdateConfigEntry '--presr-test' 'Could not prepare PreSR test settings.' }
 InstallFile (Join-Path $taskRoot 'docs/FIRST_TEST.md') 'XIVRender/FIRST_TEST.md'
 foreach ($taskOldName in @('OptiScalerHudless.addon64')) {
     $taskOld = Destination $taskOldName
@@ -285,9 +272,11 @@ foreach ($taskOldName in @('OptiScalerHudless.addon64')) {
         $taskMoved.Add([pscustomobject]@{original=$taskOld;backup=$taskSaved})
     }
 }
-Copy-Item -LiteralPath (Join-Path $taskGame 'ReShade.ini') -Destination (Join-Path $taskBackup 'ReShade.ini.reference')
+if (Test-Path -LiteralPath (Join-Path $taskGame 'ReShade.ini')) {
+    Copy-Item -LiteralPath (Join-Path $taskGame 'ReShade.ini') -Destination (Join-Path $taskBackup 'ReShade.ini.reference')
+}
 $taskManifest = [pscustomobject]@{
-    milestone='0.4.46: HDR gamut preservation and native DLSS colour conversion; gameplay verification pending';
+    milestone='0.4.62: isolate game rendering from capture devices; gameplay verification pending';
     fg_validation=$(if($InGameFgTest){'User-selected in-game development test; final desktop FG handoffs are unverified'}else{'Exact-build provider/format/resize/live desktop acceptance passed'});
     game_directory=$taskGame;backup_directory=$taskBackup;
     game_executable_sha256=(Get-FileHash -LiteralPath (Join-Path $taskGame 'ffxiv_dx11.exe') -Algorithm SHA256).Hash;

@@ -25,6 +25,7 @@ try {
   if($LASTEXITCODE -ne 0){throw "Preview depth test failed: $taskCase"}
  }
 } finally {$env:XIVRENDER_TEST_WORLD_DEPTH=$taskPrevious}
-& 'C:/Users/Comfy/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' "$taskRoot/tools/validate_preview_depth.py" $taskDir
+$taskPython = if ($env:XIVRENDER_PYTHON) { $env:XIVRENDER_PYTHON } else { (Get-Command python -ErrorAction Stop).Source }
+& $taskPython "$taskRoot/tools/validate_preview_depth.py" $taskDir
 if($LASTEXITCODE -ne 0){throw 'Preview AO/IL pixel validation failed.'}
 @{schema=1;passed=$true;sha256=@{addon=(Get-FileHash "$taskRoot/build/XIVRender.addon64").Hash;probe=(Get-FileHash "$taskRoot/build/preview_effects_probe.exe").Hash;capture=(Get-FileHash $DepthCapture).Hash;glamayre=(Get-FileHash "$GameDirectory/reshade-shaders/Shaders/Glamayre_Fast_Effects.fx").Hash};evidence_directory=$taskDir;gameplay='Pending'} | ConvertTo-Json -Depth 4 | Set-Content "$taskRoot/build/preview-depth-passed.json"

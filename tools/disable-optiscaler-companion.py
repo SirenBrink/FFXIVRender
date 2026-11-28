@@ -1,13 +1,15 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import datetime
 
-root = Path(r'C:\Users\Comfy\AppData\Roaming\XIVLauncher')
+project_root = Path(__file__).resolve().parent.parent
+root = Path(os.environ.get('XIVLAUNCHER_DIR') or (Path(os.environ['APPDATA']) / 'XIVLauncher'))
 config = root / 'dalamudConfig.json'
 manifest = root / 'installedPlugins/FFXIVOptiScalerCompanion/0.1.3.0/FFXIVOptiScalerCompanion.json'
-backup = Path(r'C:\Games\FF14\XIVRender\deployments') / ('disable-companion-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
-backup.mkdir()
+backup = project_root / 'deployments' / ('disable-companion-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
+backup.mkdir(parents=True, exist_ok=True)
 changes = []
 for path in (config, manifest):
     original = path.read_bytes()

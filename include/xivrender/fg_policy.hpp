@@ -75,7 +75,9 @@ class DynamicFactor {
     unsigned candidate_ = 0, current_ = 2, target_ = 0;
     bool tracking_ = false, probing_ = false;
     std::uint64_t probe_after_ = 0;
-    double probe_reference_ = 0, learned_target_ = 0;
+    unsigned retry_ms_ = 8000;
+    bool skip_switch_sample_ = false;
+    double probe_reference_ = 0, learned_target_ = 0, failed_output_ = 0;
   public:
     unsigned update(double ms, unsigned target, unsigned maximum, bool enabled, unsigned fixed,
                     std::uint64_t now, bool fast_downshift = false) {
@@ -87,8 +89,17 @@ class DynamicFactor {
             return current_;
         }
         if (!tracking_ || bounded != current_ || target != target_) {
+            retry_ms_ = 8000;
+            failed_output_ = 0;
+            skip_switch_sample_ = false;
             current_ = bounded; target_ = target; changed_ = now;
             average_ = 0; candidate_ = 0; tracking_ = true; probing_ = false; learned_target_ = 0; probe_after_ = now + 4000;
+        }
+        // The first source interval after changing Intel's count contains
+        // reconfiguration time. It cannot predict throughput at the new factor.
+        if (skip_switch_sample_) {
+            skip_switch_sample_ = false;
+            return current_;
         }
         if (!std::isfinite(ms) || ms < 1 || ms > 250 || !target || now < changed_) {
             average_ = 0; candidate_ = 0; changed_ = now;
@@ -107,20 +118,32 @@ class DynamicFactor {
         if (probing_) {
             if (now - changed_ < 500) return current_;
             probing_ = false;
-            if (output < probe_reference_ * .96) {
+            if (output < std::min<double>(probe_reference_, target) * .96) {
                 current_ = std::min(ceiling, current_ + 1);
                 changed_ = now;
-                probe_after_ = now + 8000;
+                failed_output_ = probe_reference_;
+                probe_after_ = now + retry_ms_;
+                retry_ms_ = std::min(120000u, retry_ms_ * 2);
+                skip_switch_sample_ = true;
                 candidate_ = 0;
                 average_ = 0;
                 return current_;
             }
-            learned_target_ = probe_reference_;
+            learned_target_ = std::min<double>(probe_reference_, target);
+            failed_output_ = 0;
+            retry_ms_ = 8000;
+        }
+        if (failed_output_ && now - changed_ >= 2000 &&
+            std::abs(output - failed_output_) > failed_output_ * .20) {
+            failed_output_ = 0;
+            retry_ms_ = 8000;
+            probe_after_ = std::min(probe_after_, now + 2000);
         }
         if (fast_downshift && current_ > 2 && now >= probe_after_ && now - changed_ >= 4000 &&
             (current_ == ceiling || output >= (learned_target_ ? learned_target_ : target) * .93)) {
-            probe_reference_ = std::min<double>(output, target);
+            probe_reference_ = output;
             --current_;
+            skip_switch_sample_ = true;
             changed_ = now;
             candidate_ = 0;
             average_ = 0;
@@ -132,7 +155,12 @@ class DynamicFactor {
         if (learned_target_ && output > learned_target_ * 1.08) learned_target_ = 0;
         const double delivery_target = learned_target_ ? learned_target_ : target;
         unsigned wanted = current_;
-        if (current_ < ceiling && output < delivery_target * .93) ++wanted;
+        if (current_ < ceiling && output < delivery_target * .93) {
+            ++wanted;
+            if (fast_downshift) {
+                while (wanted < ceiling && fps * wanted < delivery_target * .93) ++wanted;
+            }
+        }
         else {
             const double headroom = fast_downshift ? 1.05 : 1.10;
             while (wanted > 2 && fps * (wanted - 1) > target * headroom) {
@@ -146,6 +174,10 @@ class DynamicFactor {
         const auto dwell = wanted > current_ ? 1000u : quick ? 350u : 2000u;
         if (now - changed_ >= (quick ? 500u : 3000u) && now - candidate_since_ >= dwell) {
             current_ = wanted; changed_ = now; candidate_ = 0; average_ = 0;
+            skip_switch_sample_ = fast_downshift;
+            failed_output_ = 0;
+            retry_ms_ = 8000;
+            probe_after_ = now + 4000;
         }
         return current_;
     }

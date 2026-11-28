@@ -1,6 +1,7 @@
 #include "xivrender/screenshots.hpp"
 #include "xivrender/screenshot_image.hpp"
 #include "xivrender/d3d11_identity.hpp"
+#include "xivrender/utf8_path.hpp"
 #include <future>
 #include <mutex>
 #include <chrono>
@@ -74,7 +75,7 @@ void present(ID3D11DeviceContext *context,ID3D11RenderTargetView *target){
                     std::filesystem::create_directories(path.parent_path());
                     screenshot_image::SavePng(temporary,bytes.data(),desc.Width,desc.Height,pitch,true,desc.Format,icc);
                     std::filesystem::rename(temporary,path);
-                    result="Saved HDR screenshot: "+path.string();
+                    result="Saved HDR screenshot: "+utf8_path(path);
                 }catch(...){std::error_code error;std::filesystem::remove(temporary,error);result="HDR screenshot encoding failed; original ReShade screenshot retained";}
                 if(SUCCEEDED(initialized))CoUninitialize();return result;
             });

@@ -23,6 +23,8 @@
 #include <atomic>
 #include <array>
 #include <cmath>
+#include <chrono>
+#include "xivrender/utf8_path.hpp"
 
 namespace xivrender::fg {
 using Microsoft::WRL::ComPtr;
@@ -31,20 +33,27 @@ struct Library {
     HMODULE handle = nullptr;
     std::string name;
     explicit Library(const std::filesystem::path &p) {
-        name = p.string();
+        name = utf8_path(p);
         diagnostics::event("module.load.begin", 0, 0, 0, 0, 0, name.c_str());
-        if (p.filename() == L"sl.interposer.dll" && !sl::security::verifyEmbeddedSignature(p.c_str()))
+        if (_wcsicmp(p.filename().c_str(), L"sl.interposer.dll") == 0 &&
+            !sl::security::verifyEmbeddedSignature(p.c_str()))
             throw std::runtime_error("Streamline interposer signature validation failed");
         handle = LoadLibraryExW(p.c_str(), nullptr,
                                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (!handle)
-            throw std::runtime_error("Cannot load " + p.filename().string() + ": " +
+            throw std::runtime_error("Cannot load " + utf8_path(p.filename()) + ": " +
                                      std::to_string(GetLastError()));
         auto *base = reinterpret_cast<const unsigned char *>(handle);
         const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-        const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
-        diagnostics::event("module.load.end", 0, nt->FileHeader.TimeDateStamp,
-                           nt->OptionalHeader.SizeOfImage, 0, 0, name.c_str());
+        DWORD timestamp = 0, image_size = 0;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew < 16 * 1024 * 1024) {
+            const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                timestamp = nt->FileHeader.TimeDateStamp;
+                image_size = nt->OptionalHeader.SizeOfImage;
+            }
+        }
+        diagnostics::event("module.load.end", 0, timestamp, image_size, 0, 0, name.c_str());
     }
     ~Library() {
         if (handle) {
@@ -378,7 +387,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.4.60";
+        p.engineVersion = "XIVRender-0.4.62";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -1096,9 +1105,8 @@ class Xe final : public Backend {
         // This context was created for FFXIV's reverse-Z camera. Never feed
         // an unrelated forward-Z camera to it (for example an auxiliary UI).
         active = active && p.camera.inverted;
-        if(p.reset||pacing_factor!=factor||pacing_active!=active)cadence.reset();
+        if (p.reset || pacing_active != active) cadence.reset();
         const auto source_ms=cadence_ready?cadence.observe():0;
-        xefg_set_output_limit(active?p.max_output_fps:0,active?source_ms:0,factor);
         if(active&&source_ms>0)diagnostics::event("xefg.gpu_cadence",p.frame,source_ms,factor,p.max_output_fps);
         // Intel requires XeLL to be enabled BEFORE enabling interpolation.
         // Restoring it after SetEnabled(true) creates a permanent rejection
@@ -1118,29 +1126,22 @@ class Xe final : public Backend {
         active = active && slept(p.frame);
         const auto configured_factor = std::clamp(factor, 2u, limit);
         if (active && pacing_factor != configured_factor) {
-            // The known-good OptiScaler path restarts XeFG when the factor
-            // changes: configuring it while enabled can retain the old frame
-            // limiter. Configure before the first enable, or present one
-            // ordinary frame between disabling and re-enabling an active run.
-            const bool restart = pacing_active;
-            if (restart) {
-                const auto disabled = enable(context, 0);
-                if (disabled < 0) {
-                    error = "XeFG factor transition disable failed: " + std::to_string(int(disabled));
-                    return false;
-                }
-                pacing_active = false;
-            }
+            // The SDK applies the count on a live swapchain. Preserve HUD
+            // composition, XeLL markers and the source cadence across the change.
+            const auto started = std::chrono::steady_clock::now();
             const auto count_result = count(context, configured_factor - 1);
+            const auto ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started).count();
+            diagnostics::event("xefg.factor_change", p.frame, pacing_factor, configured_factor, ms, int(count_result));
             if (count_result < 0) {
                 error = "XeFG factor rejected: " + std::to_string(int(count_result));
                 return false;
             }
             pacing_factor = configured_factor;
-            xefg_request_pacing_recovery();
-            if (restart)
-                active = false;
         }
+        // Intel can still present the old burst during its count call. Only
+        // publish the new factor's output interval once that call has returned.
+        xefg_set_output_limit(active ? p.max_output_fps : 0, active ? source_ms : 0, configured_factor);
         // Intel initializes interpolation disabled. Change that state only
         // at real transitions, after the required XeLL resume above.
         if (pacing_active != active) {
@@ -1326,14 +1327,22 @@ class Fsr final : public Backend {
         auto *s = static_cast<Fsr *>(context);
         const auto result = s->dispatch(&s->model, &p->header);
         if (result != FFX_API_RETURN_OK)
-            diagnostics::event("fsr.generate_error", 0, int(result));
+            diagnostics::event("fsr.generate_error", p->frameID, int(result));
+        else if (p->numGeneratedFrames && !p->reset && (p->frameID < 12 || !(p->frameID % 8)))
+            diagnostics::event("fsr.generated", p->frameID, p->numGeneratedFrames, p->backbufferTransferFunction);
         return result;
     }
 
   public:
     void use_native_latency(bool enabled) override { native_latency = enabled; }
     explicit Fsr(const std::filesystem::path &root)
-        : lib(root / L"fg/amd_fidelityfx_framegeneration_dx12.dll") {
+        : lib([&] {
+              std::error_code ec;
+              const auto loader = root / L"fg/amd_fidelityfx_loader_dx12.dll";
+              return std::filesystem::is_regular_file(loader, ec) && !ec
+                         ? loader
+                         : root / L"fg/amd_fidelityfx_framegeneration_dx12.dll";
+          }()) {
         create_context = lib.get<decltype(ffxCreateContext)>("ffxCreateContext");
         destroy_context = lib.get<decltype(ffxDestroyContext)>("ffxDestroyContext");
         configure_context = lib.get<decltype(ffxConfigure)>("ffxConfigure");

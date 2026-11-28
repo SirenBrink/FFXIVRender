@@ -2,9 +2,10 @@ from pathlib import Path
 import hashlib
 import json
 import configparser
+import os
 
 root = Path(__file__).resolve().parents[1]
-game = Path(r'F:\GamesSSD\Steam\steamapps\common\FINAL FANTASY XIV Online\game')
+game = Path(os.environ.get('XIVRENDER_GAME_DIR', r'F:\GamesSSD\Steam\steamapps\common\FINAL FANTASY XIV Online\game'))
 def read(path):
     return json.loads(path.read_text(encoding='utf-8-sig'))
 def digest(path):
@@ -25,7 +26,8 @@ assert after.getboolean('frame_generation', 'fsr_mfg')
 after.remove_option('frame_generation', 'fsr_mfg')
 before.remove_option('frame_generation', 'fsr_mfg')
 assert {s:dict(before[s]) for s in before.sections()} == {s:dict(after[s]) for s in after.sections()}, 'Unexpected settings changes'
-assert read(Path(r'C:\Users\Comfy\AppData\Roaming\XIVLauncher\installedPlugins\FFXIVOptiScalerCompanion\0.1.3.0\FFXIVOptiScalerCompanion.json'))['Disabled']
+xl_root = Path(os.environ.get('XIVLAUNCHER_DIR') or (Path(os.environ['APPDATA']) / 'XIVLauncher'))
+assert read(xl_root / 'installedPlugins/FFXIVOptiScalerCompanion/0.1.3.0/FFXIVOptiScalerCompanion.json')['Disabled']
 for name in ('enabler', 'enabler-reshade', 'nr-reshade', 'hdr-reshade', 'output-switch-reshade'):
     assert read(root/f'build/{name}-passed.json')['passed'], name
 result = {

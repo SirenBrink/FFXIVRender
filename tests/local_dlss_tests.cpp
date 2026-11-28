@@ -17,6 +17,16 @@ int wmain(int argc, wchar_t **argv) {
                                L"/1/files/a/b.bin", L"/x/files/a.bin"})
         assert(!cache_request(std::wstring(root) + suffix, root));
     assert(!cache_request(L"C:/ProgramData/NVIDIA/NGX/models/dlssd/versions/1/files/a.bin", root));
+    // Capture helpers may load libraries on threads with small reserved stacks.
+    const auto match = +[](void *) -> DWORD {
+        return cache_request(L"C:/test/1/files/Test.BIN", L"C:/test") &&
+               !cache_request(L"graphics-hook64.dll", L"C:/test") ? 0u : 1u;
+    };
+    HANDLE worker = CreateThread(nullptr, 64 * 1024, match, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    assert(worker && WaitForSingleObject(worker, 5000) == WAIT_OBJECT_0);
+    DWORD result = 1;
+    assert(GetExitCodeThread(worker, &result) && result == 0);
+    CloseHandle(worker);
     NVDRS_SETTING setting{}; setting.version = NVDRS_SETTING_VER;
     setting.settingId = NGX_DLSS_SR_OVERRIDE_ID; setting.settingType = NVDRS_DWORD_TYPE;
     setting.u32CurrentValue = 1; setting.u32PredefinedValue = 17;

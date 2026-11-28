@@ -601,7 +601,7 @@ int wmain(int argc, wchar_t **argv) {
         if (through_output) {
             require(MH_Initialize() == MH_OK, "Output interception initialization failed");
             std::string error;
-            require(xivrender::hdr::install_output(error), error);
+            require(xivrender::hdr::install_output(error, L"XIVRender isolated FG probe"), error);
         }
         DXGI_SWAP_CHAIN_DESC desc{};
         desc.BufferDesc.Width = w;

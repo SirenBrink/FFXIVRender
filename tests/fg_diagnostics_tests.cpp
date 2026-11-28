@@ -9,9 +9,16 @@
 #include <atomic>
 #include <set>
 using namespace xivrender::fg;
+namespace {
+std::filesystem::path from_utf8(const std::string &s) {
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t *>(s.data()), s.size()));
+}
+}
 int main() {
-    const auto directory = std::filesystem::temp_directory_path() /
-                           (L"xivrender-diagnostics-" + std::to_wstring(GetCurrentProcessId()));
+    const auto base_dir = std::filesystem::temp_directory_path() /
+                          (L"xivrender-diagnostics-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                           std::to_wstring(GetTickCount64()));
+    const auto directory = base_dir / L"\u30c6\u30b9\u30c8-\u0424";
     const auto optional = directory / L"optional";
     diagnostics::set_enabled(false);
     diagnostics::start(optional);
@@ -19,7 +26,7 @@ int main() {
     diagnostics::flush();
     assert(!diagnostics::enabled() && !std::filesystem::exists(optional));
     std::atomic<bool> producing{true};
-    std::thread producer([&] {
+    std::jthread producer([&] {
         while (producing) {
             diagnostics::event("toggle.concurrent");
             std::this_thread::yield();
@@ -31,13 +38,14 @@ int main() {
         diagnostics::event("before_disable", i);
         const auto file = diagnostics::path();
         assert(sessions.insert(file).second);
+        const auto file_path = from_utf8(file);
         diagnostics::set_enabled(false);
-        const auto bytes = std::filesystem::file_size(file);
+        const auto bytes = std::filesystem::file_size(file_path);
         diagnostics::start(optional);
         diagnostics::event("must_not_write");
         diagnostics::flush();
-        assert(std::filesystem::file_size(file) == bytes);
-        std::ifstream input(file);
+        assert(std::filesystem::file_size(file_path) == bytes);
+        std::ifstream input(file_path);
         const std::string text((std::istreambuf_iterator<char>(input)), {});
         assert(text.find("before_disable") != std::string::npos);
         assert(text.find("session.end") != std::string::npos && text.find("logging disabled") != std::string::npos);
@@ -71,7 +79,7 @@ int main() {
     diagnostics::flush();
     diagnostics::shutdown();
     assert(!diagnostics::error());
-    std::ifstream input(output, std::ios::binary);
+    std::ifstream input(from_utf8(output), std::ios::binary);
     std::string text((std::istreambuf_iterator<char>(input)), {});
     assert(text.find("warning \\\"quoted\\\"\\u000aC:\\\\runtime") != std::string::npos);
     assert(text.find("normal status after the warning") != std::string::npos);
@@ -94,5 +102,8 @@ int main() {
     diagnostics::event("recovered");
     diagnostics::shutdown();
     assert(!diagnostics::error());
+    input.close();
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(base_dir, cleanup_ec);
     std::cout << "PASS: persistent warnings, concurrent records, escaping, bounded messages, flush and recovery\n";
 }

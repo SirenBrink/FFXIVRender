@@ -558,13 +558,14 @@ class Enabler final : public Backend {
         parameters.Set("DLSSG.FrameIndex", static_cast<unsigned>(real_frames++));
         parameters.Set("DLSSG.MultiFrameCount", count);
         parameters.Set("DLSSG.NumFramesToGenerate", count);
-        for (const auto *prefix : {"Backbuffer", "HUDLess", "Depth", "MVecs"}) {
-            const std::string key = std::string("DLSSG.") + prefix + "Subrect";
-            const bool guide = std::string_view(prefix) == "Depth" || std::string_view(prefix) == "MVecs";
-            parameters.Set((key + "BaseX").c_str(), 0u); parameters.Set((key + "BaseY").c_str(), 0u);
-            parameters.Set((key + "Width").c_str(), guide ? p.render_width : p.width);
-            parameters.Set((key + "Height").c_str(), guide ? p.render_height : p.height);
-        }
+        parameters.Set("DLSSG.BackbufferSubrectBaseX", 0u); parameters.Set("DLSSG.BackbufferSubrectBaseY", 0u);
+        parameters.Set("DLSSG.BackbufferSubrectWidth", p.width); parameters.Set("DLSSG.BackbufferSubrectHeight", p.height);
+        parameters.Set("DLSSG.HUDLessSubrectBaseX", 0u); parameters.Set("DLSSG.HUDLessSubrectBaseY", 0u);
+        parameters.Set("DLSSG.HUDLessSubrectWidth", p.width); parameters.Set("DLSSG.HUDLessSubrectHeight", p.height);
+        parameters.Set("DLSSG.DepthSubrectBaseX", 0u); parameters.Set("DLSSG.DepthSubrectBaseY", 0u);
+        parameters.Set("DLSSG.DepthSubrectWidth", p.render_width); parameters.Set("DLSSG.DepthSubrectHeight", p.render_height);
+        parameters.Set("DLSSG.MVecsSubrectBaseX", 0u); parameters.Set("DLSSG.MVecsSubrectBaseY", 0u);
+        parameters.Set("DLSSG.MVecsSubrectWidth", p.render_width); parameters.Set("DLSSG.MVecsSubrectHeight", p.render_height);
         bool success = true;
         for (unsigned i = 0; i < count && success; ++i) {
             transition(cmd, generated[i].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

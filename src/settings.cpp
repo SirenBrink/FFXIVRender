@@ -418,7 +418,7 @@ static bool write_settings(const std::filesystem::path &path, const Settings &se
                 section = field.section;
                 stream << "\n[" << section << "]\n";
             }
-            stream << field.key << '=' << field.get(settings) << '\n';
+            stream << field.key << '=' << field.get(validated) << '\n';
         }
         stream.flush();
         if (!stream) {

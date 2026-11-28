@@ -19,8 +19,11 @@ function Fixture([string]$Name){
 }
 function InvokeFixture($Case,[switch]$Verify){
     $extra=@();if($Verify){$extra+='-VerifyOnly'}
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Case.package 'Install-XIVRender.ps1') -GameDirectory $Case.game @extra *> (Join-Path $Case.folder 'result.txt')
-    return $LASTEXITCODE
+    $saved=$ErrorActionPreference;$ErrorActionPreference='Continue'
+    try {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Case.package 'Install-XIVRender.ps1') -GameDirectory $Case.game @extra *> (Join-Path $Case.folder 'result.txt')
+        return $LASTEXITCODE
+    } finally { $ErrorActionPreference=$saved }
 }
 $fresh=Fixture 'fresh'
 if((InvokeFixture $fresh -Verify) -ne 0 -or (Test-Path (Join-Path $fresh.game 'a.bin'))){throw 'Read-only preflight changed the fixture.'}
@@ -44,5 +47,6 @@ $locked=Fixture 'locked'
 $stream=[IO.File]::Open((Join-Path $locked.game 'b.bin'),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
 try {if((InvokeFixture $locked) -eq 0){throw 'Locked target unexpectedly installed.'}} finally {$stream.Dispose()}
 if([IO.File]::ReadAllText((Join-Path $locked.game 'a.bin')) -ne 'old-a' -or [IO.File]::ReadAllText((Join-Path $locked.game 'b.bin')) -ne 'old-b'){throw 'Failed installation did not preserve the originals.'}
-Write-Output "PASS: fresh install, settings preservation, backup, read-only verification, tamper/path rejection and rollback. Fixtures: $run"
+Remove-Item -LiteralPath $run -Recurse -Force
+Write-Output "PASS: fresh install, settings preservation, backup, read-only verification, tamper/path rejection and rollback."
 $global:LASTEXITCODE=0

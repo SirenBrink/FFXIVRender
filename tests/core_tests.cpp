@@ -1,6 +1,7 @@
 #include "xivrender/settings.hpp"
 #include "xivrender/nr_shortcut.hpp"
 #include "xivrender/policies.hpp"
+#include "xivrender/utf8_path.hpp"
 
 #include <cmath>
 #include <chrono>
@@ -155,6 +156,18 @@ void check_settings(const std::filesystem::path &folder) {
     save(path, another, error);
     check(load_settings(path).settings == another,
           "Saving must replace the old file and retain a pending 12-bit request");
+    Settings clamped_fps = another;
+    clamped_fps.fg.max_output_fps = 12.0f;
+    save(path, clamped_fps, error);
+    check(read(path).find("max_output_fps=30") != std::string::npos &&
+              load_settings(path).settings.fg.max_output_fps == 30.0f,
+          "Sub-30 nonzero max_output_fps must persist normalized 30 FPS");
+    const std::filesystem::path unicode_sample(u8"C:/XIVRender/\u30c6\u30b9\u30c8-\u65e5\u672c\u8a9e-\u0424/XIVRender.ini");
+    const auto encoded_unicode = utf8_path(unicode_sample);
+    check(std::filesystem::path(std::u8string(reinterpret_cast<const char8_t *>(encoded_unicode.data()),
+                                              encoded_unicode.size())) == unicode_sample,
+          "UTF-8 path helper must round-trip non-ACP Unicode paths without throwing");
+    save(path, another, error);
     const auto previous = read(path);
     auto invalid = another;
     invalid.hdr.peak_nits = std::numeric_limits<float>::quiet_NaN();
@@ -163,7 +176,7 @@ void check_settings(const std::filesystem::path &folder) {
     check(!save_settings(folder, changed, error), "Cannot replace a directory with a settings file");
     check(std::filesystem::is_directory(folder), "Failed replacement must preserve the target directory");
     for (const auto &file : std::filesystem::directory_iterator(folder))
-        check(file.path().filename().string().find(".tmp-") == std::string::npos,
+        check(utf8_path(file.path().filename()).find(".tmp-") == std::string::npos,
               "Temporary writes must be cleaned after failure");
 
     write(path, "[dlss]\nquality=99\nmodel_preset=-1\n[frame_generation]\nfactor=-4\ntarget_fps=10000\n"
@@ -335,7 +348,7 @@ int main() {
         return 0;
     } catch (const std::exception &error) {
         // Leave fixtures on failure so a failed atomic-replacement check can be inspected.
-        std::cerr << "FAIL: " << error.what() << " (fixtures: " << folder.string() << ")\n";
+        std::cerr << "FAIL: " << error.what() << " (fixtures: " << xivrender::utf8_path(folder) << ")\n";
         return 1;
     }
 }

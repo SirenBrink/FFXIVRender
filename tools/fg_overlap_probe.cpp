@@ -392,7 +392,7 @@ void wrapper_case(ID3D11Device *device11, ID3D11DeviceContext *context, IDXGIFac
     xivrender::hdr::configure(settings, true);
     require(xivrender::fg::output_requested(), "Startup output route was unexpectedly lost");
     std::string error;
-    require(xivrender::hdr::install_output(error), error);
+    require(xivrender::hdr::install_output(error, L"XIVRender hidden render overlap regression"), error);
     struct RemoveOutput {
         ~RemoveOutput() {
             xivrender::hdr::remove_output();

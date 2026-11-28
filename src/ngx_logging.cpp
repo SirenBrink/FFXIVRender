@@ -47,7 +47,7 @@ HMODULE driver_runtime() {
             continue;
         auto file = std::filesystem::path(path);
         if (!file.is_absolute()) continue;
-        if (file.filename() != L"_nvngx.dll") file /= L"_nvngx.dll";
+        if (_wcsicmp(file.filename().c_str(), L"_nvngx.dll") != 0) file /= L"_nvngx.dll";
         if (auto loaded = LoadLibraryExW(file.c_str(), nullptr,
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) return loaded;
     }

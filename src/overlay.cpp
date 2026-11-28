@@ -278,7 +278,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     static std::string save_message;
     bool changed = false;
 
-    ImGui::TextUnformatted("XIVRender 0.4.60");
+    ImGui::TextUnformatted("XIVRender 0.4.62");
     if (!status.evaluations)
         ImGui::TextWrapped("Enable DLSS in FFXIV's graphics settings to use these controls.");
     ImGui::TextWrapped("%s", rendering_status::dlss(status, GetTickCount64()).c_str());
@@ -412,8 +412,8 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         fg_limit=std::min(fg_limit,int(fg_state.maximum));
     if(settings.fg.backend==FrameGeneration::DlssG) {
         const char *presets[]{"Automatic","Preset A","Preset B","Preset C"};
-        int preset=int(settings.fg.model_preset);
-        if(ImGui::Combo("DLSS-G model preset",&preset,presets,4)) { settings.fg.model_preset=FgModelPreset(preset); changed=true; }
+        int fg_preset=int(settings.fg.model_preset);
+        if(ImGui::Combo("DLSS-G model preset",&fg_preset,presets,4)) { settings.fg.model_preset=FgModelPreset(fg_preset); changed=true; }
         tooltip("Applies at a drained presentation boundary using verified native runtime hooks. Unsupported compatibility runtimes retain their current preset.");
         if(!fg_state.preset_status.empty()) ImGui::TextWrapped("%s",fg_state.preset_status.c_str());
     }
@@ -620,7 +620,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
             ImGui::TextWrapped("%s", status.signatures.c_str());
     }
     if (ImGui::Button("Copy rendering status")) {
-        const auto details = std::string("XIVRender 0.4.60\n") +
+        const auto details = std::string("XIVRender 0.4.62\n") +
             rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message, GetTickCount64()) +
             "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status();
         ImGui::SetClipboardText(details.c_str());

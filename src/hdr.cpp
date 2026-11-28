@@ -125,11 +125,13 @@ ComPtr<Recording> recording(ID3D11DeviceChild *object) {
     return result;
 }
 unsigned kind(ID3D11DeviceContext *c) {
-    return c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED ? 1u : 0u;
+    return c != hooked.Get() && c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED ? 1u : 0u;
 }
 Functions &originals(ID3D11DeviceContext *c) {
     const auto k = kind(c);
-    return functions[kinds_ready[k] ? k : (kinds_ready[0] ? 0u : 1u)];
+    if (kinds_ready[k].load(std::memory_order_acquire))
+        return functions[k];
+    return functions[kinds_ready[0].load(std::memory_order_acquire) ? 0u : 1u];
 }
 bool tracked(ID3D11DeviceContext *c, const ComPtr<Recording> &record) {
     return c == hooked.Get() || bool(record);
@@ -140,14 +142,14 @@ template <class F> void route(ID3D11DeviceContext *c, F &&original) {
         original();
         return;
     }
-    const auto preview_draw=[&]{preview::draw(c,original);};
-    if (!active() && !fg_ui.load(std::memory_order_relaxed)) { Entry guard; preview_draw(); return; }
-    auto record = recording(c);
+    // Native D3D11 entry points are shared with capture devices in this process.
+    auto record = c == hooked.Get() ? ComPtr<Recording>{} : recording(c);
     if (!tracked(c, record)) {
         original();
         return;
     }
     Entry guard;
+    if (!active() && !fg_ui.load(std::memory_order_relaxed)) { preview::draw(c, original); return; }
     ui::DrawWithPreview(c,original,record ? &record->graph.masks : nullptr);
     if (active()) scene::AfterDraw(c, original, record ? &record->graph : nullptr);
 }
@@ -175,10 +177,10 @@ void STDMETHODCALLTYPE on_indexed_indirect(ID3D11DeviceContext *c, ID3D11Buffer 
 void STDMETHODCALLTYPE on_copy(ID3D11DeviceContext *c, ID3D11Resource *d, ID3D11Resource *s) {
     Call call;
     originals(c).copy(c, d, s);
-    if(!inside){Entry guard;preview::copy(c,d,s,true);}
+    if(!inside && c == hooked.Get()){Entry guard;preview::copy(c,d,s,true);}
     if (inside || !active())
         return;
-    auto record = recording(c);
+    auto record = c == hooked.Get() ? ComPtr<Recording>{} : recording(c);
     if (!tracked(c, record))
         return;
     Entry guard;
@@ -188,10 +190,10 @@ void STDMETHODCALLTYPE on_region(ID3D11DeviceContext *c, ID3D11Resource *d, UINT
                                  ID3D11Resource *s, UINT from, const D3D11_BOX *b) {
     Call call;
     originals(c).region(c, d, sub, x, y, z, s, from, b);
-    if(!inside){Entry guard;preview::copy(c,d,s,!sub && !from && !x && !y && !z && !b);}
+    if(!inside && c == hooked.Get()){Entry guard;preview::copy(c,d,s,!sub && !from && !x && !y && !z && !b);}
     if (inside || !active())
         return;
-    auto record = recording(c);
+    auto record = c == hooked.Get() ? ComPtr<Recording>{} : recording(c);
     if (!tracked(c, record))
         return;
     Entry guard;
@@ -199,20 +201,20 @@ void STDMETHODCALLTYPE on_region(ID3D11DeviceContext *c, ID3D11Resource *d, UINT
 }
 void STDMETHODCALLTYPE on_depth_clear(ID3D11DeviceContext*c,ID3D11DepthStencilView*v,UINT flags,FLOAT depth,UINT8 stencil){
     Call call;originals(c).clear_depth(c,v,flags,depth,stencil);
-    if(!inside){Entry guard;preview::clear_depth(c,v,flags);}
+    if(!inside && c == hooked.Get()){Entry guard;preview::clear_depth(c,v,flags);}
 }
 void STDMETHODCALLTYPE on_begin_query(ID3D11DeviceContext*c,ID3D11Asynchronous*a){
-    Call call;preview::query(a,true);originals(c).begin_query(c,a);
+    Call call;if(preview::queries_active() && (c == hooked.Get() || recording(c)))preview::query(a,true);originals(c).begin_query(c,a);
 }
 void STDMETHODCALLTYPE on_end_query(ID3D11DeviceContext*c,ID3D11Asynchronous*a){
-    Call call;originals(c).end_query(c,a);preview::query(a,false);
+    Call call;originals(c).end_query(c,a);if(preview::queries_active() && (c == hooked.Get() || recording(c)))preview::query(a,false);
 }
 void STDMETHODCALLTYPE on_clear(ID3D11DeviceContext *c, ID3D11RenderTargetView *v, const FLOAT *color) {
     Call call;
     originals(c).clear(c, v, color);
     if (inside || !active() || !v)
         return;
-    auto record = recording(c);
+    auto record = c == hooked.Get() ? ComPtr<Recording>{} : recording(c);
     if (!tracked(c, record))
         return;
     ComPtr<ID3D11Resource> target;
@@ -265,7 +267,7 @@ float3 compress(float3 v){v=max(v,0);float p=max(v.r,max(v.g,v.b));if(p>.75){flo
 [numthreads(8,8,1)]void Compute(uint3 id:SV_DispatchThreadID){
  if(any(id.xy>=uint2(Width,Height)))return;
  float4 s=Source.Load(int3(Origin+id.xy,0));
- if(Mode==0){float3 base=Decode(saturate(s.rgb));if(HasScene){int3 texel=int3(Origin+id.xy,0);float3 ref=Decode(saturate(Reference.Load(texel).rgb)),encoded=Scene.Load(texel).rgb;float3 hdr=sign(encoded)*pow(abs(encoded),2.2);float3 relative=base/max(ref,1e-6);base=ref>1e-6?relative*hdr:hdr;}Target[id.xy]=float4(clamp(base,-60000,60000),1);}
+ if(Mode==0){float3 base=Decode(saturate(s.rgb));if(HasScene){int3 texel=int3(Origin+id.xy,0);float3 ref=Decode(saturate(Reference.Load(texel).rgb)),encoded=Scene.Load(texel).rgb;float3 hdr=sign(encoded)*pow(abs(encoded),2.2);float3 relative=base/max(ref,1e-6);base=ref>1e-6?relative*hdr:hdr;}Target[id.xy]=float4(all(isfinite(base))?clamp(base,-60000,60000):0,1);}
  else if(Mode==2)Target[id.xy]=float4(hdr_to2020(s.rgb),s.a);
  else if(Mode==3)Target[id.xy]=float4(hdr_to709(s.rgb),s.a);
  else Target[id.xy]=float4(compress(s.rgb),1);

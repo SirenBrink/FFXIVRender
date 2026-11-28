@@ -107,8 +107,11 @@ struct Engine::Impl {
         if (status.phase == EnginePhase::DeviceLost)
             return;
         for (auto &entry : retirements)
-            if (entry.fence && completed(entry.fence.Get(), entry.value))
+            if (entry.fence && completed(entry.fence.Get(), entry.value)) {
+                if (feedback && entry.descriptors)
+                    feedback->Reclaim(std::move(entry.descriptors));
                 entry = {};
+            }
         if (status.phase == EnginePhase::DeviceLost)
             return;
         if (status.phase == EnginePhase::Creating && creation_fence &&

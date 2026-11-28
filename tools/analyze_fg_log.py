@@ -15,7 +15,11 @@ def main():
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     lines = (args.directory / "XIVRender.log").read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    starts = [i for i, line in enumerate(lines) if re.search(r"\d+\.\d+\.\d+ native DLSS/NR/HDR/FG test build loaded", line)]
+    if not lines:
+        print("XIVRender.log is empty.")
+        return
+    starts = [i for i, line in enumerate(lines)
+              if re.search(r"^\d+ qpc=\d+ tid=\d+ \d+\.\d+\.\d+(?:: | native DLSS/NR/HDR/FG test build loaded)", line)]
     start = starts[-1] if starts else 0
     lines = lines[start:]
     origin = int(lines[0].split()[0])
@@ -53,7 +57,11 @@ def main():
     for row in rows:
         if row["active"] == "1" or row is rows[-1] or row["provider"] == "0":
             print(*(row.get(key, "") for key in ("seconds", "provider", "factor", "active", "changes", "real_fps", "displayed_fps", "nr_applied", "missing", "resets", "message")))
-    sl = (args.directory / "sl.log").read_text(encoding="utf-8-sig", errors="replace")
+    sl_path = next((p for p in (args.directory / "sl.log", args.directory / "XIVRender/runtime/sl.log") if p.is_file()), None)
+    if sl_path is None:
+        print("SL >100ms warnings: n/a (sl.log not present)")
+        return
+    sl = sl_path.read_text(encoding="utf-8-sig", errors="replace")
     times = []
     for line in sl.splitlines():
         if "Frame rate over 100.00ms" in line:
