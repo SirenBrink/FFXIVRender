@@ -34,12 +34,35 @@ struct MemoryPressure {
 };
 
 struct ActivationBackoff {
+    unsigned max_attempts = 3;
+    unsigned attempts = 0;
     unsigned seconds = 0;
     std::uint64_t next = 0;
-    void delay(std::uint64_t now) {
-        seconds = seconds ? std::min(60u, seconds * 2) : 2;
-        next = now + seconds * 1000;
+    bool permanent = false;
+    void reset() {
+        attempts = 0;
+        seconds = 0;
+        next = 0;
+        permanent = false;
     }
-    bool ready(std::uint64_t now) const { return now >= next; }
+    bool delay(std::uint64_t now, bool retryable = true) {
+        if (!retryable) {
+            permanent = true;
+            seconds = 0;
+            next = 0;
+            return false;
+        }
+        ++attempts;
+        if (attempts > max_attempts) {
+            seconds = 0;
+            next = 0;
+            return false;
+        }
+        seconds = seconds ? std::min(16u, seconds * 2) : 2;
+        next = now + seconds * 1000;
+        return true;
+    }
+    bool exhausted() const { return permanent || attempts > max_attempts; }
+    bool ready(std::uint64_t now) const { return !exhausted() && now >= next; }
 };
 }

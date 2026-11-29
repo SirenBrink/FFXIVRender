@@ -1,4 +1,5 @@
 #pragma once
+#include "failure_diagnosis.hpp"
 #include "nr_images.hpp"
 #include "settings.hpp"
 #include <cstdint>
@@ -24,6 +25,10 @@ struct PipelineStatus {
     std::uint64_t creations = 0, evaluations = 0, applied = 0, skipped = 0, failures = 0, paced = 0;
     std::uint64_t bottleneck_computed=0, bottleneck_reused=0;
     bool reuse_disabled=false;
+    FailureCategory failure_category = FailureCategory::None;
+    std::string failure_remediation;
+    unsigned retry_attempts = 0, max_retries = 3;
+    bool retries_exhausted = false;
 };
 // Single processing-thread owner. An enabled pipeline edits only successful
 // native world-SR outputs. No caller-owned NGX parameters or temporal phases

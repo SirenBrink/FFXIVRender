@@ -1,6 +1,8 @@
 #include "xivrender/output_limit.hpp"
 #include "xivrender/enabler_camera.hpp"
 #include "xivrender/fg_policy.hpp"
+#include "xivrender/fg_recovery.hpp"
+#include "xivrender/failure_diagnosis.hpp"
 #include "xivrender/fg_compatibility.hpp"
 #include "xivrender/fg_frame_tokens.hpp"
 #include "xivrender/fg_present_count.hpp"
@@ -310,5 +312,39 @@ int main() {
     assert(rollover.observe(2, 1010) && rollover.total() == 6);
     assert(!rollover.observe(1, 1020) && rollover.total() == 6 && !rollover.ready());
     assert(rollover.observe(3, 1030) && rollover.total() == 8);
-    std::cout << "FG format boundaries, runtime caps and sustained dynamic transitions passed\n";
+    // Failure diagnosis must separate permanent hardware/file/config blockers
+    // from transient runtime errors and enforce bounded automatic retry limits.
+    {
+        const auto hw = xivrender::diagnose_failure("Cannot match the NVIDIA rendering adapter to its CUDA architecture");
+        assert(hw.category == xivrender::FailureCategory::IncompatibleHardware && !hw.retryable && !hw.remediation.empty());
+        const auto file = xivrender::diagnose_failure("Cannot load nvngx_dlssg.dll: 126");
+        assert(file.category == xivrender::FailureCategory::MissingOrCorruptFile && !file.retryable);
+        const auto cfg_err = xivrender::diagnose_failure("Selected FG needs 10-bit HDR");
+        assert(cfg_err.category == xivrender::FailureCategory::ConfigurationConflict && !cfg_err.retryable);
+        const auto drv = xivrender::diagnose_failure("NGX driver is out of date", 0xbad00005u);
+        assert(drv.category == xivrender::FailureCategory::UnsupportedDriver && !drv.retryable);
+        const auto mem = xivrender::diagnose_failure("Insufficient NR VRAM: 120 MiB available", 0xbad0000du);
+        assert(mem.category == xivrender::FailureCategory::MemoryPressure && mem.retryable);
+        const auto transient = xivrender::diagnose_failure("SDK presentation timed out");
+        assert(transient.category == xivrender::FailureCategory::TransientRuntime && transient.retryable);
+
+        xivrender::BoundedRetry retry;
+        assert(!retry.exhausted());
+        assert(retry.record_failure(1000, true) && retry.attempts == 1 && retry.delay_seconds == 2 && retry.waiting(2000) && retry.ready(3000));
+        assert(retry.record_failure(3000, true) && retry.attempts == 2 && retry.delay_seconds == 4 && retry.ready(7000));
+        assert(retry.record_failure(7000, true) && retry.attempts == 3 && retry.delay_seconds == 8 && retry.ready(15000));
+        assert(!retry.record_failure(15000, true) && retry.exhausted() && !retry.ready(999999));
+        retry.reset();
+        assert(!retry.exhausted() && retry.attempts == 0);
+        assert(!retry.record_failure(1000, false) && retry.exhausted() && retry.permanent);
+
+        xivrender::fg::ActivationBackoff backoff;
+        assert(backoff.delay(1000, true) && backoff.attempts == 1 && backoff.seconds == 2 && !backoff.exhausted());
+        assert(backoff.delay(3000, true) && backoff.attempts == 2 && backoff.seconds == 4);
+        assert(backoff.delay(7000, true) && backoff.attempts == 3 && backoff.seconds == 8);
+        assert(!backoff.delay(15000, true) && backoff.exhausted() && !backoff.ready(999999));
+        backoff.reset();
+        assert(!backoff.delay(1000, false) && backoff.exhausted() && backoff.permanent);
+    }
+    std::cout << "FG format boundaries, runtime caps, failure diagnosis and bounded recovery passed\n";
 }

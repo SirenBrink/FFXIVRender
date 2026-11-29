@@ -68,6 +68,7 @@ struct Global {
     FrameGenerationSettings startup;
     std::filesystem::path root;
     bool output = false;
+    std::atomic<bool> retry_requested{false};
     Status status;
     PerformanceWindow performance;
     ComPtr<IDXGIAdapter3> adapter;
@@ -1228,6 +1229,17 @@ void configure(const Settings &s, const std::filesystem::path &root, bool startu
         diagnostics::event("settings.nr.controls", frame, pass, p.structure, p.tone, p.skin);
     }
 }
+void retry() {
+    global().retry_requested.store(true, std::memory_order_release);
+    update([&](Status &s) {
+        s.last_error.clear();
+        s.failure_category = FailureCategory::None;
+        s.failure_remediation.clear();
+        s.retry_attempts = 0;
+        s.retries_exhausted = false;
+        s.transition = "FG retry requested; applying on next presentation";
+    });
+}
 FrameGenerationSettings options() {
     auto &g = global();
     std::lock_guard lock(g.mutex);
@@ -1332,9 +1344,12 @@ void report(const std::string &text) {
 void report_failure(const std::string &text) noexcept {
     diagnostics::event("failure", 0, 0, 0, 0, 0, text.c_str());
     try {
+        const auto diagnosis = diagnose_failure(text);
         update([&](Status &s) {
             ++s.failures;
             s.last_error = text;
+            s.failure_category = diagnosis.category;
+            s.failure_remediation = diagnosis.remediation;
             s.message = text;
         });
     } catch (...) {
@@ -1522,7 +1537,13 @@ bool Presenter::synchronize(std::string &error) {
         (desired != FrameGeneration::XeFG || cfg.fg.xefg_unlock == impl_->creation.xefg_unlock) &&
         (desired != FrameGeneration::FsrFG || cfg.fg.fsr_mfg == impl_->creation.fsr_mfg) &&
         desired_latency == latency_provider(impl_->creation);
-    if (blocked_ && blocked_ != key) { blocked_.reset(); retry_ = {}; }
+    const bool manual_retry = g.retry_requested.exchange(false, std::memory_order_acq_rel);
+    if (manual_retry || (blocked_ && blocked_ != key)) {
+        blocked_.reset();
+        retry_.reset();
+        if (manual_retry)
+            impl_->recovery_requested = false;
+    }
     const bool recover = same && impl_->recovery_requested && retry_.ready(now);
     if (same && !recover) {
         if (!impl_->recovery_requested) blocked_.reset();
@@ -1532,6 +1553,20 @@ bool Presenter::synchronize(std::string &error) {
                 pressure_.paused ? "FG paused for VRAM; monitoring for automatic restart" : format_blocked
                     ? "Selected FG needs 10-bit HDR; ordinary presentation and selected latency retained"
                     : "";
+            if (pressure_.paused) {
+                g.status.failure_category = FailureCategory::MemoryPressure;
+                g.status.failure_remediation = diagnose_failure("paused for vram").remediation;
+                g.status.retries_exhausted = false;
+            } else if (format_blocked) {
+                g.status.failure_category = FailureCategory::ConfigurationConflict;
+                g.status.failure_remediation = diagnose_failure("needs 10-bit hdr").remediation;
+                g.status.retries_exhausted = true;
+            } else if (!blocked_) {
+                g.status.failure_category = FailureCategory::None;
+                g.status.failure_remediation.clear();
+                g.status.retry_attempts = 0;
+                g.status.retries_exhausted = false;
+            }
             if (desired != FrameGeneration::Off || desired_latency != FrameGeneration::Off)
                 g.backend = impl_->backend;
             else
@@ -1542,16 +1577,35 @@ bool Presenter::synchronize(std::string &error) {
     if (blocked_ == key && !retry_.ready(now))
         return true;
     if (recover) {
-        retry_.delay(now);
+        retry_.delay(now, true);
         diagnostics::event("handoff.stalled_output", 0, unsigned(desired));
     }
     diagnostics::event("handoff.begin", 0, unsigned(impl_->provider), unsigned(desired),
                        unsigned(impl_->format), unsigned(desired_format));
     const auto blocked = [&](const std::string &reason) {
         diagnostics::event("handoff.failed", 0, unsigned(desired), 0, 0, 0, reason.c_str());
+        const auto diagnosis = diagnose_failure(reason);
         blocked_ = key;
-        retry_.delay(GetTickCount64());
-        update([&](Status &s) { s.transition = reason + "; retry in " + std::to_string(retry_.seconds) + " s"; });
+        const bool will_retry = retry_.delay(GetTickCount64(), diagnosis.retryable);
+        update([&](Status &s) {
+            s.last_error = reason;
+            s.failure_category = diagnosis.category;
+            s.failure_remediation = diagnosis.remediation;
+            s.retry_attempts = std::min(retry_.attempts, retry_.max_attempts);
+            s.max_retries = retry_.max_attempts;
+            s.retries_exhausted = retry_.exhausted();
+            if (will_retry) {
+                s.transition = reason + "; automatic retry " + std::to_string(retry_.attempts) + "/" +
+                               std::to_string(retry_.max_attempts) + " in " +
+                               std::to_string(retry_.seconds) + " s";
+            } else {
+                s.transition = std::string(failure_category_name(diagnosis.category)) + ": " + reason +
+                               (diagnosis.retryable ? " (stopped after " +
+                                                          std::to_string(retry_.max_attempts) +
+                                                          " automatic attempts)"
+                                                    : "");
+            }
+        });
     };
     if (!impl_->retire(3000, error)) {
         blocked(error);
@@ -1588,10 +1642,17 @@ bool Presenter::synchronize(std::string &error) {
     target.fg.enabled = desired != FrameGeneration::Off;
     bool changed = initialize_locked(device.Get(), factory.Get(), window, description, desired_format, target, error);
     if (changed) {
-        if (!recover) retry_ = {};
+        if (!recover) retry_.reset();
         blocked_.reset();
         update([&](Status &s) {
             ++s.provider_changes;
+            if (!pressure_.paused && !format_blocked) {
+                s.last_error.clear();
+                s.failure_category = FailureCategory::None;
+                s.failure_remediation.clear();
+                s.retry_attempts = 0;
+                s.retries_exhausted = false;
+            }
             s.transition =
                 pressure_.paused ? "FG released for VRAM; monitoring for automatic restart" : format_blocked
                     ? "Selected FG needs 10-bit HDR; ordinary presentation and selected latency retained"
@@ -1690,8 +1751,20 @@ bool Presenter::initialize(ID3D11Device *d, IDXGIFactory *f, HWND window, const 
     fallback.fg.backend = FrameGeneration::Off;
     if (!initialize_locked(d, f, window, desc, format, fallback, error)) return false;
     blocked_ = std::tuple{cfg.fg.backend, cfg.fg.xefg_unlock, latency_provider(cfg.fg), format, cfg.fg.fsr_mfg};
-    retry_.delay(GetTickCount64());
-    update([&](Status &s) { s.transition = reason + "; retry in 2 s"; });
+    const auto diagnosis = diagnose_failure(reason);
+    const bool will_retry = retry_.delay(GetTickCount64(), diagnosis.retryable);
+    update([&](Status &s) {
+        s.last_error = reason;
+        s.failure_category = diagnosis.category;
+        s.failure_remediation = diagnosis.remediation;
+        s.retry_attempts = std::min(retry_.attempts, retry_.max_attempts);
+        s.max_retries = retry_.max_attempts;
+        s.retries_exhausted = retry_.exhausted();
+        s.transition = will_retry
+            ? reason + "; automatic retry " + std::to_string(retry_.attempts) + "/" +
+                  std::to_string(retry_.max_attempts) + " in " + std::to_string(retry_.seconds) + " s"
+            : std::string(failure_category_name(diagnosis.category)) + ": " + reason;
+    });
     return true;
 } catch (const std::exception &e) {
     error = e.what();

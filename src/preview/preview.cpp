@@ -36,6 +36,7 @@ struct Slot {
     NVSDK_NGX_Parameter* params=nullptr;NVSDK_NGX_Handle* handle=nullptr;
     UINT width=0,height=0;UINT64 lastUsed=0,lastEval=0,serial=0;
     bool valid=false,failed=false,inverted=false,hdr=false;
+    xivrender::BoundedRetry retry;
 };
 struct Data {
     std::mutex mutex;ComPtr<ID3D11Device> device;ComPtr<ID3DDeviceContextState> privateState;
@@ -50,6 +51,9 @@ struct Data {
     struct DepthCycle{ComPtr<ID3D11Texture2D> texture;UINT64 cleared=0;};
     std::array<DepthCycle,2> depthCycles{};
     bool building=false,prepassSeen=false,motion=false,cameraCaptured=false,requested=false,inverted=false,failed=false,shutdown=false;
+    xivrender::BoundedRetry initRetry;
+    xivrender::preview::PreviewStatus diag;
+    std::string blockedReason;
 };
 Data& Get(){static auto* value=new Data;return *value;}
 const char* code=FfxivPreviewDLSSShaders::code;
@@ -147,16 +151,33 @@ void Finish(Data& s,ID3D11DeviceContext* c,ID3D11Texture2D* native,UINT w,UINT h
         if(!s.reported[0]){s.reported[0]=true;LOG_WARN("CharaView DLSS waiting for guides: motion {}, camera {}, depth {}, depth SRV {}; native preview retained",s.motion,s.cameraCaptured,bool(s.nativeDepth),bool(s.depthView));}
         slot->valid=false;++fallbacks;return;
     }
-    if(slot->failed){++fallbacks;return;}
+    if(slot->failed){
+        if(!slot->retry.ready(now)){++fallbacks;return;}
+        if(Ready(*slot,c)){
+            auto keepNative=slot->native;auto keepUsed=slot->lastUsed;auto keepRetry=slot->retry;
+            if(!Release(*slot)){++fallbacks;return;}
+            slot->native=keepNative;slot->lastUsed=keepUsed;slot->retry=keepRetry;slot->failed=false;
+        }else{++fallbacks;return;}
+    }
     Guard guard;ContextState state(s,c);if(!state){slot->valid=false;++fallbacks;return;}
     if(slot->handle && (slot->width!=w || slot->height!=h || slot->inverted!=s.inverted || slot->hdr!=xivrender::preview::main_hdr.load())){
         if(!Ready(*slot,c)){slot->valid=false;++fallbacks;return;}if(!Release(*slot)){slot->valid=false;return;}slot->native=native;slot->lastUsed=now;
     }
     if(!slot->handle && !GraphicsMemoryBudget::PreviewAllowed(s.device.Get(),xivrender::preview::storage_budget(w,h,xivrender::preview::main_hdr.load(),false))){
+        s.diag.failed=true;s.diag.category=xivrender::FailureCategory::MemoryPressure;
+        s.diag.detail="Preview DLSS paused: insufficient GPU memory budget";
+        s.diag.remediation="Close GPU-heavy apps or lower maximum preview DLSS instances; previews will resume when VRAM frees up.";
+        s.diag.retries_exhausted=false;
         slot->valid=false;++fallbacks;return;
     }
     ComPtr<ID3D11ShaderResourceView> source;if(FAILED(s.device->CreateShaderResourceView(native,nullptr,&source))){slot->valid=false;++fallbacks;return;}
     if(!slot->handle && !CreateFeature(s,*slot,c,w,h,s.inverted)){
+        const std::string detail="Preview DLSS feature creation failed; native preview retained";
+        const auto d=xivrender::diagnose_failure(detail);
+        slot->retry.record_failure(now,d.retryable);
+        s.diag.failed=true;s.diag.category=d.category;s.diag.detail=detail;s.diag.remediation=d.remediation;
+        s.diag.retry_attempts=std::min(slot->retry.attempts,slot->retry.max_attempts);
+        s.diag.max_retries=slot->retry.max_attempts;s.diag.retries_exhausted=slot->retry.exhausted();
         LOG_WARN("CharaView DLSS unavailable: feature creation failed; native preview retained");slot->failed=true;slot->valid=false;if(slot->done)c->End(slot->done.Get());++fallbacks;return;
     }
     // NGX owns its compute bindings. Unbind them inside our private state
@@ -207,10 +228,20 @@ void Finish(Data& s,ID3D11DeviceContext* c,ID3D11Texture2D* native,UINT w,UINT h
                 Blit(s,c,s.alpha.Get(),slot->composed,slot->effectColour.view.Get(),w*2,h*2);
             }
         }
-        slot->lastEval=now;slot->serial=s.serial;
+        slot->lastEval=now;slot->serial=s.serial;slot->retry.reset();
+        s.diag={};
         if(s.jitterX!=0 || s.jitterY!=0)++jittered;
         if(++evaluated==1 || evaluated.load()%300==0)LOG_INFO("CharaView DLSS: {} evaluations, {}x{} input -> {}x{} output, jitter {}/{}, {} jittered evaluations",evaluated.load(),w,h,w*2,h*2,s.jitterX,s.jitterY,jittered.load());
-    }else{++fallbacks;LOG_WARN("CharaView DLSS evaluate {:X}; native preview retained",UINT(result));slot->failed=true;}
+    }else{
+        char hex[32]{};sprintf_s(hex,"0x%08X",UINT(result));
+        const std::string detail=std::string("Preview DLSS evaluation failed (NGX ")+hex+"); native preview retained";
+        const auto d=xivrender::diagnose_failure(detail,UINT(result));
+        slot->retry.record_failure(now,d.retryable);
+        s.diag.failed=true;s.diag.category=d.category;s.diag.detail=detail;s.diag.remediation=d.remediation;
+        s.diag.retry_attempts=std::min(slot->retry.attempts,slot->retry.max_attempts);
+        s.diag.max_retries=slot->retry.max_attempts;s.diag.retries_exhausted=slot->retry.exhausted();
+        ++fallbacks;LOG_WARN("CharaView DLSS evaluate {:X}; native preview retained",UINT(result));slot->failed=true;
+    }
     c->End(slot->done.Get());
 }
 void Collect(Data& s,ID3D11DeviceContext* c,UINT64 now){
@@ -290,8 +321,17 @@ void Draw(ID3D11DeviceContext* c,const std::function<void()>& draw){
     const GUID displayTag{0xd2b564c4,0x7708,0x48f0,{0xa7,0xb5,0x55,0x22,0x19,0x42,0x31,0xf0}};
     if(ps){ps->GetPrivateData(previewUiTag,&uiBytes,&ui);ps->GetPrivateData(displayTag,&crcBytes,&displayCrc);}
     if(!prepass && !geometryPass && !producer && !ui && displayCrc!=2067850010u){lock.unlock();draw();return;}
+    if(s.failed && s.initRetry.ready(now)){s.failed=false;s.device.Reset();}
     if(!Initialize(s,device.Get())){
-        if(!s.failed)LOG_WARN("CharaView DLSS initialization failed: private state {}, VS {}, copy {}, guides {}, alpha {}, sampler {}, constants {}; native preview retained",bool(s.privateState),bool(s.vs),bool(s.copy),bool(s.guide),bool(s.alpha),bool(s.sampler),bool(s.constants));
+        if(!s.failed){
+            const std::string detail="Preview DLSS shader/state initialization failed; native preview retained";
+            const auto d=xivrender::diagnose_failure(detail);
+            s.initRetry.record_failure(now,d.retryable);
+            s.diag.failed=true;s.diag.category=d.category;s.diag.detail=detail;s.diag.remediation=d.remediation;
+            s.diag.retry_attempts=std::min(s.initRetry.attempts,s.initRetry.max_attempts);
+            s.diag.max_retries=s.initRetry.max_attempts;s.diag.retries_exhausted=s.initRetry.exhausted();
+            LOG_WARN("CharaView DLSS initialization failed: private state {}, VS {}, copy {}, guides {}, alpha {}, sampler {}, constants {}; native preview retained",bool(s.privateState),bool(s.vs),bool(s.copy),bool(s.guide),bool(s.alpha),bool(s.sampler),bool(s.constants));
+        }
         s.failed=true;lock.unlock();draw();return;
     }
     if((prepass || geometryPass) && dsv && desc.SampleDesc.Count==1 && desc.Width<=4096 && desc.Height<=4096){
@@ -472,9 +512,38 @@ void query(ID3D11Asynchronous*a,bool begin){
 }
 void tick(){if(!stopping)FfxivPreviewDLSS::Tick();}
 void shutdown(){stopping=true;requested=false;FfxivPreviewDLSS::Shutdown();FfxivPreviewMotion::Shutdown();}
+void set_blocked_reason(const std::string &reason){
+    auto& s=FfxivPreviewDLSS::Get();std::lock_guard lock(s.mutex);
+    s.blockedReason=reason;
+}
+void retry(){
+    auto& s=FfxivPreviewDLSS::Get();std::lock_guard lock(s.mutex);
+    s.failed=false;s.initRetry.reset();s.diag={};
+    for(auto& slot:s.slots){slot.failed=false;slot.retry.reset();}
+}
+PreviewStatus diagnostics(){
+    auto& s=FfxivPreviewDLSS::Get();std::lock_guard lock(s.mutex);
+    if(!s.blockedReason.empty()){
+        const auto d=xivrender::diagnose_failure(s.blockedReason);
+        PreviewStatus p;p.blocked=true;p.failed=true;p.retries_exhausted=true;
+        p.category=d.category;p.detail=s.blockedReason;p.remediation=d.remediation;
+        return p;
+    }
+    return s.diag;
+}
 std::string status(){
+    const auto d=diagnostics();
     const auto count=FfxivPreviewDLSS::instances.load();
+    if(d.blocked)return d.detail;
     if(!requested)return count?"Preview DLSS off; retiring "+std::to_string(count)+" instances":"Preview DLSS off; using native previews";
+    if(d.failed){
+        std::string text=d.detail;
+        if(d.retries_exhausted && d.retry_attempts)
+            text+=" (stopped after "+std::to_string(d.max_retries)+" automatic attempts)";
+        else if(d.retry_attempts)
+            text+=" (automatic retry "+std::to_string(d.retry_attempts)+"/"+std::to_string(d.max_retries)+")";
+        return text;
+    }
     return std::string(ngx_ready?"Preview DLSS ready":"Waiting for native DLSS")+"; active instances="+std::to_string(count)+" / "+std::to_string(limit.load());
 }
 }

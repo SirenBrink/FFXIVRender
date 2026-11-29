@@ -138,6 +138,16 @@ int main(){
     std::array<unsigned char,40> code{0x48,0x8b,0x05,0,0,0,0,0x8b,0xca,0x48,0x8b,0x84,0xc8,0xc8,0x02,0,0,0xc3};
     assert(FfxivCharaViewTrace::FindAccessor(code.data(),code.size(),0x1000)==0x1007);
     memcpy(code.data()+20,code.data(),18);assert(!FfxivCharaViewTrace::FindAccessor(code.data(),code.size(),0x1000));
+    xivrender::preview::set_blocked_reason("Preview processing disabled: game layout needs verification");
+    {
+        const auto blocked = xivrender::preview::diagnostics();
+        assert(blocked.blocked && blocked.failed && blocked.retries_exhausted &&
+               blocked.category == xivrender::FailureCategory::ConfigurationConflict);
+        assert(xivrender::preview::status().find("game layout needs verification") != std::string::npos);
+        xivrender::preview::set_blocked_reason("");
+        xivrender::preview::retry();
+        assert(!xivrender::preview::diagnostics().failed);
+    }
     xivrender::preview::shutdown();xivrender::preview::shutdown();assert(releases==5);
-    std::cout<<"PASS: isolated preview 2X dimensions, private guides, alpha, state restoration, missing-guide fallback and idle resource retirement\n";
+    std::cout<<"PASS: isolated preview 2X dimensions, private guides, alpha, state restoration, missing-guide fallback, failure diagnostics and idle resource retirement\n";
 }

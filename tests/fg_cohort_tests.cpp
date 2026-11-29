@@ -168,11 +168,14 @@ void age_is_bounded_and_missing_cameras_never_reuse_history() {
 } // namespace
 int main() {
     xivrender::fg::ActivationBackoff retry;
-    for (unsigned delay : {2, 4, 8, 16, 32, 60, 60}) {
+    for (unsigned delay : {2u, 4u, 8u}) {
         const auto failed = retry.next;
-        retry.delay(failed);
+        assert(retry.delay(failed));
         assert(!retry.ready(failed + delay*1000 - 1) && retry.ready(failed + delay*1000));
     }
+    assert(!retry.delay(retry.next) && retry.exhausted() && !retry.ready(retry.next + 60000));
+    retry.reset();
+    assert(!retry.exhausted() && !retry.delay(1000, false) && retry.exhausted() && retry.permanent);
     xivrender::fg::MemoryPressure pressure;
     constexpr std::uint64_t mib = 1024 * 1024;
     pressure.sample(100 * mib, 0);

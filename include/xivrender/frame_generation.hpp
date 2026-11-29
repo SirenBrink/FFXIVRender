@@ -1,5 +1,6 @@
 #pragma once
 #include "display_timing.hpp"
+#include "failure_diagnosis.hpp"
 #include "fg_recovery.hpp"
 #include "nr_pipeline.hpp"
 #include "fg_telemetry.hpp"
@@ -41,12 +42,17 @@ struct Status {
     std::string message = "Frame generation is disabled", latency_name;
     std::string transition;
     std::string last_error;
+    FailureCategory failure_category = FailureCategory::None;
+    std::string failure_remediation;
+    unsigned retry_attempts = 0, max_retries = 3;
+    bool retries_exhausted = false;
     std::string compatibility;
     std::string preset_status;
     FgModelPreset applied_preset=FgModelPreset::Automatic;
     std::uint64_t rest_captures = 0;
 };
 void configure(const Settings &, const std::filesystem::path &root = {}, bool startup = false);
+void retry();
 bool requested();
 bool output_requested();
 FrameGenerationSettings options();

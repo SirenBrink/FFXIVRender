@@ -212,24 +212,27 @@ void render(Owner& owner,ID3D11Device* device,ID3D11DeviceContext* context,ID3D1
             View& view;
             ~FailedInitialization(){if(!view.runtime){view.srgb.Reset();view.linear.Reset();view.chain.Reset();view.scratch.Reset();}}
         } failed{*v};
+        auto record_init_error=[&](const char* reason){std::lock_guard lock(mutex);current.error=reason;};
         desc.Format=DXGI_FORMAT_R8G8B8A8_TYPELESS;desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
-        if(FAILED(device->CreateTexture2D(&desc,nullptr,&v->scratch)))return;
+        if(FAILED(device->CreateTexture2D(&desc,nullptr,&v->scratch))){record_init_error("Preview effects failed to allocate offscreen scratch texture");return;}
         v->chain.Attach(new OffscreenChain(device,v->scratch.Get()));
         D3D11_RENDER_TARGET_VIEW_DESC target{};target.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
         target.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
-        if(FAILED(device->CreateRenderTargetView(colour,&target,&v->linear)))return;
+        if(FAILED(device->CreateRenderTargetView(colour,&target,&v->linear))){record_init_error("Preview effects failed to create linear render target view");return;}
         target.Format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-        if(FAILED(device->CreateRenderTargetView(colour,&target,&v->srgb)))return;
+        if(FAILED(device->CreateRenderTargetView(colour,&target,&v->srgb))){record_init_error("Preview effects failed to create sRGB render target view");return;}
         try {
             v->directory=root/"XIVRender-preview"/(std::to_string(GetCurrentProcessId())+"-"+std::to_string(++next_id));
             std::filesystem::create_directories(v->directory/"Cache");
-            std::ofstream p(v->directory/"Preset.ini",std::ios::binary);p<<snapshot.preset;p.close();if(!p)return;
+            std::ofstream p(v->directory/"Preset.ini",std::ios::binary);p<<snapshot.preset;p.close();if(!p){record_init_error("Preview effects could not write temporary Preset.ini");return;}
             // ReShade writes cache files in place with shared access. Concurrent
             // private runtimes must not read each other's partially written files.
             std::ofstream c(v->directory/"ReShade.ini",std::ios::binary);c<<snapshot.config<<"\n[GENERAL]\nPresetPath="<<utf8(v->directory/"Preset.ini")
-                <<"\nIntermediateCachePath="<<utf8(v->directory/"Cache")<<'\n';c.close();if(!c)return;
-        }catch(const std::filesystem::filesystem_error&){return;}
-        if(!create(api::device_api::d3d11,device,context,v->chain.Get(),utf8(v->directory/"ReShade.ini").c_str(),&v->runtime))return;
+                <<"\nIntermediateCachePath="<<utf8(v->directory/"Cache")<<'\n';c.close();if(!c){record_init_error("Preview effects could not write temporary ReShade.ini");return;}
+        }catch(const std::filesystem::filesystem_error&){record_init_error("Preview effects could not create temporary cache folder");return;}
+        if(!create(api::device_api::d3d11,device,context,v->chain.Get(),utf8(v->directory/"ReShade.ini").c_str(),&v->runtime)){
+            record_init_error("ReShade failed to create private preview effect runtime");return;
+        }
         v->revision=snapshot.revision;v->counted=true;++live;owner=std::move(v);
     }
     if(!owner->runtime)return;

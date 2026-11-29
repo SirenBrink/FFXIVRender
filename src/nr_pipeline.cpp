@@ -99,9 +99,27 @@ struct Pipeline::Impl {
 
     BudgetQuery query_budget = available_memory;
     unsigned retry_delay = 1;
+    BoundedRetry transient_retry;
+    bool memory_retry = false;
+    void clear_failure_state() {
+        transient_retry.reset();
+        memory_retry = false;
+        retry_at = 0;
+        retry_delay = 1;
+        status.failure_category = FailureCategory::None;
+        status.failure_remediation.clear();
+        status.retry_attempts = 0;
+        status.max_retries = transient_retry.max_attempts;
+        status.retries_exhausted = false;
+    }
     bool memory_failure(const std::string &message) {
+        const auto diagnosis = diagnose_failure(message, 0xbad0000du);
         failed = status.failed = true;
         status.active = false;
+        memory_retry = true;
+        status.failure_category = FailureCategory::MemoryPressure;
+        status.failure_remediation = diagnosis.remediation;
+        status.retries_exhausted = false;
         status.message = message + "; waiting to retry automatically";
         reset_next = true;
         recreate = true;
@@ -113,16 +131,33 @@ struct Pipeline::Impl {
     bool fail(const std::string &message) {
         // The model API returns NVSDK_NGX_Result_FAIL_OutOfGPUMemory,
         // whereas D3D image/bridge errors carry an HRESULT.
-        if (engine.Status().result == 0xbad0000du || message.find("0x8007000E") != std::string::npos ||
-            message.find("0x8007000e") != std::string::npos ||
-            message.find("-2147024882") != std::string::npos)
+        const auto diagnosis = diagnose_failure(message, engine.Status().result);
+        if (diagnosis.category == FailureCategory::MemoryPressure)
             return memory_failure(message);
-        retry_at = 0;
+        memory_retry = false;
         failed = true;
         reset_next = true;
         status.active = false;
         status.failed = true;
-        status.message = message;
+        status.failure_category = diagnosis.category;
+        status.failure_remediation = diagnosis.remediation;
+        const bool will_retry = transient_retry.record_failure(GetTickCount64(), diagnosis.retryable);
+        status.retry_attempts = std::min(transient_retry.attempts, transient_retry.max_attempts);
+        status.max_retries = transient_retry.max_attempts;
+        status.retries_exhausted = transient_retry.exhausted();
+        if (will_retry) {
+            recreate = true;
+            retry_at = transient_retry.next_tick;
+            status.message = message + "; automatic retry " + std::to_string(transient_retry.attempts) + "/" +
+                             std::to_string(transient_retry.max_attempts) + " in " +
+                             std::to_string(transient_retry.delay_seconds) + " s";
+        } else {
+            retry_at = 0;
+            status.message = diagnosis.retryable
+                                 ? message + " (stopped after " +
+                                       std::to_string(transient_retry.max_attempts) + " automatic attempts)"
+                                 : message;
+        }
         ++status.failures;
         return false;
     }
@@ -193,8 +228,7 @@ void Pipeline::Retry() {
     s.recreate = true;
     // A failed model generation must retire before a fresh Open.
     s.pending = {};
-    s.retry_at = 0;
-    s.retry_delay = 1;
+    s.clear_failure_state();
 }
 bool Pipeline::NeedsService() const {
     return impl_->engine.Status().phase != EnginePhase::Closed || impl_->bridge.device12();
@@ -215,20 +249,29 @@ void Pipeline::Service(bool enabled) {
         s.status.message = failure;
         if (done && s.retry_at && GetTickCount64() >= s.retry_at && s.attached &&
             SUCCEEDED(s.attached->GetDeviceRemovedReason())) {
-            std::uint64_t available = 0;
-            if (!s.query_budget(s.attached.Get(), available) || available >= s.budget_needed) {
+            if (s.memory_retry) {
+                std::uint64_t available = 0;
+                if (!s.query_budget(s.attached.Get(), available) || available >= s.budget_needed) {
+                    s.retry_at = 0;
+                    s.memory_retry = false;
+                    s.failed = s.status.failed = false;
+                    s.status.message = "NR memory available; restarting on the next scene frame";
+                } else {
+                    s.retry_at = GetTickCount64() + 1000;
+                }
+            } else {
                 s.retry_at = 0;
                 s.failed = s.status.failed = false;
-                s.status.message = "NR memory available; restarting on the next scene frame";
-            } else {
-                s.retry_at = GetTickCount64() + 1000;
+                s.recreate = true;
+                s.status.message = "NR restarting automatically (attempt " +
+                                   std::to_string(s.transient_retry.attempts) + "/" +
+                                   std::to_string(s.transient_retry.max_attempts) + ")";
             }
         }
     }
     else {
         s.was_enabled = false;
-        s.retry_at = 0;
-        s.retry_delay = 1;
+        s.clear_failure_state();
         s.failed = false;
         s.status.failed = false;
         s.status.paused = false;
@@ -306,7 +349,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     if (!(target == s.pending)) {
         s.pending = target;
         s.pending_since = GetTickCount64();
-        s.retry_at = 0;
+        s.clear_failure_state();
         s.failed = false;
         report.failed = false;
     }
@@ -488,7 +531,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     s.previous_guide_height = f.guide_height;
     s.previous_frame = input.frame_id;
     s.frame_seen = true;
-    s.retry_delay = 1;
+    s.clear_failure_state();
     report.active = true;
     report.failed = false;
     ++report.applied;
