@@ -145,11 +145,16 @@ float3 residual_texel(int2 at,float3 native) {
  float3 a=Aux1.Load(int3(at,0)).rgb, b=Aux2.Load(int3(at,0)).rgb;
  if(!all(isfinite(a)) || !all(isfinite(b))) return 0;
  if(!LinearHdr) return b-a;
- if(!Padding2) { a=HdrInput?hdr_expand(a):hdr_linear(a); b=HdrInput?hdr_expand(b):hdr_linear(b); }
+ if(!Padding2) { a=hdr_linear(a); b=hdr_linear(b); }
  // Limit transfer from dark model samples onto bright native pixels.
  // A small absolute edit must not become a large HDR halo after upsampling.
  float3 denominator=max(a,max(.01,abs(native)*.25));
  float3 gain=clamp((b-a)/denominator,-.75,3);
+ if(!Padding2) {
+   float yA=dot(a,float3(.2126,.7152,.0722)), yB=dot(b,float3(.2126,.7152,.0722));
+   float yGain=clamp((yB-yA)/max(yA,.01),-.75,3);
+   gain=(native>=0)?gain:yGain;
+ }
  return (abs(gain)<.002 || abs(b-a)<1e-6)?0:gain;
 }
 float3 residual(float2 uv,float3 native) {
@@ -257,11 +262,16 @@ float3 resolve_residual(float2 uv, uint2 id) {
  float3 edited=sample_model(Aux2,modelUV), reference=sample_model(Aux1,modelUV);
  float3 delta=edited-reference;
  if(LinearHdr) {
-   // The runtime receives a bounded proxy. Restore only its edit, using the
-   // exact input as reference; preserve bright scene energy and identity.
-   float3 before=Padding2?reference:(HdrInput?hdr_expand(reference):hdr_linear(reference));
-   float3 after=Padding2?edited:(HdrInput?hdr_expand(edited):hdr_linear(edited));
-   float3 ratio=clamp(after/max(before,1e-4),.25,4);
+   // The runtime receives a bounded proxy. Compute the edit in the bounded
+   // linear domain (never inverting the highlight asymptote, which amplifies
+   // tiny neural perturbations into severe highlight crushing/clipping) and
+   // scale out-of-gamut negative channels by luminance gain to preserve hue.
+   float3 before=Padding2?reference:hdr_linear(reference);
+   float3 after=Padding2?edited:hdr_linear(edited);
+   float yBefore=dot(before,float3(.2126,.7152,.0722));
+   float yAfter=dot(after,float3(.2126,.7152,.0722));
+   float yRatio=yBefore>1e-4?clamp(yAfter/yBefore,.25,4):1;
+   float3 ratio=(before>1e-4 && clean.rgb>=0)?clamp(after/max(before,1e-4),.25,4):yRatio;
    ratio=(abs(ratio-1)<.002 || abs(edited-reference)<1e-6)?1:ratio;
    delta=clean.rgb*(ratio-1);
  }

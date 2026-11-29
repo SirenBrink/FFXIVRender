@@ -99,8 +99,6 @@ inline void BeforeDraw(ID3D11DeviceContext *c, F &&draw,
                 sd = desc;
             }
         }
-    if (!source)
-        return;
     ComPtr<ID3D11RenderTargetView> target;
     ComPtr<ID3D11DepthStencilView> depth;
     c->OMGetRenderTargets(1, &target, &depth);
@@ -112,7 +110,7 @@ inline void BeforeDraw(ID3D11DeviceContext *c, F &&draw,
         return;
     D3D11_TEXTURE2D_DESC td{};
     native->GetDesc(&td);
-    if (td.Width < 640 || td.Height < 360 || td.SampleDesc.Count != 1 || source == native)
+    if (td.Width < 640 || td.Height < 360 || td.SampleDesc.Count != 1 || (source && source == native))
         return;
     // Replay BEFORE the native draw, with identical clipping/tests but no
     // depth/stencil writes. The actual native draw then runs exactly once.

@@ -195,7 +195,8 @@ class Output final : public IDXGISwapChain4 {
     std::uint64_t generator_generation = 0;
     DisplayProbe display_probe;
     CaptureOutput capture_output;
-    ULONGLONG ordinary_retry = 0;
+    BoundedRetry ordinary_retry;
+    DXGI_FORMAT last_wanted_format = DXGI_FORMAT_UNKNOWN;
     std::vector<ComPtr<ID3D11Texture2D>> buffers;
     std::vector<ComPtr<ID3D11RenderTargetView>> targets;
     HRESULT allocate() {
@@ -265,7 +266,13 @@ class Output final : public IDXGISwapChain4 {
         const auto cfg = options();
         const auto wanted = !cfg.enabled ? logical.BufferDesc.Format : cfg.output == HdrOutput::ScRgb16Float
             ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R10G10B10A2_UNORM;
-        if (wanted != output_format && GetTickCount64() >= ordinary_retry) {
+        if (wanted != last_wanted_format || hdr::consume_retry_request()) {
+            last_wanted_format = wanted;
+            ordinary_retry.reset();
+        }
+        const auto now = GetTickCount64();
+        if (wanted != output_format && !ordinary_retry.exhausted() &&
+            (!ordinary_retry.next_tick || now >= ordinary_retry.next_tick)) {
             const auto old = output_format;
             DXGI_SWAP_CHAIN_DESC desc{};
             if (FAILED(chain->GetDesc(&desc))) return E_FAIL;
@@ -279,9 +286,25 @@ class Output final : public IDXGISwapChain4 {
                 if (FAILED(hr) && (FAILED(resize(old)) || FAILED(initialize()))) return hr;
             }
             if (FAILED(hr)) {
-                report("Display format change failed; previous output retained");
-                ordinary_retry = GetTickCount64() + 3000;
-            } else ordinary_retry = 0;
+                const auto detail = "Display format change failed (HRESULT " + std::to_string(hr) +
+                                    "); previous output retained";
+                const auto diagnosis = diagnose_failure(detail, std::uint32_t(hr));
+                const bool will_retry = ordinary_retry.record_failure(now, diagnosis.retryable);
+                if (will_retry) {
+                    const auto msg = detail + "; automatic retry " + std::to_string(ordinary_retry.attempts) +
+                                     "/" + std::to_string(ordinary_retry.max_attempts) + " in " +
+                                     std::to_string(ordinary_retry.delay_seconds) + " s";
+                    report(msg.c_str());
+                } else {
+                    const auto msg = detail + " (stopped after " +
+                                     std::to_string(ordinary_retry.max_attempts) + " automatic attempts)";
+                    hdr::set_failure(msg, std::uint32_t(hr));
+                    report(msg.c_str());
+                }
+            } else {
+                ordinary_retry.reset();
+                hdr::clear_failure();
+            }
         }
         const auto index = chain->GetCurrentBackBufferIndex();
         if (targets.size() <= index)

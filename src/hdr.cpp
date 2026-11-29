@@ -19,10 +19,12 @@ namespace {
 std::atomic<bool> enabled{false};
 std::atomic<bool> fg_ui{false};
 std::atomic<bool> presented_scene{false};
+std::atomic<bool> retry_requested{false};
 std::mutex options_mutex;
 HdrSettings requested;
 FrameGeneration requested_provider = FrameGeneration::Off;
 DisplayInfo display;
+FailureDiagnosis current_failure;
 bool valid_peak() {
     return std::isfinite(display.peak) && display.peak >= 80 && display.peak <= 10000;
 }
@@ -267,7 +269,7 @@ float3 compress(float3 v){v=max(v,0);float p=max(v.r,max(v.g,v.b));if(p>.75){flo
 [numthreads(8,8,1)]void Compute(uint3 id:SV_DispatchThreadID){
  if(any(id.xy>=uint2(Width,Height)))return;
  float4 s=Source.Load(int3(Origin+id.xy,0));
- if(Mode==0){float3 base=Decode(saturate(s.rgb));if(HasScene){int3 texel=int3(Origin+id.xy,0);float3 ref=Decode(saturate(Reference.Load(texel).rgb)),encoded=Scene.Load(texel).rgb;float3 hdr=sign(encoded)*pow(abs(encoded),2.2);float3 relative=base/max(ref,1e-6);base=ref>1e-6?relative*hdr:hdr;}Target[id.xy]=float4(all(isfinite(base))?clamp(base,-60000,60000):0,1);}
+ if(Mode==0){float3 base=Decode(saturate(s.rgb));if(HasScene){int3 texel=int3(Origin+id.xy,0);float3 ref=Decode(saturate(Reference.Load(texel).rgb)),encoded=Scene.Load(texel).rgb;float3 hdr=sign(encoded)*pow(abs(encoded),2.2);float yRef=dot(ref,float3(.2126,.7152,.0722));float yBase=dot(base,float3(.2126,.7152,.0722));float fallback=yRef>1e-4?clamp(yBase/yRef,0,8):1;float3 relative=ref>1e-4?clamp(base/max(ref,1e-4),0,8):fallback;base=ref>1e-4?relative*hdr:(hdr+(base-ref));}Target[id.xy]=float4(all(isfinite(base))?clamp(base,-60000,60000):0,1);}
  else if(Mode==2)Target[id.xy]=float4(hdr_to2020(s.rgb),s.a);
  else if(Mode==3)Target[id.xy]=float4(hdr_to709(s.rgb),s.a);
  else Target[id.xy]=float4(compress(s.rgb),1);
@@ -276,8 +278,8 @@ void Vertex(uint id:SV_VertexID,out float4 p:SV_Position){p=float4(id==2?3:-1,id
 float4 Pixel(float4 position:SV_Position):SV_Target{
  uint2 p=uint2(position.xy);float3 s=Source.Load(int3(p,0)).rgb;
  float3 rgb=Decode(saturate(s))*Paper;
- if(HasScene){float3 h=Scene.Load(int3(p,0)).rgb,r=Decode(saturate(Reference.Load(int3(p,0)).rgb));float trans=HasMask?saturate(Mask.Load(int3(p,0)).r):1;float3 before=HasEffects?Decode(saturate(Effects.Load(int3(p,0)).rgb)):0;
- rgb=hdr_compose(rgb/Paper,h,r,trans,before,HasEffects,Paper,Peak,Grade);}
+ if(HasScene){float3 h=Scene.Load(int3(p,0)).rgb,r=Decode(saturate(Reference.Load(int3(p,0)).rgb));float trans=HasMask?saturate(Mask.Load(int3(p,0)).r):1;uint useEffects=HasEffects&1u;uint uiGuard=(HasEffects>>1)&3u;float3 before=(useEffects || uiGuard==2)?Decode(saturate(Effects.Load(int3(p,0)).rgb)):0;
+ rgb=hdr_compose(rgb/Paper,h,r,trans,before,useEffects,Paper,Peak,Grade,uiGuard);}
  return float4(hdr_output(rgb,Paper,Peak,Contrast,Saturation,Vibrance,Black,Pq),1);
 })";
 struct Constants {
@@ -301,7 +303,7 @@ struct Core {
     ComPtr<ID3D11PixelShader> pixel;
     ComPtr<ID3D11Buffer> constants;
     Image input, sr_output, scene, reference, effects;
-    bool ready = false, scene_valid = false, effects_valid = false, history_claimed = false;
+    bool ready = false, scene_valid = false, effects_valid = false, effects_before_ui = false, history_claimed = false;
     bool input_matched = false, scene_matched = false;
     unsigned scene_w = 0, scene_h = 0;
 };
@@ -455,6 +457,8 @@ bool active() {
     return enabled.load();
 }
 void commit_output(bool hdr) {
+    if (hdr)
+        clear_failure();
     if (enabled.exchange(hdr) != hdr) {
         finish_frame();
         report(hdr ? "Scene HDR enabled live" : "SDR output enabled live");
@@ -462,7 +466,28 @@ void commit_output(bool hdr) {
 }
 void disable(const char *reason) {
     enabled = false;
+    if (reason && *reason)
+        set_failure(reason);
     report(reason);
+}
+FailureDiagnosis failure_info() {
+    std::lock_guard lock(options_mutex);
+    return current_failure;
+}
+void set_failure(const std::string &reason, std::uint32_t code) {
+    std::lock_guard lock(options_mutex);
+    current_failure = diagnose_failure(reason, code);
+}
+void clear_failure() {
+    std::lock_guard lock(options_mutex);
+    current_failure = {};
+}
+void retry() {
+    clear_failure();
+    retry_requested.store(true, std::memory_order_release);
+}
+bool consume_retry_request() {
+    return retry_requested.exchange(false, std::memory_order_acq_rel);
 }
 bool warmup(ID3D11DeviceContext *c, unsigned w, unsigned h) {
     auto &s = core();
@@ -747,7 +772,8 @@ void begin_effects(ID3D11Texture2D *t, bool before_ui) {
     auto &s = core();
     std::lock_guard lock(s.mutex);
     s.effects_valid = false;
-    if (!t || !s.context || !options().preserve_reshade_highlights)
+    s.effects_before_ui = before_ui;
+    if (!t || !s.context)
         return;
     D3D11_TEXTURE2D_DESC d{};
     t->GetDesc(&d);
@@ -775,14 +801,22 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
     b.has_scene = s.scene_valid && s.scene_w == w && s.scene_h == h;
     if (!hudless) presented_scene = b.has_scene && s.scene_matched;
     b.has_mask = mask ? 1u : 0u;
-    b.has_effects = effects_before ? (effects && options().preserve_reshade_highlights ? 1u : 0u)
-                                  : (s.effects_valid ? 1u : 0u);
+    const bool have_before = effects_before ? bool(effects) : s.effects_valid;
+    const bool use_effects = have_before && options().preserve_reshade_highlights;
+    unsigned ui_guard = 0;
+    if (!hudless && b.has_scene) {
+        if (have_before && !effects_before && !s.effects_before_ui)
+            ui_guard = 2;
+        else if (!have_before)
+            ui_guard = 1;
+    }
+    b.has_effects = (use_effects ? 1u : 0u) | (ui_guard << 1);
     Guard guard(s);
     s.context->UpdateSubresource(s.constants.Get(), 0, nullptr, &b, 0, 0);
     ID3D11Buffer *buf = s.constants.Get();
     ID3D11ShaderResourceView *inputs[]{src.Get(), b.has_scene ? s.scene.srv.Get() : nullptr,
                                        b.has_scene ? s.reference.srv.Get() : nullptr, mask.Get(),
-                                       b.has_effects ? effects.Get() : nullptr};
+                                       (use_effects || ui_guard == 2) ? effects.Get() : nullptr};
     s.context->PSSetShaderResources(0, 5, inputs);
     s.context->PSSetConstantBuffers(0, 1, &buf);
     s.context->VSSetShader(s.vertex.Get(), nullptr, 0);
@@ -801,6 +835,7 @@ void finish_frame() {
     std::lock_guard lock(s.mutex);
     s.scene_valid = false;
     s.effects_valid = false;
+    s.effects_before_ui = false;
 }
 void shutdown() {
     fg_ui = false;

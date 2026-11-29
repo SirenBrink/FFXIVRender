@@ -588,6 +588,63 @@ void run() {
         const auto hdr_identity = read(device.Get(), context.Get(), floating.texture.Get(), 16);
         assert(hdr_identity == identity);
     }
+    // Small neural edits on bright HDR highlights must stay proportional (never
+    // crushed by an asymptotic 1/(1-peak) expansion), and out-of-gamut negative
+    // Rec.709 channels must scale by luminance gain rather than exploding 4x.
+    {
+        const std::array<std::array<float, 4>, 4> hdr_pixels{{{6.0f, 6.0f, 6.0f, 1.0f},
+                                                              {-0.15f, 0.8f, -0.05f, 1.0f},
+                                                              {6.0f, 6.0f, 6.0f, 1.0f},
+                                                              {-0.15f, 0.8f, -0.05f, 1.0f}}};
+        auto hdr_tex =
+            image(device.Get(), 2, 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 2 * 16, hdr_pixels.data(), false);
+        f.color = hdr_tex.texture.Get();
+        f.linear_hdr = true;
+        xivrender::NeuralRenderingSettings cfg;
+        cfg.hdr_input = true;
+        if (!images.Prepare(device.Get(), f, 2, 2, prepared.uav.Get(), pdepth.uav.Get(), pmotion.uav.Get(),
+                            error, &cfg))
+            throw std::runtime_error(error);
+        const auto prep_bytes = read(device.Get(), context.Get(), prepared.texture.Get(), 8);
+        std::vector<std::uint16_t> prep_h(prep_bytes.size() / 2);
+        std::memcpy(prep_h.data(), prep_bytes.data(), prep_bytes.size());
+        // Slightly darken the bright highlight (-0.015 in packed SDR) and nudge
+        // the clipped red channel of the wide-gamut pixel (+0.01 in packed SDR).
+        auto to_half = [](float v) -> std::uint16_t {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &v, 4);
+            const std::uint32_t sign = (bits >> 16) & 0x8000u;
+            int exp = int((bits >> 23) & 0xffu) - 127 + 15;
+            std::uint32_t mant = (bits >> 13) & 0x3ffu;
+            if (exp <= 0) return std::uint16_t(sign);
+            if (exp >= 31) return std::uint16_t(sign | 0x7c00u);
+            return std::uint16_t(sign | (std::uint32_t(exp) << 10) | mant);
+        };
+        auto from_half = [](std::uint16_t h) -> float {
+            const std::uint32_t sign = std::uint32_t(h & 0x8000u) << 16;
+            const int exp = (h >> 10) & 0x1f;
+            const std::uint32_t mant = h & 0x3ffu;
+            std::uint32_t bits = exp == 0 ? sign : (sign | (std::uint32_t(exp - 15 + 127) << 23) | (mant << 13));
+            float out = 0;
+            std::memcpy(&out, &bits, 4);
+            return out;
+        };
+        std::vector<std::uint16_t> perturbed = prep_h;
+        for (unsigned p : {0u, 2u})
+            for (unsigned ch = 0; ch < 3; ++ch)
+                perturbed[p * 4 + ch] = to_half(std::max(0.0f, from_half(prep_h[p * 4 + ch]) - 0.015f));
+        for (unsigned p : {1u, 3u})
+            perturbed[p * 4 + 0] = to_half(0.01f);
+        auto perturbed_tex =
+            image(device.Get(), 2, 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 2 * 8, perturbed.data(), false);
+        if (!images.Composite(device.Get(), f, 2, 2, prepared.srv.Get(), perturbed_tex.srv.Get(), error, &cfg))
+            throw std::runtime_error(error);
+        const auto res_bytes = read(device.Get(), context.Get(), hdr_tex.texture.Get(), 16);
+        std::array<std::array<float, 4>, 4> res{};
+        std::memcpy(res.data(), res_bytes.data(), res_bytes.size());
+        assert(res[0][0] > 5.0f && res[0][0] < 6.0f);
+        assert(res[1][0] > -0.20f && res[1][0] < -0.10f);
+    }
 }
 } // namespace
 int main() {

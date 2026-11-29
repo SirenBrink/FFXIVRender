@@ -430,6 +430,33 @@ int main() {
             assert(std::abs(samples[4] - (mapped - 50)) < .2);
             assert(std::abs(samples[8] - mapped * 2) < .4);
         }
+        // Graded hdr_dice must compress in BT.2020 and convert back to Rec.709
+        // rather than multiplying Rec.709 channels by BT.2020 compression ratios.
+        {
+            constexpr char source[] =
+                XIVRENDER_HDR_COMPOSITION_HLSL XIVRENDER_HDR_OUTPUT_HLSL
+                "RWTexture2D<float4> Out:register(u0);[numthreads(2,1,1)]void Main(uint3 p:SV_DispatchThreadID){"
+                "float3 c=hdr_dice(float3(2000,1000,0),1000,p.x);"
+                "Out[p.xy]=float4(c,max(hdr_to2020(c).r,max(hdr_to2020(c).g,hdr_to2020(c).b)));}";
+            ComPtr<ID3DBlob> code;
+            check(D3DCompile(source, sizeof(source), nullptr, nullptr, nullptr, "Main", "cs_5_0", 0, 0, &code,
+                             nullptr));
+            ComPtr<ID3D11ComputeShader> cs;
+            check(d->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &cs));
+            auto output = image(d.Get(), 2, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_BIND_UNORDERED_ACCESS);
+            ComPtr<ID3D11UnorderedAccessView> uav;
+            check(d->CreateUnorderedAccessView(output.Get(), nullptr, &uav));
+            ID3D11UnorderedAccessView *views[]{uav.Get()};
+            c->CSSetShader(cs.Get(), nullptr, 0);
+            c->CSSetUnorderedAccessViews(0, 1, views, nullptr);
+            c->Dispatch(1, 1, 1);
+            c->ClearState();
+            auto bytes = read(d.Get(), c.Get(), output.Get(), 16);
+            std::array<float, 8> s{};
+            std::memcpy(s.data(), bytes.data(), bytes.size());
+            assert(std::abs(s[0] - s[4]) < 1e-4f && std::abs(s[1] - s[5]) < 1e-4f &&
+                   std::abs(s[2] - s[6]) < 1e-4f && s[7] <= 1000.5f);
+        }
         Settings cfg;
         cfg.hdr.enabled = true;
         cfg.hdr.output = HdrOutput::ScRgb16Float;
@@ -540,8 +567,21 @@ int main() {
         cfg.hdr.paper_white_nits = 203;
         cfg.hdr.saturation = 1;
         hdr::configure(cfg);
-        // Effects see that bounded proxy. An identity effect must preserve HDR.
+        // Unmasked opaque dark HUD panel without ReShade effects must not bleed
+        // bright world HDR highlights through.
         hdr::ui::State().current.reset();
+        hdr::finish_dlss(c.Get(), sdr.Get(), 8, 8, 0, 0);
+        {
+            std::array<std::array<std::uint16_t, 4>, 64> screen{};
+            screen.fill(gray);
+            c->UpdateSubresource(sdr.Get(), 0, nullptr, screen.data(), 8 * 8, 0);
+            assert(hdr::present(c.Get(), sdr.Get(), rtv.Get(), 8, 8, false));
+            answer = read(d.Get(), c.Get(), target.Get(), 16);
+            std::memcpy(a.data(), answer.data(), 16);
+            std::memcpy(b.data(), answer.data() + 7 * 16, 16);
+            assert(std::abs(a[0] - gray_nits / 80) < .002f && std::abs(b[0] - a[0]) < .002f);
+        }
+        // Effects see that bounded proxy. An identity effect must preserve HDR.
         hdr::finish_dlss(c.Get(), sdr.Get(), 8, 8, 0, 0);
         hdr::begin_effects(sdr.Get());
         assert(hdr::present(c.Get(), sdr.Get(), rtv.Get(), 8, 8, false));
@@ -549,6 +589,20 @@ int main() {
         std::memcpy(a.data(), answer.data(), 16);
         std::memcpy(b.data(), answer.data() + 7 * 16, 16);
         assert(b[0] > a[0] && a[0] > 2);
+        // Unmasked black loading screen / fade curtain with ReShade effects must
+        // not bleed bright world HDR highlights through.
+        {
+            const std::array<std::uint16_t, 4> black_px{0, 0, 0, 0x3c00};
+            std::array<std::array<std::uint16_t, 4>, 64> screen{};
+            screen.fill(black_px);
+            c->UpdateSubresource(sdr.Get(), 0, nullptr, screen.data(), 8 * 8, 0);
+            hdr::begin_effects(sdr.Get());
+            assert(hdr::present(c.Get(), sdr.Get(), rtv.Get(), 8, 8, false));
+            answer = read(d.Get(), c.Get(), target.Get(), 16);
+            std::memcpy(b.data(), answer.data() + 7 * 16, 16);
+            assert(b[0] < 1e-4f && b[1] < 1e-4f && b[2] < 1e-4f);
+            assert(hdr::finish_dlss(c.Get(), sdr.Get(), 8, 8, 0, 0));
+        }
         // Simultaneously live native DLSS handles never share output history.
         hdr::DlssInput second;
         assert(hdr::prepare_dlss(c.Get(), native.Get(), 8, 8, 0, 0, 8, 8, second));

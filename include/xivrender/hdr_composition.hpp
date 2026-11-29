@@ -78,18 +78,28 @@
     " float3 mapped=start+span*(1-exp(-max(src-start,0)/span));" \
     " float3 p=pow(mapped,32.0/2523);" \
     " float3 n=10000*pow(max(p-3424.0/4096,0)/(2413.0/128-2392.0/128*p),16384.0/2610);" \
-    " if(grade)return rgb*(wide>shoulder?n/max(wide,1e-6):1);" \
     " wide=wide>shoulder?n:wide;" \
     " return float3(dot(wide,float3(1.660491,-.587641,-.072850))," \
     "               dot(wide,float3(-.124550,1.132900,-.008349))," \
     "               dot(wide,float3(-.018151,-.100579,1.118730)));}" \
     "float3 hdr_compose(float3 displayed,float3 scene,float3 reference,float trans,float3 before,uint " \
-    "effects,float paper,float peak,uint grade=0){" \
+    "effects,float paper,float peak,uint grade=0,uint ui_guard=0){" \
     " float3 original=scene;if(grade)scene=hdr_reference_grade(scene);scene=hdr_dice(scene*paper,peak,grade);if(grade)scene=hdr_reference_finish(scene/paper,original)*paper;" \
     /* The UI mask is R8 UNORM. One remaining code value is below meaningful */                             \
     /* UI coverage precision, but HDR plus effect gain can amplify it visibly. */                            \
     /* Reject only this almost-opaque residue; native SDR alpha is untouched. */                             \
     "trans=trans<=1.0/255.0?0:trans;"                                                                        \
+    /* Guard unmasked HUD, nameplates, fade curtains, loading screens, and */                               \
+    /* third-party overlays (e.g. Dalamud/ImGui) that bypass the 8 tagged UI */                             \
+    /* shaders. Compare the post-UI, pre-ReShade SDR image against the pure */                              \
+    /* world SDR reference in perceptual gamma space so world highlights */                                 \
+    /* never bleed through unmasked UI or loading screens. */                                               \
+    "if(ui_guard && trans>=254.0/255.0){"                                                                    \
+    " float3 post_ui=(ui_guard==2)?before:displayed;"                                                        \
+    " float3 d=abs(pow(saturate(post_ui),1.0/2.2)-pow(saturate(reference),1.0/2.2));"                        \
+    " float diff=max(d.r,max(d.g,d.b));"                                                                     \
+    " trans*=1.0-smoothstep(0.04,0.14,diff);"                                                                \
+    "}"                                                                                                      \
     /* A zero SDR channel can represent a negative wide-gamut HDR channel. */                               \
     /* An identity effect must preserve it. Use the measured luminance gain */                              \
     /* when the channel ratio is undefined, retaining deliberate blackening. */                             \

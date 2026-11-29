@@ -1,4 +1,5 @@
 #pragma once
+#include "failure_diagnosis.hpp"
 #include "settings.hpp"
 #include <d3d11.h>
 #include <string>
@@ -32,6 +33,11 @@ HdrSettings display_settings(const Settings &);
 std::string display_status();
 void report(const char *);
 std::string status();
+FailureDiagnosis failure_info();
+void set_failure(const std::string &reason, std::uint32_t code = 0);
+void clear_failure();
+void retry();
+bool consume_retry_request();
 bool attach(ID3D11DeviceContext *, std::string &error);
 void tag(ID3D11PixelShader *, const void *, size_t);
 void track_fg_ui(bool enabled);
