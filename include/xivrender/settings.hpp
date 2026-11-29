@@ -141,6 +141,8 @@ struct PreviewSettings {
 
 struct Settings {
     bool logging = true;
+    // 0.0 = automatic resolution-based scaling; otherwise explicit multiplier [0.75, 2.0].
+    float ui_scale = 0.0f;
     unsigned nr_toggle_key = 0;
     unsigned nr_toggle_modifiers = 0; // Ctrl = 1, Shift = 2, Alt = 4.
     DlssSettings dlss;

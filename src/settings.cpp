@@ -112,6 +112,7 @@ const std::vector<Field> &fields() {
     static const std::vector<Field> list = [] {
         std::vector<Field> result = {
             FIELD("general", "logging", logging),
+            FIELD("general", "ui_scale", ui_scale),
             FIELD("general", "nr_toggle_key", nr_toggle_key),
             FIELD("general", "nr_toggle_modifiers", nr_toggle_modifiers),
             FIELD("dlss", "enabled", dlss.enabled),
@@ -242,6 +243,10 @@ std::vector<std::string> normalize_settings(Settings &settings) {
             warnings.emplace_back(std::string(name) + ": unknown selection; default restored");
         }
     };
+    if (!std::isfinite(settings.ui_scale) || (settings.ui_scale != 0.0f && (settings.ui_scale < 0.75f || settings.ui_scale > 2.0f))) {
+        settings.ui_scale = defaults.ui_scale;
+        warnings.emplace_back("general.ui_scale: invalid value; default restored");
+    }
     range(settings.nr_toggle_key, 0u, 254u, 0u, "general.nr_toggle_key");
     range(settings.nr_toggle_modifiers, 0u, 7u, 0u, "general.nr_toggle_modifiers");
     enumeration(settings.dlss.quality, 6, defaults.dlss.quality, "dlss.quality");
