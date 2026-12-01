@@ -83,6 +83,11 @@ if(NOT XIVRENDER_D3D12_HASH STREQUAL "37fa14281a58cc834076971873006feb8a8d25cddc
 endif()
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/XIVRender/runtime/d3d12")
 configure_file(runtime/d3d12/D3D12Core.dll "${CMAKE_BINARY_DIR}/XIVRender/runtime/d3d12/D3D12Core.dll" COPYONLY)
+# Optional Modern-layout menu font (Inter 4.1, SIL OFL 1.1). Ship XIVRender/fonts with the add-on;
+# without it, choosing Inter shows a "missing font" note and the menu keeps ReShade's font.
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/XIVRender/fonts")
+configure_file(fonts/Inter-Regular.ttf "${CMAKE_BINARY_DIR}/XIVRender/fonts/Inter-Regular.ttf" COPYONLY)
+configure_file(fonts/Inter-LICENSE.txt "${CMAKE_BINARY_DIR}/XIVRender/fonts/Inter-LICENSE.txt" COPYONLY)
 add_executable(private_d3d12_tests tests/private_d3d12_tests.cpp)
 target_link_libraries(private_d3d12_tests PRIVATE xivrender_private_d3d12 minhook dxgi)
 target_compile_options(private_d3d12_tests PRIVATE /W4 /WX /permissive- /utf-8 /FI${CMAKE_CURRENT_SOURCE_DIR}/tests/test_process.hpp)

@@ -42,3 +42,5 @@ This is a development pre-release. Gameplay validation on the reporting systems 
 Required license and attribution notices are retained under **XIVRender** and **XIVRender/runtime**. XIVRender is GPL-3.0-or-later; REST and other components retain their own terms. This local bundle includes supplied proprietary NR and FG components whose redistribution permissions have not all been established; see [component distribution status](https://github.com/SirenBrink/FFXIVRender/blob/main/packaging/DISTRIBUTION.md) before publishing the bundle.
 
 Keep `XIVRender/runtime/d3d12` when extracting or updating. It contains Microsoft's Direct3D compatibility runtime used automatically when the system cannot provide XIVRender's private NR/FG device factory. No setting or system-wide DirectX replacement is needed. Its Microsoft license is included alongside the DLL.
+
+Keep `XIVRender/fonts` as well. It holds Inter (SIL Open Font License, license file alongside), the optional menu font for the Modern layout (Appearance → Menu font). Without it, the Modern menu keeps ReShade's font.

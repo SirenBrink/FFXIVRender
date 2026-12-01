@@ -9,6 +9,7 @@ The normalized depth and automatic mip binder adapt components from the SirenBri
 - ReShade API headers: Patrick Mours, BSD-3-Clause OR MIT; license under external/reshade/LICENSE.md.
 - Dear ImGui 1.92.5 docking headers: Omar Cornut and contributors, MIT; external/imgui/LICENSE.txt. The addon uses ReShade's matching forwarding table, not a separately linked ImGui implementation.
 - MinHook 1.3.4: Tsuda Kageyu and contributors; external/minhook/LICENSE.txt includes the bundled decoder notices.
+- Inter 4.1 (Inter-Regular.ttf, unmodified): Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter), SIL Open Font License 1.1; the full license ships beside the font as XIVRender/fonts/Inter-LICENSE.txt. The font is bundled for the optional menu font setting and is not sold on its own.
 - Streamline SDK public headers: NVIDIA copyright and MIT terms included in each header. Production DLLs and proprietary model/header assets retain NVIDIA's separate SDK/model terms. The source package does not grant additional NVIDIA redistribution rights.
 - NVIDIA NGX SDK headers: supplied separately through NGX_SDK_DIR under the user's SDK license; not included in the source archive.
 
