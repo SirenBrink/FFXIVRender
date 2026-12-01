@@ -645,6 +645,71 @@ void run() {
         assert(res[0][0] > 5.0f && res[0][0] < 6.0f);
         assert(res[1][0] > -0.20f && res[1][0] < -0.10f);
     }
+    // Depth-aware joint-bilateral upsampling prevents background NR edits from
+    // bleeding halos across a sharp foreground silhouette, and Edit Cache
+    // reprojection reuses the cached residual with motion + depth rejection.
+    {
+        const unsigned n = 16, half_n = 8;
+        using Px = std::array<float, 4>;
+        std::vector<Px> out_px(n * n, Px{0.5f, 0.5f, 0.5f, 1.0f});
+        std::vector<Px> low_ref(half_n * half_n, Px{0.5f, 0.5f, 0.5f, 1.0f});
+        std::vector<Px> low_edit(half_n * half_n, Px{0.5f, 0.5f, 0.5f, 1.0f});
+        std::vector<float> z_px(n * n, 0.8f);
+        std::vector<std::array<float, 2>> mv_px(n * n, {0.0f, 0.0f});
+        for (unsigned y = 0; y < n; ++y)
+            for (unsigned x = 0; x < n; ++x)
+                z_px[y * n + x] = x < n / 2 ? 0.8f : 0.001f;
+        for (unsigned y = 0; y < half_n; ++y)
+            for (unsigned x = 0; x < half_n; ++x)
+                if (x >= half_n / 2)
+                    low_edit[y * half_n + x] = Px{1.0f, 1.0f, 1.0f, 1.0f};
+        auto out_tex = image(device.Get(), n, n, DXGI_FORMAT_R32G32B32A32_FLOAT, n * 16, out_px.data(), false);
+        auto ref_tex = image(device.Get(), half_n, half_n, DXGI_FORMAT_R32G32B32A32_FLOAT, half_n * 16,
+                             low_ref.data(), false);
+        auto edit_tex = image(device.Get(), half_n, half_n, DXGI_FORMAT_R32G32B32A32_FLOAT, half_n * 16,
+                              low_edit.data(), false);
+        auto z_tex = image(device.Get(), n, n, DXGI_FORMAT_R32_FLOAT, n * 4, z_px.data(), false);
+        auto mv_tex = image(device.Get(), n, n, DXGI_FORMAT_R32G32_FLOAT, n * 8, mv_px.data(), false);
+
+        xivrender::nr::SourceFrame sf;
+        sf.color = out_tex.texture.Get();
+        sf.depth = z_tex.texture.Get();
+        sf.motion = mv_tex.texture.Get();
+        sf.output_width = sf.output_height = sf.guide_width = sf.guide_height = sf.motion_width = sf.motion_height = n;
+        sf.motion_scale_x = sf.motion_scale_y = float(n);
+        sf.temporal_residual = true;
+        sf.reset_residual = true;
+        sf.history_weight = 0.0f;
+        xivrender::nr::Images cache_images;
+        if (!cache_images.Composite(device.Get(), sf, half_n, half_n, ref_tex.srv.Get(), edit_tex.srv.Get(), error))
+            throw std::runtime_error(error);
+        assert(cache_images.HasHistory());
+        const auto bi_bytes = read(device.Get(), context.Get(), out_tex.texture.Get(), 16);
+        std::vector<Px> bi(n * n);
+        std::memcpy(bi.data(), bi_bytes.data(), bi_bytes.size());
+        // Foreground pixel right next to the silhouette must NOT bleed the +0.5 background edit.
+        assert(std::abs(bi[8 * n + (n / 2 - 1)][0] - 0.5f) < 0.05f);
+        // Background pixel interior keeps the full +0.5 edit (0.5 -> 1.0).
+        assert(std::abs(bi[8 * n + (n - 2)][0] - 1.0f) < 0.05f);
+
+        // Now reproject cached edit WITHOUT model inputs (Edit Cache skipped frame).
+        context->UpdateSubresource(out_tex.texture.Get(), 0, nullptr, out_px.data(), n * 16, 0);
+        // Flip depth on row 2 to simulate a disocclusion: must reject history cleanly.
+        for (unsigned x = 0; x < n; ++x)
+            z_px[2 * n + x] = 0.25f;
+        context->UpdateSubresource(z_tex.texture.Get(), 0, nullptr, z_px.data(), n * 4, 0);
+        sf.reset_residual = false;
+        sf.reproject_only = true;
+        if (!cache_images.Composite(device.Get(), sf, half_n, half_n, nullptr, nullptr, error))
+            throw std::runtime_error(error);
+        const auto rep_bytes = read(device.Get(), context.Get(), out_tex.texture.Get(), 16);
+        std::vector<Px> rep(n * n);
+        std::memcpy(rep.data(), rep_bytes.data(), rep_bytes.size());
+        // Valid background pixel retains the cached +0.5 edit without running NR.
+        assert(std::abs(rep[8 * n + (n - 2)][0] - 1.0f) < 0.05f);
+        // Disoccluded pixel cleanly falls back to native clean color (0.5, zero ghosting).
+        assert(std::abs(rep[2 * n + (n - 2)][0] - 0.5f) < 0.01f);
+    }
 }
 } // namespace
 int main() {

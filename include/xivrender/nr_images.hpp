@@ -21,6 +21,8 @@ struct SourceFrame {
     // clean/edit pair is sampled together when transferring to native SR.
     bool color_jittered = false, presr_residual = false;
     bool temporal_residual = false, reset_residual = true;
+    // Reproject the cached residual from History without running the NR model.
+    bool reproject_only = false;
     float history_weight = .85f;
 };
 
@@ -41,6 +43,7 @@ class Images {
                    unsigned model_height, ID3D11ShaderResourceView *model_input,
                    ID3D11ShaderResourceView *model_output, std::string &error,
                    const NeuralRenderingSettings *settings = nullptr);
+    bool HasHistory() const;
     void Reset();
     std::uint64_t StorageBytes() const;
 

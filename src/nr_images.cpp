@@ -157,41 +157,41 @@ float3 residual_texel(int2 at,float3 native) {
  }
  return (abs(gain)<.002 || abs(b-a)<1e-6)?0:gain;
 }
-float3 residual(float2 uv,float3 native) {
+float guide_logz(float2 uv) {
+ uint2 dp=uint2(clamp(int2(floor(uv*GuideSize)),0,int2(GuideSize)-1));
+ float z=DepthGuide.Load(int3(DepthOrigin+dp,0));
+ return isfinite(z)?log2(max(DepthInverted?z:1-z,1e-20)):100;
+}
+float3 residual(float2 uv,float3 native,float centerLogz,bool bilateral) {
  // Filter gains themselves. Dividing two interpolated colors magnifies
- // subpixel phase changes at black/highlight boundaries.
+ // subpixel phase changes at black/highlight boundaries. When upsampling a
+ // lower-resolution NR grid with valid depth, weight the 2x2 footprint by
+ // depth similarity to prevent background/foreground silhouette halos.
  float2 p=uv*ModelSize-.5, f=frac(p); int2 a=int2(floor(p));
- return lerp(lerp(residual_texel(a,native),residual_texel(a+int2(1,0),native),f.x),
-             lerp(residual_texel(a+int2(0,1),native),residual_texel(a+1,native),f.x),f.y);
+ if(!bilateral || centerLogz>90) {
+   return lerp(lerp(residual_texel(a,native),residual_texel(a+int2(1,0),native),f.x),
+               lerp(residual_texel(a+int2(0,1),native),residual_texel(a+1,native),f.x),f.y);
+ }
+ float3 sum=0; float wSum=0;
+ [unroll] for(int y=0;y<2;++y) [unroll] for(int x=0;x<2;++x) {
+   int2 tap=a+int2(x,y);
+   float2 tapUV=(float2(tap)+.5)/ModelSize;
+   float tapLogz=guide_logz(unpack_uv(tapUV));
+   float w=(x?f.x:1-f.x)*(y?f.y:1-f.y);
+   w*=tapLogz<90?exp(-abs(tapLogz-centerLogz)*16.0):1.0;
+   sum+=residual_texel(tap,native)*w; wSum+=w;
+ }
+ return wSum>1e-5?sum/wSum:residual_texel(a,native);
 }
 float scene_luma(float2 uv) { return log2(1+max(dot(sample_clean(uv).rgb,float3(.2126,.7152,.0722)),0)); }
 float3 resolve_residual(float2 uv, uint2 id) {
  float2 p=pack_uv(uv+(Padding2?JitterUV:float2(0,0)));
  float3 native=sample_clean(uv).rgb;
- float3 center=residual(p,native), lo=center, hi=center, filtered=center;
- float weightSum=1;
- if(Padding2) { filtered=center*.5; weightSum=.5; }
- // Limit the edit's bandwidth before reconstruction; never blur native SR.
- [unroll] for(int k=0;k<4;k++) {
-   float2 offset=(k==0?float2(1,0):k==1?float2(-1,0):k==2?float2(0,1):float2(0,-1))/ModelSize;
-   float3 v=residual(p+offset,native);
-   // A rasterized reference edge changes coverage with jitter. Using it to
-   // gate these taps also changes the history clamp every frame, defeating
-   // temporal accumulation precisely at the edge. Filter bounded gains with
-   // a stable footprint; the native-energy denominator prevents HDR halos.
-   float w=Padding2?.125:0;
-   filtered+=v*w; weightSum+=w;
-   if(!Padding2 || w>.001) {lo=min(lo,v); hi=max(hi,v);}
- }
- filtered/=weightSum;
  float currentLuma=scene_luma(uv), contrast=0;
  [unroll] for(int e=0;e<4;e++) {
    float2 offset=(e==0?float2(1,0):e==1?float2(-1,0):e==2?float2(0,1):float2(0,-1))/ModelSize;
    contrast=max(contrast,abs(scene_luma(uv+offset)-currentLuma));
  }
- // Preserve temporally reconstructed native edges. Only the neural edit is
- // attenuated; native detail, highlights and AA remain unfiltered.
- // The stable residual footprint leaves native SR detail untouched.
  float2 guideUV=uv+JitterUV;
  uint2 dp=uint2(clamp(int2(floor(guideUV*GuideSize)),0,int2(GuideSize)-1));
  float z=DepthGuide.Load(int3(DepthOrigin+dp,0));
@@ -209,11 +209,51 @@ float3 resolve_residual(float2 uv, uint2 id) {
    }
    guideUV=(float2(dp)+.5)/GuideSize;
  }
- float logz=log2(max(DepthInverted?z:1-z,1e-20));
+ float logz=isfinite(z)?log2(max(DepthInverted?z:1-z,1e-20)):100;
  uint2 mp=uint2(clamp(int2(floor(guideUV*MotionSize)),0,int2(MotionSize)-1));
  float2 motion=MotionGuide.Load(int3(MotionOrigin+mp,0))*MotionNormalize;
  float2 prevUV=uv+motion;
- if(HistoryValid && isfinite(z) && all(isfinite(motion)) && all(prevUV>=0) && all(prevUV<=1)) {
+ // Edit Cache reprojection mode (Temporal == 2): reuse the motion-compensated
+ // residual from History without running the NR model on this frame.
+ if(Temporal==2) {
+   float3 reprojected=0;
+   if(HistoryValid && isfinite(z) && all(isfinite(motion)) && all(prevUV>=0) && all(prevUV<=1)) {
+     float2 hp=prevUV*OutputSize-.5, fraction=frac(hp);
+     int2 base=int2(floor(hp)); float3 sum=0; float weight=0;
+     [unroll] for(int y=0;y<2;y++) [unroll] for(int x=0;x<2;x++) {
+       int2 at=base+int2(x,y);
+       float4 h=History.Load(int3(clamp(at,0,int2(OutputSize)-1),0));
+       float previousLuma=HistoryLuma.Load(int3(clamp(at,0,int2(OutputSize)-1),0));
+       float w=(x?fraction.x:1-fraction.x)*(y?fraction.y:1-fraction.y);
+       w*=all(at>=0)&&all(at<int2(OutputSize))&&all(isfinite(h))&&abs(h.a-logz)<.06;
+       w*=isfinite(previousLuma)&&abs(previousLuma-currentLuma)<.1+contrast*.5;
+       if(w>0) { sum+=h.rgb*w; weight+=w; }
+     }
+     if(weight>.25) reprojected=(sum/weight)*saturate(weight*2.0);
+   }
+   reprojected=all(isfinite(reprojected))?clamp(reprojected,-60000,60000):0;
+   NextHistory[id]=float4(reprojected,logz);
+   NextLuma[id]=currentLuma;
+   return reprojected;
+ }
+ bool bilateral=any(ModelSize!=OutputSize);
+ float3 center=residual(p,native,logz,bilateral), lo=center, hi=center, filtered=center;
+ float weightSum=1;
+ if(Padding2) { filtered=center*.5; weightSum=.5; }
+ // Limit the edit's bandwidth before reconstruction; never blur native SR.
+ [unroll] for(int k=0;k<4;k++) {
+   float2 offset=(k==0?float2(1,0):k==1?float2(-1,0):k==2?float2(0,1):float2(0,-1))/ModelSize;
+   float3 v=residual(p+offset,native,logz,bilateral);
+   // A rasterized reference edge changes coverage with jitter. Using it to
+   // gate these taps also changes the history clamp every frame, defeating
+   // temporal accumulation precisely at the edge. Filter bounded gains with
+   // a stable footprint; the native-energy denominator prevents HDR halos.
+   float w=Padding2?.125:0;
+   filtered+=v*w; weightSum+=w;
+   if(!Padding2 || w>.001) {lo=min(lo,v); hi=max(hi,v);}
+ }
+ filtered/=weightSum;
+ if(HistoryValid && HistoryWeight>0 && isfinite(z) && all(isfinite(motion)) && all(prevUV>=0) && all(prevUV<=1)) {
    float2 hp=prevUV*OutputSize-.5, fraction=frac(hp);
    int2 base=int2(floor(hp)); float3 sum=0; float weight=0;
    [unroll] for(int y=0;y<2;y++) [unroll] for(int x=0;x<2;x++) {
@@ -227,18 +267,8 @@ float3 resolve_residual(float2 uv, uint2 id) {
      if(w>0) { sum+=h.rgb*w; weight+=w; }
    }
    if(weight>.5) {
-     // PreSR's neural edit can change coherently across a whole raster
-     // footprint. A zero-width spatial range would copy that change straight
-     // through, disabling history on stationary surfaces. Keep a bounded
-     // residual-domain margin; depth, motion and native-luminance rejection
-     // above still reject cuts, disocclusions and actual lighting changes.
      float3 margin=Padding2?max(float3(.1,.1,.1),(hi-lo)*.5):0;
      float3 previous=clamp(sum/weight,lo-margin,hi+margin);
-     // A stationary neural footprint can change coherently with raster
-     // jitter, especially after expanding the HDR proxy. Its current spatial
-     // range is not evidence that valid temporal history is stale. Trust the
-     // independently validated scene/depth history for same-sign edits at
-     // subpixel motion; moving surfaces retain the neighborhood clamp.
      float stationary=Padding2?1-saturate(length(motion*OutputSize)*2):0;
      float3 remembered=sum/weight;
      float3 sameSign=(lo*hi>0 && lo*remembered>0)?1:0;
@@ -250,7 +280,7 @@ float3 resolve_residual(float2 uv, uint2 id) {
  // Invalid guides cannot poison later history. Alpha stores log reverse-Z
  // to retain relative precision even at far distances in an FP16 history.
  filtered=all(isfinite(filtered))?clamp(filtered,-60000,60000):0;
- NextHistory[id]=float4(filtered,isfinite(z)?logz:100);
+ NextHistory[id]=float4(filtered,logz);
  NextLuma[id]=currentLuma;
  return filtered;
 }
@@ -258,26 +288,28 @@ float3 resolve_residual(float2 uv, uint2 id) {
  if(any(id.xy>=OutputSize)) return;
  float2 uv=(id.xy+.5)/OutputSize;
  float4 clean=Clean.Load(int3(OutputOrigin+id.xy,0));
- float2 modelUV=pack_uv(uv+(Padding2?JitterUV:float2(0,0)));
- float3 edited=sample_model(Aux2,modelUV), reference=sample_model(Aux1,modelUV);
- float3 delta=edited-reference;
- if(LinearHdr) {
-   // The runtime receives a bounded proxy. Compute the edit in the bounded
-   // linear domain (never inverting the highlight asymptote, which amplifies
-   // tiny neural perturbations into severe highlight crushing/clipping) and
-   // scale out-of-gamut negative channels by luminance gain to preserve hue.
-   float3 before=Padding2?reference:hdr_linear(reference);
-   float3 after=Padding2?edited:hdr_linear(edited);
-   float yBefore=dot(before,float3(.2126,.7152,.0722));
-   float yAfter=dot(after,float3(.2126,.7152,.0722));
-   float yRatio=yBefore>1e-4?clamp(yAfter/yBefore,.25,4):1;
-   float3 ratio=(before>1e-4 && clean.rgb>=0)?clamp(after/max(before,1e-4),.25,4):yRatio;
-   ratio=(abs(ratio-1)<.002 || abs(edited-reference)<1e-6)?1:ratio;
-   delta=clean.rgb*(ratio-1);
- }
+ float3 delta=0;
  if(Temporal) {
    float3 edit=resolve_residual(uv,id.xy);
    delta=LinearHdr?clean.rgb*edit:edit;
+ } else {
+   float2 modelUV=pack_uv(uv+(Padding2?JitterUV:float2(0,0)));
+   float3 edited=sample_model(Aux2,modelUV), reference=sample_model(Aux1,modelUV);
+   delta=edited-reference;
+   if(LinearHdr) {
+     // The runtime receives a bounded proxy. Compute the edit in the bounded
+     // linear domain (never inverting the highlight asymptote, which amplifies
+     // tiny neural perturbations into severe highlight crushing/clipping) and
+     // scale out-of-gamut negative channels by luminance gain to preserve hue.
+     float3 before=Padding2?reference:hdr_linear(reference);
+     float3 after=Padding2?edited:hdr_linear(edited);
+     float yBefore=dot(before,float3(.2126,.7152,.0722));
+     float yAfter=dot(after,float3(.2126,.7152,.0722));
+     float yRatio=yBefore>1e-4?clamp(yAfter/yBefore,.25,4):1;
+     float3 ratio=(before>1e-4 && clean.rgb>=0)?clamp(after/max(before,1e-4),.25,4):yRatio;
+     ratio=(abs(ratio-1)<.002 || abs(edited-reference)<1e-6)?1:ratio;
+     delta=clean.rgb*(ratio-1);
+   }
  }
  float luma=dot(delta,float3(.2126,.7152,.0722));
  float detail=Detail, colour=Colour;
@@ -493,6 +525,10 @@ std::uint64_t Images::StorageBytes() const {
     for(unsigned i=0;i<2;++i){add(s.history[i].Get(),8);add(s.luma[i].Get(),2);}
     return bytes;
 }
+bool Images::HasHistory() const {
+    const auto &s = *impl_;
+    return s.history_valid && s.history[0] && s.history[1];
+}
 void Images::Reset() {
     *impl_ = Impl{};
 }
@@ -523,21 +559,36 @@ bool Images::Composite(ID3D11Device *device, const SourceFrame &f, unsigned mw, 
                        const NeuralRenderingSettings *settings) {
     error.clear();
     auto &s = *impl_;
-    if (!input || !output || !s.initialize(device, error))
+    const bool use_temporal = f.temporal_residual || f.reproject_only;
+    if ((!f.reproject_only && (!input || !output)) || !s.initialize(device, error))
         return false;
+    if (f.reproject_only && (!s.history_valid || !s.history[0] || !s.history[1] || f.reset_residual)) {
+        error = "NR edit cache history is not ready for reprojection";
+        return false;
+    }
     Constants constants{};
-    if (!s.setup(f, mw, mh, constants, error, f.temporal_residual, settings)) {
-        s.history_valid=false;
+    if (!s.setup(f, mw, mh, constants, error, use_temporal, settings)) {
+        s.history_valid = false;
         return false;
     }
     D3D11_TEXTURE2D_DESC source{};
     f.color->GetDesc(&source);
     if (!s.composite || s.width != f.output_width || s.height != f.output_height ||
         s.format != source.Format) {
+        if (f.reproject_only) {
+            s.history_valid = false;
+            error = "NR edit cache output dimensions changed";
+            return false;
+        }
         s.composite.Reset();
         s.composite_view.Reset();
-        s.history={}; s.history_srv={}; s.history_uav={}; s.history_valid=false;
-        s.luma={}; s.luma_srv={}; s.luma_uav={};
+        s.history = {};
+        s.history_srv = {};
+        s.history_uav = {};
+        s.history_valid = false;
+        s.luma = {};
+        s.luma_srv = {};
+        s.luma_uav = {};
         D3D11_TEXTURE2D_DESC d{};
         d.Width = f.output_width;
         d.Height = f.output_height;
@@ -552,49 +603,75 @@ bool Images::Composite(ID3D11Device *device, const SourceFrame &f, unsigned mw, 
         s.height = f.output_height;
         s.format = source.Format;
     }
-    if (f.temporal_residual) {
+    if (use_temporal) {
         if (!s.history[0] || !s.history[1]) {
-            s.history_valid=false;
+            s.history_valid = false;
             D3D11_TEXTURE2D_DESC h{};
-            h.Width=f.output_width; h.Height=f.output_height;
-            h.ArraySize=h.MipLevels=h.SampleDesc.Count=1;
-            h.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
-            h.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
-            for (unsigned i=0;i<2;++i) {
-                if (!check(device->CreateTexture2D(&h,nullptr,s.history[i].ReleaseAndGetAddressOf()),"PreSR history",error) ||
-                    !check(device->CreateShaderResourceView(s.history[i].Get(),nullptr,s.history_srv[i].ReleaseAndGetAddressOf()),"PreSR history SRV",error) ||
-                    !check(device->CreateUnorderedAccessView(s.history[i].Get(),nullptr,s.history_uav[i].ReleaseAndGetAddressOf()),"PreSR history UAV",error)) {
-                    s.history={}; s.history_srv={}; s.history_uav={}; return false;
+            h.Width = f.output_width;
+            h.Height = f.output_height;
+            h.ArraySize = h.MipLevels = h.SampleDesc.Count = 1;
+            h.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            h.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+            for (unsigned i = 0; i < 2; ++i) {
+                if (!check(device->CreateTexture2D(&h, nullptr, s.history[i].ReleaseAndGetAddressOf()),
+                           "PreSR history", error) ||
+                    !check(device->CreateShaderResourceView(s.history[i].Get(), nullptr,
+                                                            s.history_srv[i].ReleaseAndGetAddressOf()),
+                           "PreSR history SRV", error) ||
+                    !check(device->CreateUnorderedAccessView(s.history[i].Get(), nullptr,
+                                                             s.history_uav[i].ReleaseAndGetAddressOf()),
+                           "PreSR history UAV", error)) {
+                    s.history = {};
+                    s.history_srv = {};
+                    s.history_uav = {};
+                    return false;
                 }
-                const float empty[4]{0,0,0,100};
-                s.context->ClearUnorderedAccessViewFloat(s.history_uav[i].Get(),empty);
-                auto l=h; l.Format=DXGI_FORMAT_R16_FLOAT;
-                if(!check(device->CreateTexture2D(&l,nullptr,s.luma[i].ReleaseAndGetAddressOf()),"NR luma history",error) ||
-                   !check(device->CreateShaderResourceView(s.luma[i].Get(),nullptr,s.luma_srv[i].ReleaseAndGetAddressOf()),"NR luma SRV",error) ||
-                   !check(device->CreateUnorderedAccessView(s.luma[i].Get(),nullptr,s.luma_uav[i].ReleaseAndGetAddressOf()),"NR luma UAV",error)) {
-                    s.history={}; s.history_srv={}; s.history_uav={}; s.luma={}; s.luma_srv={}; s.luma_uav={}; return false;
+                const float empty[4]{0, 0, 0, 100};
+                s.context->ClearUnorderedAccessViewFloat(s.history_uav[i].Get(), empty);
+                auto l = h;
+                l.Format = DXGI_FORMAT_R16_FLOAT;
+                if (!check(device->CreateTexture2D(&l, nullptr, s.luma[i].ReleaseAndGetAddressOf()),
+                           "NR luma history", error) ||
+                    !check(device->CreateShaderResourceView(s.luma[i].Get(), nullptr,
+                                                            s.luma_srv[i].ReleaseAndGetAddressOf()),
+                           "NR luma SRV", error) ||
+                    !check(device->CreateUnorderedAccessView(s.luma[i].Get(), nullptr,
+                                                             s.luma_uav[i].ReleaseAndGetAddressOf()),
+                           "NR luma UAV", error)) {
+                    s.history = {};
+                    s.history_srv = {};
+                    s.history_uav = {};
+                    s.luma = {};
+                    s.luma_srv = {};
+                    s.luma_uav = {};
+                    return false;
                 }
-                s.context->ClearUnorderedAccessViewFloat(s.luma_uav[i].Get(),empty);
+                s.context->ClearUnorderedAccessViewFloat(s.luma_uav[i].Get(), empty);
             }
         }
-        constants.temporal=1;
-        constants.history_weight=std::isfinite(f.history_weight)?std::clamp(f.history_weight,0.f,.95f):0;
-        constants.history_valid=s.history_valid && !f.reset_residual;
-        s.context->UpdateSubresource(s.constants.Get(),0,nullptr,&constants,0,0);
+        constants.temporal = f.reproject_only ? 2u : 1u;
+        constants.history_weight = std::isfinite(f.history_weight) ? std::clamp(f.history_weight, 0.f, .95f) : 0;
+        constants.history_valid = s.history_valid && !f.reset_residual;
+        s.context->UpdateSubresource(s.constants.Get(), 0, nullptr, &constants, 0, 0);
     } else {
-        s.history_valid=false; s.history={}; s.history_srv={}; s.history_uav={};
-        s.luma={}; s.luma_srv={}; s.luma_uav={};
+        s.history_valid = false;
+        s.history = {};
+        s.history_srv = {};
+        s.history_uav = {};
+        s.luma = {};
+        s.luma_srv = {};
+        s.luma_uav = {};
     }
     StateGuard guard(s.context.Get(), s.own.Get());
     ID3D11Buffer *buffers[]{s.constants.Get()};
     ID3D11ShaderResourceView *inputs[]{s.views[0].view.Get(), input, output,
-        f.temporal_residual?s.views[1].view.Get():nullptr,
-        f.temporal_residual?s.views[2].view.Get():nullptr,
-        f.temporal_residual?s.history_srv[s.history_index].Get():nullptr,
-        f.temporal_residual?s.luma_srv[s.history_index].Get():nullptr};
+                                       use_temporal ? s.views[1].view.Get() : nullptr,
+                                       use_temporal ? s.views[2].view.Get() : nullptr,
+                                       use_temporal ? s.history_srv[s.history_index].Get() : nullptr,
+                                       use_temporal ? s.luma_srv[s.history_index].Get() : nullptr};
     ID3D11UnorderedAccessView *outputs[]{s.composite_view.Get(),
-        f.temporal_residual?s.history_uav[1-s.history_index].Get():nullptr,
-        f.temporal_residual?s.luma_uav[1-s.history_index].Get():nullptr};
+                                         use_temporal ? s.history_uav[1 - s.history_index].Get() : nullptr,
+                                         use_temporal ? s.luma_uav[1 - s.history_index].Get() : nullptr};
     s.context->CSSetShader(s.compose.Get(), nullptr, 0);
     s.context->CSSetConstantBuffers(0, 1, buffers);
     s.context->CSSetShaderResources(0, 7, inputs);
@@ -606,7 +683,10 @@ bool Images::Composite(ID3D11Device *device, const SourceFrame &f, unsigned mw, 
     s.context->CSSetShaderResources(0, 7, no_inputs);
     const D3D11_BOX box{0, 0, 0, f.output_width, f.output_height, 1};
     s.context->CopySubresourceRegion(f.color, 0, f.output_x, f.output_y, 0, s.composite.Get(), 0, &box);
-    if(f.temporal_residual) { s.history_index=1-s.history_index; s.history_valid=true; }
+    if (use_temporal) {
+        s.history_index = 1 - s.history_index;
+        s.history_valid = true;
+    }
     return true;
 }
 } // namespace xivrender::nr
