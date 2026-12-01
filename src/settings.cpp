@@ -166,10 +166,13 @@ const std::vector<Field> &fields() {
             FIELD("hdr", "peak_nits", hdr.peak_nits),
             FIELD("hdr", "automatic_display", hdr.automatic_display),
             FIELD("hdr", "paper_white_nits", hdr.paper_white_nits),
+            FIELD("hdr", "ui_white_nits", hdr.ui_white_nits),
             FIELD("hdr", "black_nits", hdr.black_nits),
             FIELD("hdr", "saturation", hdr.saturation),
             FIELD("hdr", "vibrance", hdr.vibrance),
             FIELD("hdr", "contrast", hdr.contrast),
+            FIELD("hdr", "bloom_radius", hdr.bloom_radius),
+            FIELD("hdr", "vignette_strength", hdr.vignette_strength),
             FIELD("hdr", "renodx_grade", hdr.renodx_grade),
             FIELD("hdr", "preserve_reshade_highlights", hdr.preserve_reshade_highlights),
             FIELD("hdr", "screenshot_enabled", hdr.screenshot_enabled),
@@ -312,10 +315,17 @@ std::vector<std::string> normalize_settings(Settings &settings) {
         settings.hdr.paper_white_nits = std::min(defaults.hdr.paper_white_nits, settings.hdr.peak_nits);
         warnings.emplace_back("hdr.paper_white_nits: exceeds peak; restored within peak");
     }
+    range(settings.hdr.ui_white_nits, 40.0f, 1000.0f, defaults.hdr.ui_white_nits, "hdr.ui_white_nits");
+    if (settings.hdr.ui_white_nits > settings.hdr.peak_nits) {
+        settings.hdr.ui_white_nits = std::min(defaults.hdr.ui_white_nits, settings.hdr.peak_nits);
+        warnings.emplace_back("hdr.ui_white_nits: exceeds peak; restored within peak");
+    }
     range(settings.hdr.black_nits, 0.0f, 10.0f, defaults.hdr.black_nits, "hdr.black_nits");
     range(settings.hdr.saturation, 0.0f, 2.0f, defaults.hdr.saturation, "hdr.saturation");
     range(settings.hdr.vibrance, -1.0f, 1.0f, defaults.hdr.vibrance, "hdr.vibrance");
     range(settings.hdr.contrast, .1f, 2.0f, defaults.hdr.contrast, "hdr.contrast");
+    range(settings.hdr.bloom_radius, 0.0f, 1.0f, defaults.hdr.bloom_radius, "hdr.bloom_radius");
+    range(settings.hdr.vignette_strength, 0.0f, 1.0f, defaults.hdr.vignette_strength, "hdr.vignette_strength");
     enumeration(settings.hdr.screenshot_profile, 1, defaults.hdr.screenshot_profile,
                 "hdr.screenshot_profile");
     range(settings.hdr.screenshot_key, 1u, 255u, defaults.hdr.screenshot_key, "hdr.screenshot_key");

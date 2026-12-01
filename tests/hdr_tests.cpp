@@ -551,6 +551,14 @@ int main() {
         // Live controls must affect actual GPU output without startup/recreation.
         const float original_gray = a[0];
         cfg.hdr.paper_white_nits = 300;
+        cfg.hdr.ui_white_nits = 120;
+        hdr::configure(cfg);
+        assert(hdr::present(c.Get(), sdr.Get(), rtv.Get(), 8, 8, false));
+        answer = read(d.Get(), c.Get(), target.Get(), 16);
+        std::memcpy(a.data(), answer.data(), 16);
+        // Opaque UI must follow independent UI brightness (120 nits), not scene Paper white (300 nits).
+        assert(std::abs(a[0] / original_gray - 120.f / 203.f) < .002f);
+        cfg.hdr.ui_white_nits = 300;
         hdr::configure(cfg);
         assert(hdr::present(c.Get(), sdr.Get(), rtv.Get(), 8, 8, false));
         answer = read(d.Get(), c.Get(), target.Get(), 16);
@@ -565,6 +573,7 @@ int main() {
         std::memcpy(a.data(), answer.data(), 16);
         assert(std::abs(a[0] - a[1]) < 1e-5f && std::abs(a[1] - a[2]) < 1e-5f);
         cfg.hdr.paper_white_nits = 203;
+        cfg.hdr.ui_white_nits = 203;
         cfg.hdr.saturation = 1;
         hdr::configure(cfg);
         // Unmasked opaque dark HUD panel without ReShade effects must not bleed

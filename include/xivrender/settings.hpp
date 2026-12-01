@@ -114,10 +114,13 @@ struct HdrSettings {
     HdrOutput output = HdrOutput::Pq10;
     float peak_nits = 1000.0f;
     float paper_white_nits = 203.0f;
+    float ui_white_nits = 203.0f;
     float black_nits = 0.0f;
     float saturation = 1.0f;
     float vibrance = 0.0f;
     float contrast = 1.0f;
+    float bloom_radius = 1.0f;
+    float vignette_strength = 1.0f;
     bool renodx_grade = true;
     bool preserve_reshade_highlights = true;
     bool screenshot_enabled = true;

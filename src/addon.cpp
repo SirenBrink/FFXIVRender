@@ -141,11 +141,15 @@ void on_pipeline(reshade::api::device *device, reshade::api::pipeline_layout, ui
                  const reshade::api::pipeline_subobject *objects, reshade::api::pipeline pipeline) {
     if (!app().native_allowed || device->get_api() != reshade::api::device_api::d3d11)
         return;
-    for (unsigned i = 0; i < count; ++i)
+    for (unsigned i = 0; i < count; ++i) {
         if (objects[i].type == reshade::api::pipeline_subobject_type::pixel_shader && objects[i].count) {
             const auto &shader = *static_cast<const reshade::api::shader_desc *>(objects[i].data);
             hdr::tag(reinterpret_cast<ID3D11PixelShader *>(pipeline.handle), shader.code, shader.code_size);
+        } else if (objects[i].type == reshade::api::pipeline_subobject_type::vertex_shader && objects[i].count) {
+            const auto &shader = *static_cast<const reshade::api::shader_desc *>(objects[i].data);
+            hdr::tag_vertex(reinterpret_cast<ID3D11VertexShader *>(pipeline.handle), shader.code, shader.code_size);
         }
+    }
 }
 void on_command_list(reshade::api::command_list *list) {
     if (app().stopping || !app().native_allowed ||

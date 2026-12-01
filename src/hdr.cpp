@@ -20,6 +20,8 @@ std::atomic<bool> enabled{false};
 std::atomic<bool> fg_ui{false};
 std::atomic<bool> presented_scene{false};
 std::atomic<bool> retry_requested{false};
+std::atomic<float> vignette_strength_live{1.0f};
+std::atomic<float> bloom_radius_live{1.0f};
 std::mutex options_mutex;
 HdrSettings requested;
 FrameGeneration requested_provider = FrameGeneration::Off;
@@ -35,6 +37,7 @@ HdrSettings resolve_display(HdrSettings hdr, FrameGeneration provider) {
         ? HdrOutput::ScRgb16Float : HdrOutput::Pq10;
     if (display.hdr && valid_peak()) hdr.peak_nits = display.peak;
     hdr.paper_white_nits = std::min(hdr.paper_white_nits, hdr.peak_nits);
+    hdr.ui_white_nits = std::min(hdr.ui_white_nits, hdr.peak_nits);
     return hdr;
 }
 std::string message = "HDR is disabled";
@@ -138,6 +141,171 @@ Functions &originals(ID3D11DeviceContext *c) {
 bool tracked(ID3D11DeviceContext *c, const ComPtr<Recording> &record) {
     return c == hooked.Get() || bool(record);
 }
+// Adapted from RenoDX FFXIV (MIT, Ersh/Pumbo/ShortFuse): optional live vignette
+// strength (PS 0xCDC56365) and bloom blur radius (VS 0xFE5B6B3E / 0x9B242D09).
+inline constexpr GUID post_effect_tag = {
+    0xa53c48e1, 0x9b72, 0x4d1e, {0x82, 0x41, 0x6f, 0x19, 0x3b, 0x5c, 0x77, 0x04}};
+constexpr char vignette_ps_hlsl[] = R"(
+cbuffer cVignettingParam : register(b0) { float4 cVignettingParam[2] : packoffset(c0); }
+cbuffer cb13 : register(b13) { float4 PostParams : packoffset(c0); }
+void main(float4 v0 : SV_POSITION0, float2 v1 : TEXCOORD0, out float4 o0 : SV_TARGET0) {
+  float2 p = cVignettingParam[0].xy * v1.xy;
+  float r = (dot(p, p) - cVignettingParam[0].z) * PostParams.x;
+  o0.w = saturate(cVignettingParam[0].w * r);
+  o0.xyz = cVignettingParam[1].xyz;
+})";
+constexpr char bloom1_vs_hlsl[] = R"(
+cbuffer cParam : register(b0) { float4 cParam[3] : packoffset(c0); }
+cbuffer cSamplingOffset : register(b1) { float4 cSamplingOffset[8] : packoffset(c0); }
+cbuffer cb13 : register(b13) { float4 PostParams : packoffset(c0); }
+void main(float4 v0 : POSITION0, out float4 o0 : SV_POSITION0, out float4 o1 : TEXCOORD0,
+          out float4 o2 : TEXCOORD1, out float4 o3 : TEXCOORD2, out float4 o4 : TEXCOORD3,
+          out float4 o5 : TEXCOORD4) {
+  float radiusMult = PostParams.y;
+  float2 pos = v0.xy * cParam[0].xy + cParam[0].zw;
+  o0 = float4(pos * float2(2, -2) + float2(-1, 1), cParam[2].x, 1);
+  o1 = float4((cSamplingOffset[4].xy * radiusMult + v0.zw) * cParam[1].xy + cParam[1].zw, 0, 0);
+  o2 = (cSamplingOffset[0].xyzw * radiusMult + v0.zwzw) * cParam[1].xyxy + cParam[1].zwzw;
+  o3 = (cSamplingOffset[1].xyzw * radiusMult + v0.zwzw) * cParam[1].xyxy + cParam[1].zwzw;
+  o4 = (cSamplingOffset[2].xyzw * radiusMult + v0.zwzw) * cParam[1].xyxy + cParam[1].zwzw;
+  o5 = (cSamplingOffset[3].xyzw * radiusMult + v0.zwzw) * cParam[1].xyxy + cParam[1].zwzw;
+})";
+constexpr char bloom2_vs_hlsl[] = R"(
+cbuffer cParam : register(b0) { float4 cParam[3] : packoffset(c0); }
+cbuffer cSamplingOffset : register(b1) { float4 cSamplingOffset[8] : packoffset(c0); }
+cbuffer cb13 : register(b13) { float4 PostParams : packoffset(c0); }
+void main(float4 v0 : POSITION0, out float4 o0 : SV_POSITION0, out float4 o1 : TEXCOORD0,
+          out float4 o2 : TEXCOORD1, out float4 o3 : TEXCOORD2, out float4 o4 : TEXCOORD3) {
+  float radiusMult = PostParams.y;
+  float2 pos = v0.xy * cParam[0].xy + cParam[0].zw;
+  o0 = float4(pos * float2(2, -2) + float2(-1, 1), cParam[2].x, 1);
+  o1 = float4((cSamplingOffset[3].xy * radiusMult + v0.zw) * cParam[1].xy + cParam[1].zw, 0, 0);
+  o2 = (cSamplingOffset[0].xyzw * radiusMult + v0.zwzw) * cParam[1].xyxy + cParam[1].zwzw;
+  o3 = (cSamplingOffset[1].xyzw * radiusMult + v0.zwzw) * cParam[1].xyxy + cParam[1].zwzw;
+  o4 = (cSamplingOffset[2].xyzw * radiusMult + v0.zwzw) * cParam[1].xyxy + cParam[1].zwzw;
+})";
+struct PostEffects {
+    std::mutex mutex;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11PixelShader> vignette_ps;
+    ComPtr<ID3D11VertexShader> bloom1_vs, bloom2_vs;
+    ComPtr<ID3D11Buffer> cbuf;
+    bool initialized = false, failed = false;
+    bool ensure(ID3D11Device *d) {
+        if (initialized && device.Get() == d)
+            return !failed;
+        device = d;
+        vignette_ps.Reset();
+        bloom1_vs.Reset();
+        bloom2_vs.Reset();
+        cbuf.Reset();
+        initialized = true;
+        failed = true;
+        auto compile = [](const char *src, size_t len, const char *profile, ComPtr<ID3DBlob> &out) {
+            return SUCCEEDED(D3DCompile(src, len, nullptr, nullptr, nullptr, "main", profile, 0, 0, &out, nullptr));
+        };
+        ComPtr<ID3DBlob> ps_blob, vs1_blob, vs2_blob;
+        if (!compile(vignette_ps_hlsl, sizeof(vignette_ps_hlsl), "ps_5_0", ps_blob) ||
+            !compile(bloom1_vs_hlsl, sizeof(bloom1_vs_hlsl), "vs_5_0", vs1_blob) ||
+            !compile(bloom2_vs_hlsl, sizeof(bloom2_vs_hlsl), "vs_5_0", vs2_blob))
+            return false;
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = 16;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(d->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &vignette_ps)) ||
+            FAILED(d->CreateVertexShader(vs1_blob->GetBufferPointer(), vs1_blob->GetBufferSize(), nullptr, &bloom1_vs)) ||
+            FAILED(d->CreateVertexShader(vs2_blob->GetBufferPointer(), vs2_blob->GetBufferSize(), nullptr, &bloom2_vs)) ||
+            FAILED(d->CreateBuffer(&bd, nullptr, &cbuf)))
+            return false;
+        failed = false;
+        return true;
+    }
+    void reset() {
+        std::lock_guard lock(mutex);
+        device.Reset();
+        vignette_ps.Reset();
+        bloom1_vs.Reset();
+        bloom2_vs.Reset();
+        cbuf.Reset();
+        initialized = failed = false;
+    }
+};
+PostEffects &post_effects() {
+    static auto *value = new PostEffects;
+    return *value;
+}
+template <class F> void draw_with_post_effects(ID3D11DeviceContext *c, F &&original) {
+    const float vig = vignette_strength_live.load(std::memory_order_relaxed);
+    const float bloom = bloom_radius_live.load(std::memory_order_relaxed);
+    if (vig >= 0.999f && bloom >= 0.999f) {
+        original();
+        return;
+    }
+    UINT vig_tag = 0, bloom_tag = 0, sz = sizeof(UINT);
+    ComPtr<ID3D11PixelShader> orig_ps;
+    ComPtr<ID3D11VertexShader> orig_vs;
+    if (vig < 0.999f) {
+        c->PSGetShader(&orig_ps, nullptr, nullptr);
+        if (orig_ps)
+            orig_ps->GetPrivateData(post_effect_tag, &sz, &vig_tag);
+    }
+    if (bloom < 0.999f) {
+        sz = sizeof(UINT);
+        c->VSGetShader(&orig_vs, nullptr, nullptr);
+        if (orig_vs)
+            orig_vs->GetPrivateData(post_effect_tag, &sz, &bloom_tag);
+    }
+    if (!vig_tag && !bloom_tag) {
+        original();
+        return;
+    }
+    ComPtr<ID3D11Device> dev;
+    c->GetDevice(&dev);
+    auto &pe = post_effects();
+    ComPtr<ID3D11PixelShader> rep_ps;
+    ComPtr<ID3D11VertexShader> rep_vs;
+    ComPtr<ID3D11Buffer> cb;
+    {
+        std::lock_guard lock(pe.mutex);
+        if (!dev || !pe.ensure(dev.Get())) {
+            original();
+            return;
+        }
+        if (vig_tag == 1)
+            rep_ps = pe.vignette_ps;
+        if (bloom_tag == 1)
+            rep_vs = pe.bloom1_vs;
+        else if (bloom_tag == 2)
+            rep_vs = pe.bloom2_vs;
+        cb = pe.cbuf;
+    }
+    const float params[4]{vig, bloom, 0.0f, 0.0f};
+    c->UpdateSubresource(cb.Get(), 0, nullptr, params, 0, 0);
+    ID3D11Buffer *buf = cb.Get();
+    ComPtr<ID3D11Buffer> prev_ps_cb, prev_vs_cb;
+    if (rep_ps) {
+        c->PSGetConstantBuffers(13, 1, &prev_ps_cb);
+        c->PSSetConstantBuffers(13, 1, &buf);
+        c->PSSetShader(rep_ps.Get(), nullptr, 0);
+    }
+    if (rep_vs) {
+        c->VSGetConstantBuffers(13, 1, &prev_vs_cb);
+        c->VSSetConstantBuffers(13, 1, &buf);
+        c->VSSetShader(rep_vs.Get(), nullptr, 0);
+    }
+    original();
+    if (rep_ps) {
+        ID3D11Buffer *restore = prev_ps_cb.Get();
+        c->PSSetShader(orig_ps.Get(), nullptr, 0);
+        c->PSSetConstantBuffers(13, 1, &restore);
+    }
+    if (rep_vs) {
+        ID3D11Buffer *restore = prev_vs_cb.Get();
+        c->VSSetShader(orig_vs.Get(), nullptr, 0);
+        c->VSSetConstantBuffers(13, 1, &restore);
+    }
+}
 template <class F> void route(ID3D11DeviceContext *c, F &&original) {
     Call call;
     if (inside) {
@@ -151,9 +319,10 @@ template <class F> void route(ID3D11DeviceContext *c, F &&original) {
         return;
     }
     Entry guard;
-    if (!active() && !fg_ui.load(std::memory_order_relaxed)) { preview::draw(c, original); return; }
-    ui::DrawWithPreview(c,original,record ? &record->graph.masks : nullptr);
-    if (active()) scene::AfterDraw(c, original, record ? &record->graph : nullptr);
+    auto wrapped = [&] { draw_with_post_effects(c, original); };
+    if (!active() && !fg_ui.load(std::memory_order_relaxed)) { preview::draw(c, wrapped); return; }
+    ui::DrawWithPreview(c, wrapped, record ? &record->graph.masks : nullptr);
+    if (active()) scene::AfterDraw(c, wrapped, record ? &record->graph : nullptr);
 }
 void STDMETHODCALLTYPE on_draw(ID3D11DeviceContext *c, UINT a, UINT b) {
     route(c, [&] { originals(c).draw(c, a, b); });
@@ -260,7 +429,7 @@ void STDMETHODCALLTYPE on_execute(ID3D11DeviceContext *c, ID3D11CommandList *com
     if (active()) scene::Publish(data->graph);
 }
 constexpr char hdr_source[] = XIVRENDER_HDR_COMPOSITION_HLSL XIVRENDER_HDR_OUTPUT_HLSL R"(
-cbuffer Settings:register(b0){ uint Width;uint Height;uint Mode;uint HasScene;uint2 Origin;uint HasMask;uint HasEffects;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint Pq;uint Grade; };
+cbuffer Settings:register(b0){ uint Width;uint Height;uint Mode;uint HasScene;uint2 Origin;uint HasMask;uint HasEffects;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint Pq;uint Grade;float UiPaper;uint3 Pad; };
 Texture2D<float4> Source:register(t0);Texture2D<float4> Scene:register(t1);Texture2D<float4> Reference:register(t2);Texture2D<float4> Mask:register(t3);Texture2D<float4> Effects:register(t4);
 RWTexture2D<float4> Target:register(u0);
 float3 Decode(float3 v){return sign(v)*pow(abs(v),2.2);}
@@ -279,15 +448,17 @@ float4 Pixel(float4 position:SV_Position):SV_Target{
  uint2 p=uint2(position.xy);float3 s=Source.Load(int3(p,0)).rgb;
  float3 rgb=Decode(saturate(s))*Paper;
  if(HasScene){float3 h=Scene.Load(int3(p,0)).rgb,r=Decode(saturate(Reference.Load(int3(p,0)).rgb));float trans=HasMask?saturate(Mask.Load(int3(p,0)).r):1;uint useEffects=HasEffects&1u;uint uiGuard=(HasEffects>>1)&3u;float3 before=(useEffects || uiGuard==2)?Decode(saturate(Effects.Load(int3(p,0)).rgb)):0;
- rgb=hdr_compose(rgb/Paper,h,r,trans,before,useEffects,Paper,Peak,Grade,uiGuard);}
+ rgb=hdr_compose(rgb/Paper,h,r,trans,before,useEffects,Paper,Peak,Grade,uiGuard,UiPaper);}
  return float4(hdr_output(rgb,Paper,Peak,Contrast,Saturation,Vibrance,Black,Pq),1);
 })";
 struct Constants {
     unsigned w, h, mode, has_scene, origin[2], has_mask, has_effects;
     float paper, peak, contrast, saturation, vibrance, black;
     unsigned pq, grade;
+    float ui_paper;
+    unsigned pad[3];
 };
-static_assert(sizeof(Constants) == 64);
+static_assert(sizeof(Constants) == 80);
 struct Image {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11ShaderResourceView> srv;
@@ -418,6 +589,7 @@ Constants constants(unsigned w, unsigned h) {
     c.h = h;
     c.grade = cfg.renodx_grade;
     c.paper = cfg.paper_white_nits;
+    c.ui_paper = cfg.ui_white_nits;
     c.peak = cfg.peak_nits;
     c.contrast = cfg.contrast;
     c.saturation = cfg.saturation;
@@ -445,6 +617,8 @@ void configure(const Settings &s, bool startup) {
     std::lock_guard lock(options_mutex);
     requested = s.hdr;
     requested_provider = s.fg.enabled ? s.fg.backend : FrameGeneration::Off;
+    vignette_strength_live.store(std::clamp(s.hdr.vignette_strength, 0.0f, 1.0f), std::memory_order_relaxed);
+    bloom_radius_live.store(std::clamp(s.hdr.bloom_radius, 0.0f, 1.0f), std::memory_order_relaxed);
     if (startup) {
         display = {};
         enabled = s.hdr.enabled;
@@ -548,8 +722,28 @@ void tag(ID3D11PixelShader *ps, const void *data, size_t size) {
         for (int i = 0; i < 8; ++i)
             crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
     }
-    scene::Tag(ps, ~crc);
-    preview::tag(ps,~crc);
+    const unsigned hash = ~crc;
+    scene::Tag(ps, hash);
+    preview::tag(ps, hash);
+    if (hash == 0xcdc56365u) {
+        UINT value = 1;
+        ps->SetPrivateData(post_effect_tag, sizeof(value), &value);
+    }
+}
+void tag_vertex(ID3D11VertexShader *vs, const void *data, size_t size) {
+    if (!vs || !data)
+        return;
+    unsigned crc = ~0u;
+    auto *b = static_cast<const unsigned char *>(data);
+    while (size--) {
+        crc ^= *b++;
+        for (int i = 0; i < 8; ++i)
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    const unsigned hash = ~crc;
+    UINT value = hash == 0xfe5b6b3eu ? 1u : hash == 0x9b242d09u ? 2u : 0u;
+    if (value)
+        vs->SetPrivateData(post_effect_tag, sizeof(value), &value);
 }
 bool attach(ID3D11DeviceContext *c, std::string &error) {
     auto native = d3d11_identity::unwrap_context(c);
@@ -857,6 +1051,7 @@ void shutdown() {
     hook_device.Reset();
     scene::Reset();
     ui::Reset();
+    post_effects().reset();
     auto &s = core();
     std::lock_guard lock(s.mutex);
     s.input = {};

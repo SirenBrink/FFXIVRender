@@ -124,6 +124,9 @@ void check_settings(const std::filesystem::path &folder) {
     changed.hdr.automatic_display = true;
     changed.fg.max_output_fps=138.0f;changed.fg.vrr_presentation=true;
     changed.hdr.paper_white_nits = 220;
+    changed.hdr.ui_white_nits = 120;
+    changed.hdr.bloom_radius = 0.35f;
+    changed.hdr.vignette_strength = 0.25f;
     changed.hdr.black_nits = .005f;
     changed.hdr.saturation = 1.13f;
     changed.hdr.vibrance = .28f;

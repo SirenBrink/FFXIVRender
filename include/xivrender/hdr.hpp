@@ -40,6 +40,7 @@ void retry();
 bool consume_retry_request();
 bool attach(ID3D11DeviceContext *, std::string &error);
 void tag(ID3D11PixelShader *, const void *, size_t);
+void tag_vertex(ID3D11VertexShader *, const void *, size_t);
 void track_fg_ui(bool enabled);
 void begin_effects(ID3D11Texture2D *, bool before_ui = false);
 void finish_frame();

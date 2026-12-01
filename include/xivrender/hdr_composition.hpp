@@ -83,7 +83,7 @@
     "               dot(wide,float3(-.124550,1.132900,-.008349))," \
     "               dot(wide,float3(-.018151,-.100579,1.118730)));}" \
     "float3 hdr_compose(float3 displayed,float3 scene,float3 reference,float trans,float3 before,uint " \
-    "effects,float paper,float peak,uint grade=0,uint ui_guard=0){" \
+    "effects,float paper,float peak,uint grade=0,uint ui_guard=0,float ui_paper=0){" \
     " float3 original=scene;if(grade)scene=hdr_reference_grade(scene);scene=hdr_dice(scene*paper,peak,grade);if(grade)scene=hdr_reference_finish(scene/paper,original)*paper;" \
     /* The UI mask is R8 UNORM. One remaining code value is below meaningful */                             \
     /* UI coverage precision, but HDR plus effect gain can amplify it visibly. */                            \
@@ -106,7 +106,8 @@
     "float3 gain=1;if(effects){float y=dot(before,float3(.2126,.7152,.0722));"                               \
     "float fallback=y>1e-5?clamp(dot(displayed,float3(.2126,.7152,.0722))/y,0,8):1;"                        \
     "gain=before>1e-5?clamp(displayed/max(before,1e-5),0,8):fallback;}"                                    \
-    "return displayed*paper+trans*(scene-reference*paper)*gain;}"
+    "float ui_nits=ui_paper>0?ui_paper:paper;"                                                               \
+    "return displayed*lerp(ui_nits,paper,trans)+trans*(scene-reference*paper)*gain;}"
 
 // Shared by final presentation and FG inputs. Linear Rec.709 is an extended
 // working space: negative channels are valid wide-gamut colours, not black.

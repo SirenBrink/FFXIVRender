@@ -1067,7 +1067,17 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                         tooltip("Sets the output range for scene highlights above paper white. Use Paper white for "
                                 "HUD brightness.");
                     if (&v == &settings.hdr.paper_white_nits)
-                        tooltip("Sets diffuse white and HUD brightness. Default is 203 nits.");
+                        tooltip("Sets 3D scene diffuse white brightness. Default is 203 nits. Leave room above it for "
+                                "bright scene highlights.");
+                    if (&v == &settings.hdr.ui_white_nits)
+                        tooltip("Sets UI and HUD brightness independently of scene Paper white. Set lower than Paper "
+                                "white for comfortable HUD brightness without dimming the 3D world.");
+                    if (&v == &settings.hdr.bloom_radius)
+                        tooltip("Controls FFXIV's bloom blur radius (RenoDX BloomPass1/2). 0 eliminates bloom blur; "
+                                "1 keeps vanilla bloom. Applies live in HDR and SDR.");
+                    if (&v == &settings.hdr.vignette_strength)
+                        tooltip("Controls FFXIV's screen-edge vignette strength (RenoDX Vignette). 0 disables "
+                                "vignette; 1 keeps vanilla strength. Applies live in HDR and SDR.");
                     ImGui::SameLine();
                     if (ImGui::SmallButton("Reset")) {
                         v = fallback;
@@ -1078,13 +1088,20 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                 };
                 if (!settings.hdr.automatic_display)
                     changed |= slider("Peak brightness", settings.hdr.peak_nits,
-                                      std::max(203.f, settings.hdr.paper_white_nits), 4000, 1000, "%.0f nits");
+                                      std::max(203.f, std::max(settings.hdr.paper_white_nits, settings.hdr.ui_white_nits)),
+                                      4000, 1000, "%.0f nits");
                 changed |= slider("Paper white", settings.hdr.paper_white_nits, 48,
+                                  std::min(1000.f, settings.hdr.peak_nits), 203, "%.0f nits");
+                changed |= slider("UI brightness", settings.hdr.ui_white_nits, 48,
                                   std::min(1000.f, settings.hdr.peak_nits), 203, "%.0f nits");
                 changed |= slider("Black level", settings.hdr.black_nits, 0, 1, 0, "%.3f nits");
                 changed |= slider("HDR saturation", settings.hdr.saturation, 0, 2, 1, "%.2f");
                 changed |= slider("HDR vibrance", settings.hdr.vibrance, -1, 1, 0, "%.2f");
                 changed |= slider("HDR contrast", settings.hdr.contrast, .5f, 1.5f, 1, "%.2f");
+
+                ImGui::Separator();
+                changed |= slider("Bloom blur radius", settings.hdr.bloom_radius, 0.0f, 1.0f, 1.0f, "%.2f");
+                changed |= slider("Vignette strength", settings.hdr.vignette_strength, 0.0f, 1.0f, 1.0f, "%.2f");
 
                 ImGui::Separator();
                 changed |= ImGui::Checkbox("RenoDX FFXIV scene grade", &settings.hdr.renodx_grade);
