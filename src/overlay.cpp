@@ -537,7 +537,14 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                 nr_pill = "Paused";
                 nr_col = Palette::StatusWarn;
             } else if (nr_status.active) {
-                nr_pill = std::to_string(nr_status.passes) + (nr_status.passes == 1 ? " pass" : " passes");
+                if (nr_status.gpu_timing_valid) {
+                    char buf[48]{};
+                    std::snprintf(buf, sizeof(buf), "%u %s (+%.1f ms)", nr_status.passes,
+                                  nr_status.passes == 1 ? "pass" : "passes", nr_status.effective_ms);
+                    nr_pill = buf;
+                } else {
+                    nr_pill = std::to_string(nr_status.passes) + (nr_status.passes == 1 ? " pass" : " passes");
+                }
                 nr_col = Palette::StatusOk;
             } else {
                 nr_pill = "Loading";
@@ -888,11 +895,24 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                 changed |= nr_shortcut(settings);
                 changed |= ImGui::Checkbox("PreSR: generate NR before DLSS, apply after",
                                            &settings.nr.generate_before_sr_apply_after);
-                tooltip("Processes a private copy at the native input resolution. Transfers the current-frame NR edit "
-                        "onto clean DLSS detail with matched jitter, preserving HDR and alpha.");
+                tooltip("Runs NR asynchronously on D3D12 at input resolution while D3D11 runs DLSS Super Resolution, "
+                        "overlapping GPU latency and transferring the matched edit with depth-aware upsampling.");
+                const char *cadence_labels[]{"Off (every frame)", "2X Edit Cache (every 2nd frame)",
+                                             "3X Edit Cache (every 3rd frame)", "4X Edit Cache (every 4th frame)"};
+                int cadence_idx = std::clamp(int(settings.nr.edit_cadence) - 1, 0, 3);
+                if (ImGui::Combo("Temporal Edit Cache", &cadence_idx, cadence_labels, IM_ARRAYSIZE(cadence_labels))) {
+                    settings.nr.edit_cadence = unsigned(cadence_idx + 1);
+                    changed = true;
+                }
+                tooltip("Skips heavy neural model evaluation on intermediate frames and reprojects the cached NR edit "
+                        "using native motion vectors with depth/luminance disocclusion rejection. Cuts NR GPU cost by "
+                        "50-75%.");
+                changed |= ImGui::Checkbox("Post-SR temporal residual filter", &settings.nr.post_sr_temporal_filter);
+                tooltip("Off (recommended) applies Post-SR NR directly without double-accumulating over the model's "
+                        "own temporal history. Enable to blend Post-SR edits with Temporal residual history.");
                 changed |= nr_slider("Temporal residual history", settings.nr.residual_history, 0, .95f);
-                tooltip("Stabilizes only the neural edit using motion, depth and clean-scene history. Zero disables "
-                        "accumulation; higher values trade responsiveness for stability.");
+                tooltip("Stabilizes PreSR residual edits (and Post-SR when the filter above is enabled) using motion, "
+                        "depth and clean-scene history.");
 
                 const char *nr_versions[]{"310.9.16 (compatibility)", "310.8 (compatibility)"};
                 int nr_version = settings.nr.runtime_id == "310.8-compat" ? 1 : 0;
@@ -917,6 +937,30 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                     ImGui::TextDisabled("Loaded: %s  |  Model: %u x %u  |  Passes: %u",
                                         nr_status.active_runtime.c_str(), nr_status.width, nr_status.height,
                                         nr_status.passes);
+                if (nr_status.gpu_timing_valid) {
+                    const ImVec4 lat_col = nr_status.effective_ms <= 3.0f ? Palette::StatusOk
+                                         : nr_status.effective_ms <= 7.0f ? Palette::StatusWarn
+                                                                          : Palette::StatusErr;
+                    if (settings.nr.edit_cadence > 1) {
+                        ImGui::TextColored(lat_col,
+                                           "Added NR render latency: +%.2f ms/frame avg (model: %.2f ms GPU, Edit "
+                                           "Cache %ux, CPU: %.2f ms)",
+                                           nr_status.effective_ms, nr_status.gpu_ms, settings.nr.edit_cadence,
+                                           nr_status.cpu_ms);
+                    } else {
+                        ImGui::TextColored(lat_col, "Added NR render latency: +%.2f ms GPU (CPU: %.2f ms)",
+                                           nr_status.gpu_ms, nr_status.cpu_ms);
+                    }
+                    tooltip("Measured on the private D3D12 NR queue via GPU timestamp queries (zero-stall readback). "
+                            "Reflects live pass count, model resolution, foveation, and Temporal Edit Cache.");
+                } else if (nr_status.active) {
+                    ImGui::TextDisabled("Added NR render latency: measuring GPU time... (CPU: %.2f ms)",
+                                        nr_status.cpu_ms);
+                }
+                if (nr_status.cached_frames || settings.nr.edit_cadence > 1)
+                    ImGui::TextDisabled("Edit Cache: %llu reprojected frames (%llu full NR evals)",
+                                        static_cast<unsigned long long>(nr_status.cached_frames),
+                                        static_cast<unsigned long long>(nr_status.evaluations));
                 if (nr_status.presr_storage_bytes)
                     ImGui::TextDisabled("PreSR private images: %.1f MiB",
                                         double(nr_status.presr_storage_bytes) / (1024 * 1024));
@@ -1207,6 +1251,12 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +
                 "\nPreview: " + preview::status();
+            if (nr_status.gpu_timing_valid) {
+                char buf[96]{};
+                std::snprintf(buf, sizeof(buf), "\nNR render latency: +%.2f ms/frame avg (model %.2f ms GPU, %.2f ms CPU)",
+                              nr_status.effective_ms, nr_status.gpu_ms, nr_status.cpu_ms);
+                details += buf;
+            }
             if (fg_issue)
                 details += std::string("\nFG diagnosis: [") + failure_category_name(fg_state.failure_category) +
                            "] " + fg_state.last_error;

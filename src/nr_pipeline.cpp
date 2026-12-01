@@ -101,6 +101,109 @@ struct Pipeline::Impl {
     unsigned retry_delay = 1;
     BoundedRetry transient_retry;
     bool memory_retry = false;
+    struct InFlight {
+        interop::Frame *frame = nullptr;
+        FrameInput input;
+        SourceFrame source;
+        Key target;
+        NeuralRenderingSettings cfg;
+        bool reset = false;
+    };
+    InFlight inflight;
+    unsigned cadence_remaining = 0;
+    ComPtr<ID3D12QueryHeap> timestamp_heap;
+    ComPtr<ID3D12Resource> timestamp_readback;
+    std::uint64_t timestamp_freq = 0;
+    std::array<bool, 3> slot_timed{};
+    float pending_cpu_ms = 0.0f;
+
+    static float qpc_elapsed_ms(LARGE_INTEGER start) {
+        LARGE_INTEGER now{}, freq{};
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&freq);
+        if (freq.QuadPart <= 0 || now.QuadPart < start.QuadPart)
+            return 0.0f;
+        return static_cast<float>(double(now.QuadPart - start.QuadPart) * 1000.0 / double(freq.QuadPart));
+    }
+    void init_timestamps() {
+        reset_timestamps();
+        auto *dev = bridge.device12();
+        auto *q = bridge.queue12();
+        if (!dev || !q)
+            return;
+        if (FAILED(q->GetTimestampFrequency(&timestamp_freq)) || !timestamp_freq) {
+            timestamp_freq = 0;
+            return;
+        }
+        D3D12_QUERY_HEAP_DESC hd{};
+        hd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        hd.Count = 6; // 2 timestamps (start/end) x up to 3 bridge slots.
+        if (FAILED(dev->CreateQueryHeap(&hd, IID_PPV_ARGS(&timestamp_heap)))) {
+            timestamp_freq = 0;
+            return;
+        }
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = sizeof(std::uint64_t) * 6;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                nullptr, IID_PPV_ARGS(&timestamp_readback)))) {
+            timestamp_heap.Reset();
+            timestamp_freq = 0;
+        }
+    }
+    void reset_timestamps() {
+        timestamp_heap.Reset();
+        timestamp_readback.Reset();
+        timestamp_freq = 0;
+        slot_timed = {};
+        pending_cpu_ms = 0.0f;
+        status.gpu_ms = 0.0f;
+        status.effective_ms = 0.0f;
+        status.cpu_ms = 0.0f;
+        status.gpu_timing_valid = false;
+    }
+    void harvest_timestamp(unsigned slot_index, unsigned cadence) {
+        if (slot_index >= slot_timed.size() || !slot_timed[slot_index])
+            return;
+        slot_timed[slot_index] = false;
+        if (!timestamp_readback || !timestamp_freq)
+            return;
+        D3D12_RANGE read_range{slot_index * 2 * sizeof(std::uint64_t), (slot_index * 2 + 2) * sizeof(std::uint64_t)};
+        void *mapped = nullptr;
+        if (FAILED(timestamp_readback->Map(0, &read_range, &mapped)) || !mapped)
+            return;
+        const auto *values = reinterpret_cast<const std::uint64_t *>(mapped) + slot_index * 2;
+        const auto t0 = values[0], t1 = values[1];
+        const D3D12_RANGE written{0, 0};
+        timestamp_readback->Unmap(0, &written);
+        if (t1 > t0) {
+            const float ms = static_cast<float>(double(t1 - t0) * 1000.0 / double(timestamp_freq));
+            if (std::isfinite(ms) && ms >= 0.0f && ms < 5000.0f) {
+                status.gpu_ms = status.gpu_timing_valid ? (status.gpu_ms * 0.85f + ms * 0.15f) : ms;
+                status.gpu_timing_valid = true;
+                const float denom = static_cast<float>(std::clamp(cadence, 1u, 4u));
+                status.effective_ms = status.gpu_ms / denom;
+            }
+        }
+    }
+    void note_cpu_ms(float ms) {
+        if (std::isfinite(ms) && ms >= 0.0f && ms < 5000.0f)
+            status.cpu_ms = status.cpu_ms > 0.0f ? (status.cpu_ms * 0.85f + ms * 0.15f) : ms;
+    }
+    void cancel_inflight() {
+        if (inflight.frame) {
+            std::string ignored;
+            bridge.EndFrame(*inflight.frame, ignored);
+            inflight = {};
+        }
+    }
     void clear_failure_state() {
         transient_retry.reset();
         memory_retry = false;
@@ -162,6 +265,8 @@ struct Pipeline::Impl {
         return false;
     }
     bool retire(std::string &error) {
+        cancel_inflight();
+        cadence_remaining = 0;
         // Submit can succeed before engine bookkeeping rejects the token.
         // Preserve and retry that exact GPU signal; never discard the native
         // recording or replace completion with a CPU-signalled fence.
@@ -177,6 +282,7 @@ struct Pipeline::Impl {
         // Drop cached views before the bridge's final D3D11 flush/drain.
         // Otherwise they keep shared inputs and the last native crop alive.
         images.Reset();
+        reset_timestamps();
         if (!bridge.Shutdown(0, error))
             return false;
         running = {};
@@ -278,8 +384,11 @@ void Pipeline::Service(bool enabled) {
         s.status.message = done ? "NR is disabled" : "NR is disabled; retiring GPU work";
     }
 }
-bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &cfg, bool focused) {
+bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings &cfg, bool focused) {
+    LARGE_INTEGER cpu_start{};
+    QueryPerformanceCounter(&cpu_start);
     auto &s = *impl_;
+    s.cancel_inflight();
     auto &report = s.status;
     report.active = false;
     report.paused = false;
@@ -294,10 +403,12 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
         s.failed = false;
         report.failed = false;
         s.reset_next = true;
+        s.cadence_remaining = 0;
     }
     if (cfg.pause_on_focus_loss && !focused) {
         s.was_paused = true;
         s.reset_next = true;
+        s.cadence_remaining = 0;
         report.paused = true;
         report.message = "NR paused while the game is unfocused";
         return false;
@@ -305,6 +416,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     if (s.was_paused) {
         s.was_paused = false;
         s.reset_next = true;
+        s.cadence_remaining = 0;
     }
     auto f = input.images;
     f.linear_hdr = input.hdr;
@@ -370,6 +482,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     if (s.recreate || !(target == s.running) || engine_state.phase == EnginePhase::Closed ||
         engine_state.phase == EnginePhase::Failed || engine_state.phase == EnginePhase::DeviceLost) {
         s.reset_next = true;
+        s.cadence_remaining = 0;
         if (s.running.device && GetTickCount64() - s.pending_since < 200) {
             report.message = "Applying NR runtime/resolution change";
             return false;
@@ -380,10 +493,15 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
         }
         s.budget_needed = required_memory(target, f);
         std::uint64_t available = 0;
-        if (s.query_budget(s.attached.Get(), available) && available < s.budget_needed)
+        const bool budget_ok = s.query_budget(s.attached.Get(), available);
+        if (budget_ok && available < s.budget_needed)
             return s.memory_failure("Insufficient NR VRAM: " + std::to_string(available >> 20) +
                                     " MiB available, " + std::to_string(s.budget_needed >> 20) + " MiB estimated");
-        if (!s.bridge.Initialize(s.attached.Get(), target.width, target.height, 3, error, true))
+        // Use 2 independent shared surface slots when VRAM headroom permits so
+        // frame N+1 can prepare without waiting for frame N to retire.
+        const bool double_buffer = !budget_ok || available >= s.budget_needed + 256ull * 1024 * 1024;
+        if (!s.bridge.Initialize(s.attached.Get(), target.width, target.height, double_buffer ? 2u : 3u, error,
+                                 !double_buffer))
             return s.fail(error);
         const auto runtime = s.root / L"XIVRender/runtime";
         EngineConfig options{runtime / L"XIVRender_nvngx.dll_nr.dll",
@@ -395,6 +513,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
             return s.fail(error);
         if (!s.engine.ValidateCompletionFence(s.bridge.completion_fence(), error))
             return s.fail(error);
+        s.init_timestamps();
         s.recreate = false;
         s.running = target;
         s.budget_checked = 0;
@@ -419,6 +538,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     }
     if (begin != interop::BeginResult::Ready || !frame)
         return s.fail(error);
+    s.harvest_timestamp(frame->index, cfg.edit_cadence);
     if (s.engine.Status().phase == EnginePhase::Open) {
         const bool created = s.engine.RecordCreate(frame->commands, error);
         const auto model_error = error;
@@ -469,9 +589,9 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
         (cfg.foveated && (cfg.central_fraction != s.previous_settings.central_fraction ||
                           cfg.work_fraction != s.previous_settings.work_fraction));
     const bool reset = input.reset || s.reset_next || tuning_changed || grid_changed || cfg.feedback != s.previous_feedback ||
-                       cfg.bottleneck_interval!=s.previous_settings.bottleneck_interval ||
-                       cfg.first_pass_reuse_only!=s.previous_settings.first_pass_reuse_only ||
-                       (s.frame_seen && input.frame_id != s.previous_frame+1) ||
+                       cfg.bottleneck_interval != s.previous_settings.bottleneck_interval ||
+                       cfg.first_pass_reuse_only != s.previous_settings.first_pass_reuse_only ||
+                       (s.frame_seen && input.frame_id != s.previous_frame + 1) ||
                        input.sr_feature != s.previous_sr || f.guide_width != s.previous_guide_width ||
                        f.guide_height != s.previous_guide_height;
     transition(frame->commands, *frame, true);
@@ -485,10 +605,19 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
                           float(target.height),
                           cfg.feedback};
     evaluation.live_profiles = keep_current_grid ? nullptr : &profiles;
-    evaluation.bottleneck_interval=cfg.bottleneck_interval;
-    evaluation.first_pass_reuse_only=cfg.first_pass_reuse_only;
+    evaluation.bottleneck_interval = cfg.bottleneck_interval;
+    evaluation.first_pass_reuse_only = cfg.first_pass_reuse_only;
+    const bool record_ts = s.timestamp_heap && s.timestamp_readback && frame->index < s.slot_timed.size();
+    if (record_ts)
+        frame->commands->EndQuery(s.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frame->index * 2);
     const bool evaluated = s.engine.RecordEvaluate(frame->commands, evaluation, error);
     const auto model_error = error;
+    if (record_ts && evaluated) {
+        frame->commands->EndQuery(s.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frame->index * 2 + 1);
+        frame->commands->ResolveQueryData(s.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frame->index * 2, 2,
+                                          s.timestamp_readback.Get(), frame->index * 2 * sizeof(std::uint64_t));
+        s.slot_timed[frame->index] = true;
+    }
     transition(frame->commands, *frame, false);
     if (!s.engine.HasPendingSubmission()) {
         // Preparation has already queued GPU writes on D3D11. Even a native
@@ -507,37 +636,102 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
         return s.fail(model_error);
     }
     ++report.evaluations;
-    report.bottleneck_computed=s.engine.Status().bottleneck_computed;
-    report.bottleneck_reused=s.engine.Status().bottleneck_reused;
-    report.reuse_disabled=s.engine.Status().reuse_disabled;
-    if (!s.bridge.WaitForOutput(*frame, error))
+    report.bottleneck_computed = s.engine.Status().bottleneck_computed;
+    report.bottleneck_reused = s.engine.Status().bottleneck_reused;
+    report.reuse_disabled = s.engine.Status().reuse_disabled;
+    s.inflight = {frame, input, f, target, cfg, reset};
+    s.pending_cpu_ms = Impl::qpc_elapsed_ms(cpu_start);
+    return true;
+}
+bool Pipeline::FinishAsync() {
+    LARGE_INTEGER cpu_start{};
+    QueryPerformanceCounter(&cpu_start);
+    auto &s = *impl_;
+    if (!s.inflight.frame)
+        return false;
+    auto flight = s.inflight;
+    s.inflight = {};
+    auto &report = s.status;
+    std::string error;
+    if (!s.bridge.WaitForOutput(*flight.frame, error))
         return s.fail(error);
-    f.temporal_residual=!f.color_jittered && cfg.residual_history>0;
-    f.history_weight=cfg.residual_history;
-    f.reset_residual=reset || cfg!=s.previous_settings;
+    auto f = flight.source;
+    const auto &cfg = flight.cfg;
+    const bool use_post_sr_filter = !f.color_jittered && cfg.post_sr_temporal_filter && cfg.residual_history > 0;
+    const bool use_edit_cache = !f.color_jittered && cfg.edit_cadence > 1;
+    f.temporal_residual = use_post_sr_filter || use_edit_cache;
+    f.history_weight = use_post_sr_filter ? cfg.residual_history : 0.0f;
+    f.reset_residual = flight.reset || cfg != s.previous_settings;
     const bool applied =
-        s.images.Composite(s.attached.Get(), f, target.width, target.height, frame->colour_in.srv11.Get(),
-                           frame->colour_out.srv11.Get(), error, &cfg);
+        s.images.Composite(s.attached.Get(), f, flight.target.width, flight.target.height,
+                           flight.frame->colour_in.srv11.Get(), flight.frame->colour_out.srv11.Get(), error, &cfg);
     const auto composition_error = error;
-    if (!s.bridge.EndFrame(*frame, error))
+    if (!s.bridge.EndFrame(*flight.frame, error))
         return s.fail(error);
     if (!applied)
         return s.fail(composition_error);
     s.previous_feedback = cfg.feedback;
-    s.previous_settings=cfg;
+    s.previous_settings = cfg;
     s.reset_next = false;
-    s.previous_sr = input.sr_feature;
+    s.previous_sr = flight.input.sr_feature;
     s.previous_guide_width = f.guide_width;
     s.previous_guide_height = f.guide_height;
-    s.previous_frame = input.frame_id;
+    s.previous_frame = flight.input.frame_id;
     s.frame_seen = true;
+    s.cadence_remaining = use_edit_cache ? (cfg.edit_cadence - 1) : 0;
+    s.note_cpu_ms(s.pending_cpu_ms + Impl::qpc_elapsed_ms(cpu_start));
+    s.pending_cpu_ms = 0.0f;
     s.clear_failure_state();
     report.active = true;
     report.failed = false;
     ++report.applied;
-    report.message = "NR active: " + std::to_string(target.passes) +
-                     (target.passes == 1 ? " pass" : " passes") + " after DLSS";
+    report.message = "NR active: " + std::to_string(flight.target.passes) +
+                     (flight.target.passes == 1 ? " pass" : " passes") + " after DLSS";
     return true;
+}
+void Pipeline::CancelAsync() {
+    impl_->cancel_inflight();
+}
+bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &cfg, bool focused) {
+    auto &s = *impl_;
+    auto &report = s.status;
+    // Fast path: Temporal Edit Cache reprojection in Post-SR mode skips D3D12
+    // interop and nvngx_dlssnr.dll completely on intermediate cadence frames.
+    if (cfg.enabled && (!cfg.pause_on_focus_loss || focused) && !s.failed && !s.recreate && !s.reset_next &&
+        !input.reset && !input.motion_jittered && !input.images.color_jittered && cfg.edit_cadence > 1 &&
+        s.cadence_remaining > 0 && s.images.HasHistory() && s.frame_seen &&
+        input.frame_id == s.previous_frame + 1 && input.sr_feature == s.previous_sr &&
+        input.images.guide_width == s.previous_guide_width &&
+        input.images.guide_height == s.previous_guide_height && cfg == s.previous_settings &&
+        s.engine.Ready() && s.attached && s.running.width && s.running.height) {
+        LARGE_INTEGER cpu_start{};
+        QueryPerformanceCounter(&cpu_start);
+        auto f = input.images;
+        f.linear_hdr = input.hdr;
+        f.temporal_residual = true;
+        f.reproject_only = true;
+        f.reset_residual = false;
+        std::string error;
+        if (s.images.Composite(s.attached.Get(), f, s.running.width, s.running.height, nullptr, nullptr, error,
+                               &cfg)) {
+            s.note_cpu_ms(Impl::qpc_elapsed_ms(cpu_start));
+            if (report.gpu_timing_valid)
+                report.effective_ms = report.gpu_ms / static_cast<float>(std::clamp(cfg.edit_cadence, 1u, 4u));
+            --s.cadence_remaining;
+            s.previous_frame = input.frame_id;
+            report.active = true;
+            report.paused = false;
+            report.failed = false;
+            ++report.cached_frames;
+            ++report.applied;
+            report.message = "NR active: " + std::to_string(s.running.passes) +
+                             (s.running.passes == 1 ? " pass" : " passes") + " (Edit Cache " +
+                             std::to_string(cfg.edit_cadence) + "x)";
+            return true;
+        }
+        s.cadence_remaining = 0;
+    }
+    return BeginAsync(input, cfg, focused) && FinishAsync();
 }
 bool Pipeline::Shutdown(unsigned timeout_ms, std::string &error) {
     if (!impl_)

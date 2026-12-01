@@ -158,6 +158,8 @@ const std::vector<Field> &fields() {
             FIELD("neural_rendering", "unverified_kernels", nr.unverified_kernels),
             FIELD("neural_rendering", "generate_before_sr_apply_after", nr.generate_before_sr_apply_after),
             FIELD("neural_rendering", "residual_history", nr.residual_history),
+            FIELD("neural_rendering", "edit_cadence", nr.edit_cadence),
+            FIELD("neural_rendering", "post_sr_temporal_filter", nr.post_sr_temporal_filter),
             FIELD("neural_rendering", "hdr_input", nr.hdr_input),
             FIELD("hdr", "enabled", hdr.enabled),
             FIELD("hdr", "output", hdr.output),
@@ -301,6 +303,7 @@ std::vector<std::string> normalize_settings(Settings &settings) {
           "neural_rendering.bottleneck_interval");
     range(settings.nr.residual_history, 0.0f, .95f, defaults.nr.residual_history,
           "neural_rendering.residual_history");
+    range(settings.nr.edit_cadence, 1u, 4u, defaults.nr.edit_cadence, "neural_rendering.edit_cadence");
     enumeration(settings.hdr.output, 3, defaults.hdr.output, "hdr.output");
     range(settings.hdr.peak_nits, 80.0f, 10000.0f, defaults.hdr.peak_nits, "hdr.peak_nits");
     range(settings.hdr.paper_white_nits, 40.0f, 1000.0f, defaults.hdr.paper_white_nits,

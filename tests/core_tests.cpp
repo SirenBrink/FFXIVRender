@@ -115,6 +115,8 @@ void check_settings(const std::filesystem::path &folder) {
     changed.nr.unverified_kernels = true;
     changed.nr.generate_before_sr_apply_after = true;
     changed.nr.residual_history = .21f;
+    changed.nr.edit_cadence = 3;
+    changed.nr.post_sr_temporal_filter = true;
     changed.nr.hdr_input = true;
     changed.hdr.enabled = true;
     changed.hdr.output = HdrOutput::ScRgb16Float;

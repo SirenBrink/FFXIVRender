@@ -90,6 +90,10 @@ struct NeuralRenderingSettings {
     bool unverified_kernels = false;
     bool generate_before_sr_apply_after = false;
     float residual_history = .85f;
+    // 1 = run NR every frame; 2-4 = Temporal Edit Cache (reproject cached NR edit on skipped frames).
+    unsigned edit_cadence = 1;
+    // Post-SR NR already has internal temporal accumulation; off avoids double-EMA blur.
+    bool post_sr_temporal_filter = false;
     bool hdr_input = false;
     bool operator==(const NeuralRenderingSettings &) const = default;
 };
