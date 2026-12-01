@@ -94,15 +94,14 @@ void discover() {
     std::ifstream input(exe, std::ios::binary);
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
     const auto report = ffxiv::inspect_executable(bytes);
-    // The CharaView texture/camera offsets were audited for this exact game
-    // executable. Main DLSS controls can continue independently after updates.
-    std::array<unsigned char,32> digest{};
-    constexpr std::array<unsigned char,32> audited{0x46,0xa5,0x2a,0xb1,0xdb,0xe8,0x0b,0x9a,0x8d,0x6c,0x4d,0x45,0x31,0xbf,0x66,0x69,0x39,0x04,0x20,0x0c,0x51,0x35,0xfa,0xca,0xcd,0x05,0x3e,0xf2,0x8a,0x5d,0xe1,0x4a};
-    a.preview_allowed=report.previews && bytes.size()<ULONG_MAX &&
-        BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,bytes.data(),ULONG(bytes.size()),digest.data(),ULONG(digest.size()))>=0 && digest==audited;
+    // Gate character previews on the verified CharaView accessor signature
+    // (which encodes the exact +0x2C8 RenderTargetManager offset and validates
+    // the writable global pointer) rather than a single hardcoded EXE SHA-256.
+    a.preview_allowed = report.previews;
     if (!a.preview_allowed)
         preview::set_blocked_reason("Preview processing disabled: game layout needs verification");
-    log_message(a.preview_allowed?"Preview layout verified for the audited game executable":"Preview processing disabled: game layout needs verification");
+    log_message(a.preview_allowed ? "Preview layout verified via CharaView accessor signature"
+                                  : "Preview processing disabled: game layout needs verification");
     auto status = status_snapshot();
     status.signatures = report.quality && report.jitter ? "Quality and jitter signatures verified"
                                                         : "Required native signatures are unavailable";
