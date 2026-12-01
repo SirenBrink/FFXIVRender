@@ -113,6 +113,9 @@ const std::vector<Field> &fields() {
         std::vector<Field> result = {
             FIELD("general", "logging", logging),
             FIELD("general", "ui_scale", ui_scale),
+            FIELD("general", "ui_accent", ui_accent),
+            FIELD("general", "ui_font", ui_font),
+            FIELD("general", "ui_layout", ui_layout),
             FIELD("general", "nr_toggle_key", nr_toggle_key),
             FIELD("general", "nr_toggle_modifiers", nr_toggle_modifiers),
             FIELD("dlss", "enabled", dlss.enabled),
@@ -252,6 +255,9 @@ std::vector<std::string> normalize_settings(Settings &settings) {
         settings.ui_scale = defaults.ui_scale;
         warnings.emplace_back("general.ui_scale: invalid value; default restored");
     }
+    range(settings.ui_accent, 0u, 0xFFFFFFu, 0x76B900u, "general.ui_accent");
+    range(settings.ui_font, 0u, 1u, 0u, "general.ui_font");
+    range(settings.ui_layout, 0u, 1u, 0u, "general.ui_layout");
     range(settings.nr_toggle_key, 0u, 254u, 0u, "general.nr_toggle_key");
     range(settings.nr_toggle_modifiers, 0u, 7u, 0u, "general.nr_toggle_modifiers");
     enumeration(settings.dlss.quality, 6, defaults.dlss.quality, "dlss.quality");
@@ -336,7 +342,7 @@ std::vector<std::string> normalize_settings(Settings &settings) {
     return warnings;
 }
 
-LoadResult load_settings(const std::filesystem::path &path, bool require_complete) {
+LoadResult load_settings(const std::filesystem::path &path, bool require_complete, const Settings *base) {
     LoadResult result;
     std::ifstream stream(path, std::ios::binary);
     if (!stream) {
@@ -346,6 +352,8 @@ LoadResult load_settings(const std::filesystem::path &path, bool require_complet
         return result;
     }
     result.found = true;
+    if (base)
+        result.settings = *base;
     std::vector<bool> seen(require_complete ? fields().size() : 0);
     bool has_schema = false;
     std::string section, line;
@@ -390,7 +398,16 @@ LoadResult load_settings(const std::filesystem::path &path, bool require_complet
                 break;
             }
     }
-    if (require_complete && (!has_schema || std::find(seen.begin(), seen.end(), false) != seen.end()))
+    // The menu appearance keys are optional, so profiles saved before they existed still load;
+    // with a base, missing ones keep the current values.
+    const auto optional_key = [](const auto &f) {
+        return (f.section == "general" && (f.key == "ui_accent" || f.key == "ui_font" || f.key == "ui_layout"));
+    };
+    bool missing = false;
+    for (size_t i = 0; i < seen.size(); ++i)
+        if (!seen[i] && !optional_key(fields()[i]))
+            missing = true;
+    if (require_complete && (!has_schema || missing))
         result.warnings.emplace_back("Incomplete settings profile");
     if (stream.bad()) {
         result.settings = defaults;

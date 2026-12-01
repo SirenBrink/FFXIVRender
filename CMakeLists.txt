@@ -55,7 +55,7 @@ target_link_libraries(xivrender_hdr PUBLIC xivrender_preview_effects xivrender_d
 target_include_directories(xivrender_hdr SYSTEM PRIVATE external/streamline external/xess external/fsr external/antilag2 "${NGX_SDK_DIR}")
 target_link_libraries(xivrender_hdr PUBLIC xivrender_private_d3d12 minhook d3d11 d3d12 dxgi d3dcompiler wintrust crypt32 bcrypt dxguid psapi advapi32)
 target_compile_options(xivrender_hdr PRIVATE /W4 /WX /permissive- /utf-8)
-add_library(XIVRender SHARED src/addon.cpp src/native_dlss.cpp src/ffxiv_hooks.cpp src/overlay.cpp src/XIVRender.rc)
+add_library(XIVRender SHARED src/addon.cpp src/native_dlss.cpp src/ffxiv_hooks.cpp src/overlay.cpp src/overlay_classic.cpp src/XIVRender.rc)
 target_link_libraries(XIVRender PRIVATE xivrender_local_dlss)
 target_include_directories(XIVRender PRIVATE include)
 target_include_directories(XIVRender SYSTEM PRIVATE external/reshade external/imgui "${NGX_SDK_DIR}")
@@ -83,6 +83,11 @@ if(NOT XIVRENDER_D3D12_HASH STREQUAL "37fa14281a58cc834076971873006feb8a8d25cddc
 endif()
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/XIVRender/runtime/d3d12")
 configure_file(runtime/d3d12/D3D12Core.dll "${CMAKE_BINARY_DIR}/XIVRender/runtime/d3d12/D3D12Core.dll" COPYONLY)
+# Optional Modern-layout menu font (Inter 4.1, SIL OFL 1.1). Ship XIVRender/fonts with the add-on;
+# without it, choosing Inter shows a "missing font" note and the menu keeps ReShade's font.
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/XIVRender/fonts")
+configure_file(fonts/Inter-Regular.ttf "${CMAKE_BINARY_DIR}/XIVRender/fonts/Inter-Regular.ttf" COPYONLY)
+configure_file(fonts/Inter-LICENSE.txt "${CMAKE_BINARY_DIR}/XIVRender/fonts/Inter-LICENSE.txt" COPYONLY)
 add_executable(private_d3d12_tests tests/private_d3d12_tests.cpp)
 target_link_libraries(private_d3d12_tests PRIVATE xivrender_private_d3d12 minhook dxgi)
 target_compile_options(private_d3d12_tests PRIVATE /W4 /WX /permissive- /utf-8 /FI${CMAKE_CURRENT_SOURCE_DIR}/tests/test_process.hpp)

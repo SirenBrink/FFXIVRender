@@ -150,6 +150,11 @@ struct Settings {
     bool logging = true;
     // 0.0 = automatic resolution-based scaling; otherwise explicit multiplier [0.75, 2.0].
     float ui_scale = 0.0f;
+    // Menu accent color as 0xRRGGBB (Appearance tab). Default NVIDIA green.
+    unsigned ui_accent = 0x76B900u;
+    // Menu font: 0 = ReShade's font, 1 = bundled Inter (loaded through ReShade's editor font slot).
+    unsigned ui_font = 0;
+    unsigned ui_layout = 0; // 0 = Classic (original layout, default), 1 = Modern (redesign)
     unsigned nr_toggle_key = 0;
     unsigned nr_toggle_modifiers = 0; // Ctrl = 1, Shift = 2, Alt = 4.
     DlssSettings dlss;
@@ -170,7 +175,9 @@ struct LoadResult {
 // Invalid fields are restored independently to their defaults. No runtime
 // request is applied here: adapters must still validate their capabilities.
 std::vector<std::string> normalize_settings(Settings &settings);
-LoadResult load_settings(const std::filesystem::path &path, bool require_complete = false);
+// base: start from these values instead of defaults (keys missing from the file keep them).
+LoadResult load_settings(const std::filesystem::path &path, bool require_complete = false,
+                         const Settings *base = nullptr);
 // Rejects invalid settings; a failed write leaves the previous file intact.
 bool save_settings(const std::filesystem::path &path, const Settings &settings, std::string &error);
 

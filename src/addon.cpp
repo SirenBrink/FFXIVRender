@@ -511,12 +511,15 @@ bool save_full_slot(unsigned slot, const Settings &settings, std::string &error)
 }
 bool load_full_slot(unsigned slot, Settings &settings, std::string &error) {
     if (slot < 1 || slot > 8) { error = "Invalid settings profile slot"; return false; }
-    const auto profile = load_settings(app().root / L"XIVRender/profiles" / ("Settings-" + std::to_string(slot) + ".ini"), true);
+    const auto profile = load_settings(app().root / L"XIVRender/profiles" / ("Settings-" + std::to_string(slot) + ".ini"), true, &settings);
     if (!profile.found || !profile.warnings.empty()) {
         error = profile.warnings.empty() ? "Settings profile slot is empty" : profile.warnings.front();
         return false;
     }
+    // Keep the menu layout the user is in (Classic/Modern); a profile shouldn't switch it.
+    const unsigned layout = settings.ui_layout;
     settings = profile.settings;
+    settings.ui_layout = layout;
     return true;
 }
 bool save_requested_settings(std::string &error) {
