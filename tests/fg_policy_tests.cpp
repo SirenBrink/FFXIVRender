@@ -208,6 +208,20 @@ int main() {
     DynamicFactor boundary;
     for (std::uint64_t now = 0; now < 20000; now += 16)
         assert(boundary.update(now % 32 ? 16 : 17, 120, 4, true, 2, now) == 2);
+    // Dynamic min/max factor caps must strictly bound the chosen multiplier.
+    DynamicFactor bounded;
+    unsigned capped_factor = bounded.update(8.0, 120, 4, true, 2, 0, true, 3);
+    assert(capped_factor == 3);
+    for (std::uint64_t now = 16; now <= 20000; now += 16) {
+        capped_factor = bounded.update(5.0, 120, 4, true, 2, now, true, 3);
+        assert(capped_factor >= 3 && capped_factor <= 4);
+    }
+    assert(capped_factor == 3);
+    for (std::uint64_t now = 20050; now <= 40000; now += 50) {
+        capped_factor = bounded.update(50.0, 240, 4, true, 2, now, true, 3);
+        assert(capped_factor >= 3 && capped_factor <= 4);
+    }
+    assert(capped_factor == 4);
     HdrSettings output;
     assert(requested_output_format(output) == DXGI_FORMAT_R8G8B8A8_UNORM);
     output.enabled = true;

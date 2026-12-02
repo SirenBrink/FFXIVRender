@@ -77,6 +77,8 @@ void check_settings(const std::filesystem::path &folder) {
     changed.fg.dynamic = true;
     changed.fg.fsr_mfg = true;
     changed.fg.target_fps = 165;
+    changed.fg.dynamic_min_factor = 3;
+    changed.fg.dynamic_max_factor = 5;
     changed.fg.model_preset = FgModelPreset::C;
     changed.fg.hdr_input = true;
     changed.fg.experimental_xefg_5x_6x = true;

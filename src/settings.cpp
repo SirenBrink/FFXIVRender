@@ -128,6 +128,8 @@ const std::vector<Field> &fields() {
             FIELD("frame_generation", "factor", fg.factor),
             FIELD("frame_generation", "dynamic", fg.dynamic),
             FIELD("frame_generation", "target_fps", fg.target_fps),
+            FIELD("frame_generation", "dynamic_min_factor", fg.dynamic_min_factor),
+            FIELD("frame_generation", "dynamic_max_factor", fg.dynamic_max_factor),
             FIELD("frame_generation", "max_output_fps", fg.max_output_fps),
             FIELD("frame_generation", "vrr_presentation", fg.vrr_presentation),
             FIELD("frame_generation", "model_preset", fg.model_preset),
@@ -266,6 +268,14 @@ std::vector<std::string> normalize_settings(Settings &settings) {
     enumeration(settings.fg.latency, 4, defaults.fg.latency, "frame_generation.latency");
     range(settings.fg.factor, 2u, 6u, defaults.fg.factor, "frame_generation.factor");
     range(settings.fg.target_fps, 30u, 1000u, defaults.fg.target_fps, "frame_generation.target_fps");
+    range(settings.fg.dynamic_min_factor, 2u, 6u, defaults.fg.dynamic_min_factor,
+          "frame_generation.dynamic_min_factor");
+    range(settings.fg.dynamic_max_factor, 2u, 6u, defaults.fg.dynamic_max_factor,
+          "frame_generation.dynamic_max_factor");
+    if (settings.fg.dynamic_min_factor > settings.fg.dynamic_max_factor) {
+        settings.fg.dynamic_min_factor = settings.fg.dynamic_max_factor;
+        warnings.emplace_back("frame_generation.dynamic_min_factor: exceeds max factor; clamped within max");
+    }
     enumeration(settings.fg.model_preset, 3, defaults.fg.model_preset, "frame_generation.model_preset");
     if (settings.nr.runtime_id.empty() || settings.nr.runtime_id.size() > 64 ||
         settings.nr.runtime_id == "." || settings.nr.runtime_id == ".." ||

@@ -40,6 +40,8 @@ struct FrameGenerationSettings {
     unsigned factor = 2;
     bool dynamic = false;
     unsigned target_fps = 120;
+    unsigned dynamic_min_factor = 2;
+    unsigned dynamic_max_factor = 6;
     float max_output_fps = 0;
     bool vrr_presentation = false;
     FgModelPreset model_preset = FgModelPreset::Automatic;

@@ -937,14 +937,21 @@ struct Presenter::Impl final : Global::Sink {
         barrier(back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
         barrier(final.image12.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         packet.backbuffer = back.Get();
-        packet.dynamic = cfg.dynamic && backend->native_dynamic_supported();
+        const unsigned backend_max = backend->maximum();
+        const unsigned dyn_max = std::clamp(cfg.dynamic_max_factor, 2u, std::max(2u, backend_max));
+        const unsigned dyn_min = std::clamp(cfg.dynamic_min_factor, 2u, dyn_max);
+        // Native DLSS-G dynamic mode enforces the ceiling via numFramesToGenerate,
+        // but has no minimum-factor floor; route min > 2 through host DynamicFactor
+        // so both min and max caps are strictly honored across every provider.
+        packet.dynamic = cfg.dynamic && backend->native_dynamic_supported() && dyn_min <= 2u;
         packet.max_output_fps = cfg.max_output_fps;
-        packet.target_fps = cfg.max_output_fps>0?std::min(cfg.target_fps,unsigned(cfg.max_output_fps)):cfg.target_fps;
-        const auto factor = backend->maximum() <= 1 ? 1u
-                            : packet.dynamic ? backend->maximum()
+        packet.target_fps = cfg.max_output_fps > 0 ? std::min(cfg.target_fps, unsigned(cfg.max_output_fps)) : cfg.target_fps;
+        const auto factor = backend_max <= 1 ? 1u
+                            : packet.dynamic ? dyn_max
                                              : dynamic.update(packet.milliseconds, packet.target_fps,
-                                                              backend->maximum(), cfg.dynamic, cfg.factor, GetTickCount64(),
-                                                              provider == FrameGeneration::XeFG);
+                                                              cfg.dynamic ? dyn_max : backend_max, cfg.dynamic,
+                                                              cfg.factor, GetTickCount64(),
+                                                              provider == FrameGeneration::XeFG, dyn_min);
         const bool attempted_interpolation = enabled;
         if (!quarantined && !backend->prepare(slot.commands.Get(), packet, factor, enabled, error)) {
             backend->stop();
@@ -1133,9 +1140,7 @@ struct Presenter::Impl final : Global::Sink {
             s.native_dynamic = enabled && presenting.dynamic;
             s.active = enabled && backend->last_presented() > 1;
             s.provider = cfg.enabled && cfg.backend != FrameGeneration::Off ? provider : FrameGeneration::Off;
-            s.factor = enabled ? std::clamp(backend->last_presented(), 1u,
-                                            presenting.dynamic ? backend->maximum() : factor)
-                               : 1;
+            s.factor = enabled ? std::clamp(backend->last_presented(), 1u, factor) : 1;
             s.maximum = backend->maximum();
             s.latency = !retirement_unknown && backend->latency_available();
             s.latency_name =

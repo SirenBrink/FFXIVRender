@@ -80,9 +80,10 @@ class DynamicFactor {
     double probe_reference_ = 0, learned_target_ = 0, failed_output_ = 0;
   public:
     unsigned update(double ms, unsigned target, unsigned maximum, bool enabled, unsigned fixed,
-                    std::uint64_t now, bool fast_downshift = false) {
+                    std::uint64_t now, bool fast_downshift = false, unsigned minimum = 2) {
         const auto ceiling = std::max(2u, maximum);
-        const auto bounded = std::clamp(current_, 2u, ceiling);
+        const auto floor = std::clamp(minimum, 2u, ceiling);
+        const auto bounded = std::clamp(current_, floor, ceiling);
         if (!enabled) {
             current_ = std::clamp(fixed, 2u, ceiling);
             tracking_ = probing_ = false; average_ = 0; candidate_ = 0;
@@ -139,7 +140,7 @@ class DynamicFactor {
             retry_ms_ = 8000;
             probe_after_ = std::min(probe_after_, now + 2000);
         }
-        if (fast_downshift && current_ > 2 && now >= probe_after_ && now - changed_ >= 4000 &&
+        if (fast_downshift && current_ > floor && now >= probe_after_ && now - changed_ >= 4000 &&
             (current_ == ceiling || output >= (learned_target_ ? learned_target_ : target) * .93)) {
             probe_reference_ = output;
             --current_;
@@ -163,7 +164,7 @@ class DynamicFactor {
         }
         else {
             const double headroom = fast_downshift ? 1.05 : 1.10;
-            while (wanted > 2 && fps * (wanted - 1) > target * headroom) {
+            while (wanted > floor && fps * (wanted - 1) > target * headroom) {
                 --wanted;
                 if (!fast_downshift) break;
             }

@@ -1477,7 +1477,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         ImGui::PopFont();
         ImGui::SameLine();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + g.font * 0.3f);
-        ImGui::TextDisabled("v0.4.63");
+        ImGui::TextDisabled("v0.4.65");
         ImGui::EndGroup();
         const float title_end = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
         const float switch_w = overlay_ui::layout_switch_width(s);
@@ -1909,6 +1909,23 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                         int target = int(settings.fg.target_fps);
                         if (slider_i("Target display FPS", &target, 30, 360, "%d")) {
                             settings.fg.target_fps = unsigned(target);
+                            changed = true;
+                        }
+                        int dyn_min = std::clamp(int(settings.fg.dynamic_min_factor), 2, fg_limit);
+                        int dyn_max = std::clamp(int(settings.fg.dynamic_max_factor), 2, fg_limit);
+                        if (dyn_min > dyn_max) dyn_min = dyn_max;
+                        if (slider_i("Dynamic min factor", &dyn_min, 2, fg_limit, "%dX",
+                                     "Lowest multiplier Dynamic FG may use (default 2X).")) {
+                            settings.fg.dynamic_min_factor = unsigned(dyn_min);
+                            if (settings.fg.dynamic_max_factor < settings.fg.dynamic_min_factor)
+                                settings.fg.dynamic_max_factor = settings.fg.dynamic_min_factor;
+                            changed = true;
+                        }
+                        if (slider_i("Dynamic max factor", &dyn_max, 2, fg_limit, "%dX",
+                                     "Highest multiplier Dynamic FG may use (default 6X).")) {
+                            settings.fg.dynamic_max_factor = unsigned(dyn_max);
+                            if (settings.fg.dynamic_min_factor > settings.fg.dynamic_max_factor)
+                                settings.fg.dynamic_min_factor = settings.fg.dynamic_max_factor;
                             changed = true;
                         }
                         ImGui::EndDisabled();
@@ -2708,7 +2725,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         tooltip("Read file versions and availability without reloading libraries.");
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.63\n") +
+            std::string details = std::string("XIVRender 0.4.65\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +
