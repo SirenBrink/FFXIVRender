@@ -480,8 +480,17 @@ inline uint32_t g_lastTsCountPlus1 = 0;
 // Lifecycle requests may originate on the game thread. Apply only at a
 // generated-burst boundary on the present thread, never mid-burst.
 inline std::atomic<bool> g_recoveryRequested {false};
+inline std::atomic<bool> g_factorTransition {false};
 inline uint32_t g_recoveryBursts = 0;
+inline HANDLE g_waitTimer = nullptr;
 inline void RequestRecovery() { g_recoveryRequested.store(true, std::memory_order_release); }
+inline void NoteFactorChange() {
+    g_factorTransition.store(true, std::memory_order_release);
+    // Re-anchor the output gate on the next burst so a factor change never
+    // carries a stale pre-switch deadline across the SDK reconfiguration wait.
+    const auto interval = g_outputIntervalNs.load(std::memory_order_relaxed);
+    g_nativeOutputLimit.configure(interval ? float(1e9 / double(interval)) : 0.f, false);
+}
 
 inline void BeginRecovery()
 {
@@ -657,7 +666,19 @@ inline void NoteFrame(uint64_t index, uint64_t count, int64_t nowQpc)
     if (g_recoveryRequested.exchange(false, std::memory_order_acq_rel))
         BeginRecovery();
 
-    if (g_lastBurstQpc != 0 && nowQpc > g_lastBurstQpc)
+    const bool factorTransition = g_factorTransition.exchange(false, std::memory_order_acq_rel);
+
+    if (factorTransition)
+    {
+        // A dynamic multiplier change invokes xefgSwapChainSetNumInterpolatedFrames,
+        // whose synchronous drain stretches this single burst interval. Preserve
+        // the pre-switch real-frame period median so pacing resumes smoothly at
+        // the new divisor without ingesting the reconfiguration stall.
+        g_targetQpc = 0;
+        g_nextDeadlineNs = g_burstStepNs = 0;
+        g_lastTsIndex = g_lastTsCountPlus1 = 0;
+    }
+    else if (g_lastBurstQpc != 0 && nowQpc > g_lastBurstQpc)
     {
         const int64_t elapsedQpc = nowQpc - g_lastBurstQpc;
         const auto elapsedNs = NsFromQpc(elapsedQpc);
@@ -713,19 +734,35 @@ inline void SetOutputLimit(float fps,double source_ms=0,unsigned factor=1){
 }
 
 // The provider runs this on the swapchain present thread, so the wait has to
-// be cheap and must not overshoot by much. Sleep(1) is deliberately avoided:
-// its granularity is a full timer tick, which is coarser than the interval
-// we are trying to hit.
+// be cheap, accurate, and avoid spinning a full CPU core away from the game.
+// Sleep via a high-resolution waitable timer until the final 400 us tail.
 inline void WaitUntil(int64_t targetQpc)
 {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
 
-    const int64_t yieldBelow = QpcFromNs(200000); // 200 us
+    const int64_t spinTailQpc = QpcFromNs(400000); // 400 us
+    const int64_t yieldBelow = QpcFromNs(200000);  // 200 us
 
     while (now.QuadPart < targetQpc)
     {
-        if ((targetQpc - now.QuadPart) > yieldBelow)
+        const int64_t remainingQpc = targetQpc - now.QuadPart;
+        if (g_waitTimer && remainingQpc > spinTailQpc)
+        {
+            const int64_t sleep100ns = NsFromQpc(remainingQpc - spinTailQpc) / 100;
+            if (sleep100ns > 0)
+            {
+                LARGE_INTEGER due{};
+                due.QuadPart = -sleep100ns;
+                if (SetWaitableTimer(g_waitTimer, &due, 0, nullptr, nullptr, FALSE))
+                {
+                    WaitForSingleObject(g_waitTimer, 100);
+                    QueryPerformanceCounter(&now);
+                    continue;
+                }
+            }
+        }
+        if (remainingQpc > yieldBelow)
             Sleep(0);
         else
             YieldProcessor();
@@ -1021,10 +1058,10 @@ inline void* TsDetour(void* a1, int64_t* out, void* lookup, void* timing, uint32
     // With a GPU cadence estimate or cap, the common output gate owns spacing.
     // Keep Intel's scheduler/fence bookkeeping, but do not stack its timed
     // wait on our deadline: its sleep path can round to a system timer tick.
-    if(out&&g_outputIntervalNs.load()>0&&index>0&&index<countPlus1&&countPlus1<=6){
-        LARGE_INTEGER tick,frequency;QueryPerformanceCounter(&tick);QueryPerformanceFrequency(&frequency);
-        *out=(tick.QuadPart/frequency.QuadPart)*1000000000+
-             ((tick.QuadPart%frequency.QuadPart)*1000000000)/frequency.QuadPart;
+    if(out&&g_outputIntervalNs.load()>0&&index>0&&index<countPlus1&&countPlus1<=6&&g_freq.QuadPart>0){
+        LARGE_INTEGER tick;QueryPerformanceCounter(&tick);
+        *out=(tick.QuadPart/g_freq.QuadPart)*1000000000+
+             ((tick.QuadPart%g_freq.QuadPart)*1000000000)/g_freq.QuadPart;
         return result;
     }
 
@@ -1197,6 +1234,9 @@ inline bool Install(uint8_t* base)
     g_tsCalls = 0;
     g_tsRebased = 0;
     g_tsClamped = 0;
+    g_factorTransition.store(false, std::memory_order_relaxed);
+    if (!g_waitTimer)
+        g_waitTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     ResetStats(0);
 
     void* native = nullptr;
@@ -1297,6 +1337,11 @@ inline bool Uninstall()
     g_ring = nullptr;
     g_waitSlot=nullptr;g_waitNative=nullptr;
     g_burstStarted = false;
+    g_factorTransition.store(false, std::memory_order_relaxed);
+    if (g_waitTimer) {
+        CloseHandle(g_waitTimer);
+        g_waitTimer = nullptr;
+    }
     BeginRecovery();
     return true;
 }

@@ -109,4 +109,5 @@ double xefg_render_time_ms();
 void xefg_note_fed_frame_time(double milliseconds);
 void xefg_set_output_limit(float fps,double source_ms=0,unsigned factor=1);
 void xefg_request_pacing_recovery();
+void xefg_note_factor_change();
 } // namespace xivrender::fg

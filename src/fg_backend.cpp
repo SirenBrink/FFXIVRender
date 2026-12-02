@@ -387,7 +387,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.4.63";
+        p.engineVersion = "XIVRender-0.4.65";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -1125,7 +1125,9 @@ class Xe final : public Backend {
         // matching XeLL sleep/markers, so retain one ordinary warmup frame.
         active = active && slept(p.frame);
         const auto configured_factor = std::clamp(factor, 2u, limit);
+        bool factor_changed = false;
         if (active && pacing_factor != configured_factor) {
+            const bool live_switch = pacing_factor != 0;
             // The SDK applies the count on a live swapchain. Preserve HUD
             // composition, XeLL markers and the source cadence across the change.
             const auto started = std::chrono::steady_clock::now();
@@ -1138,10 +1140,21 @@ class Xe final : public Backend {
                 return false;
             }
             pacing_factor = configured_factor;
+            factor_changed = true;
+            // Reset GPU cadence so the reconfiguration wait does not pollute the
+            // 3-sample median, and tell the pacer to skip this single transition
+            // interval while preserving its steady pre-switch real-frame period.
+            cadence.reset();
+            if (live_switch)
+                xefg_note_factor_change();
         }
         // Intel can still present the old burst during its count call. Only
         // publish the new factor's output interval once that call has returned.
-        xefg_set_output_limit(active ? p.max_output_fps : 0, active ? source_ms : 0, configured_factor);
+        // On a factor-change frame, avoid dividing the old factor's source_ms by
+        // the new factor; enforce max_output_fps immediately and let GPU cadence
+        // re-lock on the first clean post-switch frame.
+        xefg_set_output_limit(active ? p.max_output_fps : 0, (active && !factor_changed) ? source_ms : 0,
+                              configured_factor);
         // Intel initializes interpolation disabled. Change that state only
         // at real transitions, after the required XeLL resume above.
         if (pacing_active != active) {
@@ -1430,6 +1443,21 @@ class Fsr final : public Backend {
             error = "FSR presentation context failed";
             return false;
         }
+        // Apply AMD's Tuning Set B with hybrid spin & fence wait so FSR-FG
+        // recovers FPS promptly after complex-to-light camera pans (e.g. hubs
+        // and raids) without burning a full CPU core on busy-spin waits.
+        FfxApiSwapchainFramePacingTuning pacing_tuning{};
+        pacing_tuning.safetyMarginInMs = 0.01f;
+        pacing_tuning.varianceFactor = 0.3f;
+        pacing_tuning.allowHybridSpin = true;
+        pacing_tuning.hybridSpinTime = 2;
+        pacing_tuning.allowWaitForSingleObjectOnFence = true;
+        ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 pacing_kv{};
+        pacing_kv.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12;
+        pacing_kv.key = FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
+        pacing_kv.ptr = &pacing_tuning;
+        const auto pacing_result = configure_context(&swap_context, &pacing_kv.header);
+        diagnostics::event("fsr.pacing_tuning", 0, int(pacing_result));
         out = chain;
         UINT baseline = 0;
         chain->GetLastPresentCount(&baseline);
@@ -1554,10 +1582,10 @@ class Fsr final : public Backend {
         d.renderSize = {p.render_width, p.render_height};
         d.jitterOffset = {p.jitter_x, p.jitter_y};
         d.motionVectorScale = {1, 1};
-        d.frameTimeDelta = p.milliseconds;
+        d.frameTimeDelta = std::isfinite(p.milliseconds) ? std::clamp(p.milliseconds, 0.1f, 250.0f) : 16.67f;
         d.reset = p.reset;
         d.cameraNear = p.camera.near_plane;
-        d.cameraFar = p.camera.far_plane;
+        d.cameraFar = p.camera.infinite ? 0.f : p.camera.far_plane;
         d.cameraFovAngleVertical = p.camera.fov;
         d.viewSpaceToMetersFactor = 1;
         d.depth = ffxApiGetResourceDX12(p.depth, FFX_API_RESOURCE_STATE_COMMON);

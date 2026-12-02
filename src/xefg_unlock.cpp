@@ -23,6 +23,9 @@ void xefg_set_output_limit(float fps,double source_ms,unsigned factor){ XeFGPaci
 void xefg_request_pacing_recovery() {
     XeFGPacing::RequestRecovery();
 }
+void xefg_note_factor_change() {
+    XeFGPacing::NoteFactorChange();
+}
 bool unlock_xefg(HMODULE module, std::string &error) {
     if (!module) {
         error = "XeFG runtime is not loaded";

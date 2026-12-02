@@ -286,7 +286,8 @@ class Enabler final : public Backend {
                 if (SUCCEEDED(result)) { ++completed; ++total; }
                 due=presented_at+spacing;
             }
-            if(SUCCEEDED(result))result=display_drain(group.frame,2);
+            // Each iteration above already drained its CopyResource before Present,
+            // so group.generated[] and group.real are retired without an extra GPU round-trip.
             next_start = due;
             if (marked) present_markers(5, group.frame);
             last.store(std::max(1u, completed));
@@ -351,7 +352,7 @@ class Enabler final : public Backend {
         if (!ensure(next_real)) return false;
         for (unsigned n=0;n<next_generated.size();++n) {
             if (n<count) { if (!ensure(next_generated[n])) return false; }
-            else next_generated[n].Reset();
+            else if (count == 0) next_generated[n].Reset();
         }
         real=std::move(next_real);generated=std::move(next_generated);
         width = p.width; height = p.height;
@@ -485,10 +486,13 @@ class Enabler final : public Backend {
                            std::any_of(groups.begin(), groups.end(), [](const Group &g) { return !g.busy; });
                 })) { error = "Enabler output queue did not retire"; return false; }
             if (!checked(worker_result.load(), "Enabler presentation worker", error)) return false;
-            // Prune every retired group, including one the producer no
-            // longer selects. Never release an image still being displayed.
-            for(auto &g:groups)if(!g.busy)
-                for(unsigned n=active?count:0;n<g.generated.size();++n)g.generated[n].Reset();
+            // Release generated textures only when interpolation is disabled; keep
+            // warm slots allocated across dynamic MFG factor changes so upshifts
+            // never stall on CreateCommittedResource.
+            if (!active) {
+                for(auto &g:groups)if(!g.busy)
+                    for(auto &tex:g.generated)tex.Reset();
+            }
             current = 0;
             while (groups[current].busy) ++current;
             real = groups[current].real; generated = groups[current].generated;
@@ -567,6 +571,17 @@ class Enabler final : public Backend {
         parameters.Set("DLSSG.MVecsSubrectBaseX", 0u); parameters.Set("DLSSG.MVecsSubrectBaseY", 0u);
         parameters.Set("DLSSG.MVecsSubrectWidth", p.render_width); parameters.Set("DLSSG.MVecsSubrectHeight", p.render_height);
         bool success = true;
+        const bool hoist_ui = owned_ui && count > 0;
+        if (hoist_ui) {
+            D3D12_RESOURCE_BARRIER ui_begin[2]{};
+            ui_begin[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            ui_begin[0].Transition = {p.backbuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            ui_begin[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            ui_begin[1].Transition = {p.ui_coverage, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            cmd->ResourceBarrier(2, ui_begin);
+        }
         for (unsigned i = 0; i < count && success; ++i) {
             transition(cmd, generated[i].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             parameters.Set("DLSSG.MultiFrameIndex", i + 1);
@@ -576,22 +591,33 @@ class Enabler final : public Backend {
             diagnostics::event("enabler.evaluate", p.frame, i + 1, count, unsigned(result), elapsed_ms(evaluation_started));
             success = ngx_checked(result, "Enabler interpolation", error);
             if(success&&owned_ui){
-                transition(cmd,p.backbuffer,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 transition(cmd,p.hudless,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                transition(cmd,p.ui_coverage,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 ui_compositor.dispatch(device.Get(),cmd,current,i,p.backbuffer,p.hudless,p.ui_coverage,generated[i].Get());
-                transition(cmd,p.ui_coverage,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
                 transition(cmd,p.hudless,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
-                transition(cmd,p.backbuffer,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_PRESENT);
             }
             transition(cmd, generated[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         }
         if(owned_ui){
-            transition(cmd,real.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
-            transition(cmd,p.backbuffer,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            if (hoist_ui)
+                transition(cmd,p.ui_coverage,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+            D3D12_RESOURCE_BARRIER copy_begin[2]{};
+            copy_begin[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            copy_begin[0].Transition = {real.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+            copy_begin[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            copy_begin[1].Transition = {p.backbuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        hoist_ui ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PRESENT,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE};
+            cmd->ResourceBarrier(2, copy_begin);
             cmd->CopyResource(real.Get(),p.backbuffer);
-            transition(cmd,p.backbuffer,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PRESENT);
-            transition(cmd,real.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
+            D3D12_RESOURCE_BARRIER copy_end[2]{};
+            copy_end[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            copy_end[0].Transition = {p.backbuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT};
+            copy_end[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            copy_end[1].Transition = {real.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+            cmd->ResourceBarrier(2, copy_end);
         }else transition(cmd, real.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         transition(cmd, p.depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         transition(cmd, p.motion, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
