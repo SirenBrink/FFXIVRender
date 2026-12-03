@@ -1,7 +1,7 @@
 #include <winver.h>
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,4,65,0
- PRODUCTVERSION 0,4,65,0
+ FILEVERSION 0,4,66,0
+ PRODUCTVERSION 0,4,66,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0
  FILEOS VOS_NT_WINDOWS32
@@ -13,9 +13,9 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "XIVRender contributors\0"
    VALUE "FileDescription", "XIVRender native DLSS and Neural Rendering\0"
-   VALUE "FileVersion", "0.4.65.0\0"
+   VALUE "FileVersion", "0.4.66.0\0"
    VALUE "ProductName", "XIVRender\0"
-   VALUE "ProductVersion", "0.4.65.0\0"
+   VALUE "ProductVersion", "0.4.66.0\0"
    VALUE "OriginalFilename", "XIVRender.addon64\0"
   END
  END
