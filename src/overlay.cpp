@@ -522,6 +522,14 @@ bool toggle(const char *label, bool *v, const char *tip = nullptr, const char *s
         *v = !*v;
     const bool hovered = ImGui::IsItemHovered();
     auto *dl = ImGui::GetWindowDrawList();
+    // The whole row is the button. Shade the full row on hover/press so the
+    // label and its switch read as one control, even when they're far apart.
+    if (hovered || ImGui::IsItemActive()) {
+        // Cards clip at half their 16 px padding, so stay inside 7 px.
+        const float px = 7.0f * s, py = 3.0f * s;
+        const ImVec4 row = ImGui::IsItemActive() ? mix(C::FrameHover, g.t.accent, 0.10f) : C::FrameHover;
+        dl->AddRectFilled(ImVec2(p.x - px, p.y - py), ImVec2(p.x + w + px, p.y + h + py), u32(row), 8.0f * s);
+    }
     const float ty = sub ? p.y + 2.0f * s : p.y + (h - lsz.y) * 0.5f;
     dl->AddText(nullptr, 0.0f, ImVec2(p.x, ty), u32(C::Text), label, label_end(label), text_w);
     if (sub) {
@@ -535,7 +543,8 @@ bool toggle(const char *label, bool *v, const char *tip = nullptr, const char *s
         dl->AddRectFilled(a, b, u32(hovered ? g.t.hover : g.t.accent), r);
         dl->AddCircleFilled(ImVec2(b.x - r, a.y + r), r - 3.0f * s, u32(g.t.on_accent));
     } else {
-        dl->AddRectFilled(a, b, u32(hovered ? C::FrameHover : C::OffTrack), r);
+        // Hovered off-track is lighter than the row shade behind it.
+        dl->AddRectFilled(a, b, u32(hovered ? mix(C::OffTrack, C::OffBorder, 0.5f) : C::OffTrack), r);
         dl->AddRect(a, b, u32(C::OffBorder), r, 0, 1.0f);
         dl->AddCircleFilled(ImVec2(a.x + r, a.y + r), r - 3.0f * s, u32(C::OffKnob));
     }
