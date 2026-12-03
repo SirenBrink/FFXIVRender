@@ -960,8 +960,11 @@ bool finish_dlss(ID3D11DeviceContext *c, ID3D11Texture2D *n, unsigned w, unsigne
     return true;
 }
 
+void register_backbuffer(ID3D11Texture2D *t) {
+    ui::RegisterBackbuffer(t);
+}
 void begin_effects(ID3D11Texture2D *t, bool before_ui) {
-    if (!before_ui && (active() || fg_ui)) ui::SealFrame();
+    if (active() || fg_ui) ui::SetPaused(true);
     if (!active()) return;
     auto &s = core();
     std::lock_guard lock(s.mutex);
@@ -976,6 +979,9 @@ void begin_effects(ID3D11Texture2D *t, bool before_ui) {
     Entry guard;
     s.context->CopyResource(s.effects.texture.Get(), t);
     s.effects_valid = true;
+}
+void end_effects() {
+    ui::SetPaused(false);
 }
 bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTargetView *target, unsigned w,
              unsigned h, bool pq, ID3D11Texture2D *effects_before, bool hudless) {

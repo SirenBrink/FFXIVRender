@@ -54,8 +54,12 @@ struct Data {
     std::vector<DepthState> depthStates;
     std::vector<std::shared_ptr<Slot>> slots;
     std::shared_ptr<Slot> current;
+    ID3D11Texture2D *backbuffer = nullptr;
+    ID3D11Texture2D *last_ui_target = nullptr;
+    std::uint64_t last_ui_frame = 0;
     uint64_t draws = 0;
     bool sealed = false;
+    bool paused = false;
     std::uint64_t frame = 1;
 };
 inline Data &State() {
@@ -65,27 +69,72 @@ inline Data &State() {
 template <class F>
 inline void BeforeDraw(ID3D11DeviceContext *c, F &&draw,
                        std::vector<std::shared_ptr<Slot>> *recorded_masks = nullptr) {
+    ID3D11Texture2D *known_backbuffer = nullptr;
+    ID3D11Texture2D *known_ui_target = nullptr;
+    std::uint64_t known_ui_frame = 0;
+    std::uint64_t current_frame = 0;
     {
         auto &s = State();
         std::lock_guard lock(s.mutex);
-        if (s.sealed && !recorded_masks)
+        if ((s.paused || s.sealed) && !recorded_masks)
             return;
+        known_backbuffer = s.backbuffer;
+        known_ui_target = s.last_ui_target;
+        known_ui_frame = s.last_ui_frame;
+        current_frame = s.frame;
     }
     ComPtr<ID3D11PixelShader> shader;
     c->PSGetShader(&shader, nullptr, nullptr);
-    UINT marked = 0, size = sizeof(marked);
-    if (!shader || FAILED(shader->GetPrivateData(tag, &size, &marked)) || !marked)
+    if (!shader)
         return;
+    UINT marked = 0, size = sizeof(marked);
+    const bool tagged = SUCCEEDED(shader->GetPrivateData(tag, &size, &marked)) && marked != 0;
+    // Fast reject for non-tagged shaders on deferred contexts or when we have
+    // no known swapchain backbuffer / UI target to match against.
+    if (!tagged && (recorded_masks || (!known_backbuffer && known_ui_frame != current_frame)))
+        return;
+    ComPtr<ID3D11RenderTargetView> target;
+    ComPtr<ID3D11DepthStencilView> depth;
+    c->OMGetRenderTargets(1, &target, &depth);
+    if (!target)
+        return;
+    ComPtr<ID3D11Resource> resource;
+    target->GetResource(&resource);
+    ComPtr<ID3D11Texture2D> native;
+    if (FAILED(resource.As(&native)))
+        return;
+    if (!tagged) {
+        // Capture third-party ImGui/overlay UI draws (e.g. Dalamud windows)
+        // rendered directly onto the swapchain backbuffer so HDR highlights,
+        // ReShade gain, and Frame Generation do not bleed through them.
+        const bool target_matches =
+            (known_backbuffer && native.Get() == known_backbuffer) ||
+            (known_ui_frame == current_frame && known_ui_target && native.Get() == known_ui_target);
+        if (!target_matches)
+            return;
+        D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        c->IAGetPrimitiveTopology(&topology);
+        if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+            return;
+        ComPtr<ID3D11RasterizerState> rs;
+        c->RSGetState(&rs);
+        if (!rs)
+            return;
+        D3D11_RASTERIZER_DESC rsd{};
+        rs->GetDesc(&rsd);
+        if (rsd.CullMode != D3D11_CULL_NONE || !rsd.ScissorEnable || rsd.FillMode != D3D11_FILL_SOLID)
+            return;
+    }
     std::array<ComPtr<ID3D11ShaderResourceView>, 8> inputs;
     ID3D11ShaderResourceView *rawInputs[8]{};
     c->PSGetShaderResources(0, 8, rawInputs);
     for (UINT i = 0; i < 8; ++i)
         inputs[i].Attach(rawInputs[i]);
-    ComPtr<ID3D11Resource> resource;
     ComPtr<ID3D11Texture2D> source;
     D3D11_TEXTURE2D_DESC sd{};
     for (UINT i = 0; i < 8; ++i)
         if (inputs[i]) {
+            resource.Reset();
             inputs[i]->GetResource(&resource);
             ComPtr<ID3D11Texture2D> t;
             if (FAILED(resource.As(&t)))
@@ -99,15 +148,6 @@ inline void BeforeDraw(ID3D11DeviceContext *c, F &&draw,
                 sd = desc;
             }
         }
-    ComPtr<ID3D11RenderTargetView> target;
-    ComPtr<ID3D11DepthStencilView> depth;
-    c->OMGetRenderTargets(1, &target, &depth);
-    if (!target)
-        return;
-    target->GetResource(&resource);
-    ComPtr<ID3D11Texture2D> native;
-    if (FAILED(resource.As(&native)))
-        return;
     D3D11_TEXTURE2D_DESC td{};
     native->GetDesc(&td);
     if (td.Width < 640 || td.Height < 360 || td.SampleDesc.Count != 1 || (source && source == native))
@@ -129,6 +169,8 @@ inline void BeforeDraw(ID3D11DeviceContext *c, F &&draw,
             dd.FrontFace = dd.BackFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP,
                                           D3D11_COMPARISON_ALWAYS};
         }
+        if (!tagged && dd.DepthEnable)
+            return;
     }
     ComPtr<ID3D11BlendState> original;
     FLOAT factor[4]{};
@@ -142,6 +184,10 @@ inline void BeforeDraw(ID3D11DeviceContext *c, F &&draw,
     const auto &nativeBlend = bd.RenderTarget[0];
     const bool opaque = !nativeBlend.BlendEnable || (nativeBlend.BlendOp == D3D11_BLEND_OP_ADD &&
                                                      nativeBlend.DestBlend == D3D11_BLEND_ZERO);
+    // Non-tagged overlay draws (ImGui/Dalamud) must use standard alpha blending
+    // so full-screen opaque post-processing passes are never misclassified.
+    if (!tagged && (!original || !nativeBlend.BlendEnable || opaque))
+        return;
     auto &s = State();
     if (original &&
         (bd.AlphaToCoverageEnable || (nativeBlend.RenderTargetWriteMask & 7) != 7 ||
@@ -252,6 +298,10 @@ inline void BeforeDraw(ID3D11DeviceContext *c, F &&draw,
         if (!s.current ||
             std::uint64_t(p.width) * p.height >= std::uint64_t(s.current->width) * s.current->height)
             s.current = selected;
+        if (tagged) {
+            s.last_ui_target = native.Get();
+            s.last_ui_frame = s.frame;
+        }
     }
     c->OMSetRenderTargets(1, p.rtv.GetAddressOf(), depth.Get());
     c->OMSetBlendState(maskBlend.Get(), factor, sampleMask);
@@ -294,6 +344,16 @@ inline Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> Mask(ID3D11Device *devic
         device->CreateShaderResourceView(s.current->texture.Get(), nullptr, &view);
     return view;
 }
+inline void RegisterBackbuffer(ID3D11Texture2D *texture) {
+    auto &s = State();
+    std::lock_guard lock(s.mutex);
+    s.backbuffer = texture;
+}
+inline void SetPaused(bool pause) {
+    auto &s = State();
+    std::lock_guard lock(s.mutex);
+    s.paused = pause;
+}
 inline void SealFrame() {
     auto &s = State();
     std::lock_guard lock(s.mutex);
@@ -303,7 +363,9 @@ inline void EndFrame() {
     auto &s = State();
     std::lock_guard lock(s.mutex);
     s.current.reset();
+    s.last_ui_target = nullptr;
     s.sealed = false;
+    s.paused = false;
     ++s.frame;
     // Retain masks referenced by deferred command lists. Unreferenced masks
     // from old output sizes no longer need to occupy video memory.
@@ -315,11 +377,15 @@ inline void Reset() {
     auto &s = State();
     std::lock_guard lock(s.mutex);
     s.current.reset();
+    s.backbuffer = nullptr;
+    s.last_ui_target = nullptr;
+    s.last_ui_frame = 0;
     s.slots.clear();
     s.depthStates.clear();
     s.blend.Reset();
     s.opaqueBlend.Reset();
     s.device.Reset();
     s.sealed = false;
+    s.paused = false;
 }
 } // namespace xivrender::hdr::ui

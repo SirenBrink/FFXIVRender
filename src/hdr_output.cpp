@@ -212,6 +212,7 @@ class Output final : public IDXGISwapChain4 {
         logical.BufferDesc.Height = actual.BufferDesc.Height;
         buffers.clear();
         targets.clear();
+        hdr::register_backbuffer(nullptr);
         // A real, never-presented SDR chain preserves DXGI's special
         // UNORM/sRGB view rules. Plain UNORM textures cannot provide both views
         // and typeless stand-ins change the game's GetDesc contract.
@@ -225,6 +226,8 @@ class Output final : public IDXGISwapChain4 {
                 return fail(hr, "native SDR backbuffer acquisition");
             buffers.push_back(std::move(t));
         }
+        if (!buffers.empty())
+            hdr::register_backbuffer(buffers[0].Get());
         return S_OK;
     }
     HRESULT before(UINT flags) {
@@ -417,6 +420,8 @@ class Output final : public IDXGISwapChain4 {
         *out = nullptr;
         if (index >= buffers.size())
             return DXGI_ERROR_INVALID_CALL;
+        if (index == 0)
+            hdr::register_backbuffer(buffers[0].Get());
         return buffers[index]->QueryInterface(id, out);
     }
     HRESULT STDMETHODCALLTYPE Present(UINT sync, UINT flags) override {
