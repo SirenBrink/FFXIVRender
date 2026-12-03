@@ -18,6 +18,7 @@
 #include "xivrender/preview_effects.hpp"
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/fg_diagnostics.hpp"
+#include "xivrender/gpu_telemetry.hpp"
 #include "xivrender/rest_phase.hpp"
 #include "xivrender/failure_diagnosis.hpp"
 
@@ -492,7 +493,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         ImGui::TextUnformatted("XIVRender");
         ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::TextDisabled("v0.4.65");
+        ImGui::TextDisabled("v0.4.66");
 
         // Right-aligned layout switch + UI Scale, measured from the real font so nothing is cut off.
         // If they don't fit beside the title they move to their own line; if the window is too
@@ -598,6 +599,40 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         draw_status_pill("NR", nr_pill, nr_col, scale);
         ImGui::SameLine();
         draw_status_pill("HDR", hdr_pill, hdr_col, scale);
+        const auto gpu = gpu_telemetry::sample();
+        if (gpu.available) {
+            ImVec4 gpu_col = Palette::StatusOk;
+            if (gpu.has_temperature) {
+                if (gpu.temperature_c >= 85.0f) gpu_col = Palette::StatusErr;
+                else if (gpu.temperature_c >= 75.0f) gpu_col = Palette::StatusWarn;
+            }
+            std::string gpu_pill;
+            char buf[64]{};
+            if (gpu.has_temperature) {
+                std::snprintf(buf, sizeof(buf), "%.0f C", double(gpu.temperature_c));
+                gpu_pill += buf;
+            }
+            if (gpu.has_power) {
+                if (!gpu_pill.empty()) gpu_pill += " | ";
+                std::snprintf(buf, sizeof(buf), "%.0f W", double(gpu.power_watts));
+                gpu_pill += buf;
+            }
+            if (!gpu_pill.empty()) {
+                ImGui::SameLine();
+                draw_status_pill("GPU", gpu_pill, gpu_col, scale);
+                if (ImGui::IsItemHovered()) {
+                    std::string tip = gpu.adapter_name.empty() ? "Active GPU" : gpu.adapter_name;
+                    if (!gpu.provider.empty()) tip += " (" + gpu.provider + ")";
+                    if (gpu.has_hotspot) {
+                        std::snprintf(buf, sizeof(buf), "\nHotspot: %.0f C", double(gpu.hotspot_c));
+                        tip += buf;
+                    } else {
+                        tip += "\nGPU Hotspot is not exposed by this driver.";
+                    }
+                    tooltip(tip.c_str());
+                }
+            }
+        }
     });
 
     // --- Prominent Alert Card when any feature needs attention ---
@@ -1316,7 +1351,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
 
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.65\n") +
+            std::string details = std::string("XIVRender 0.4.66\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +

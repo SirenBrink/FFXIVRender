@@ -21,6 +21,7 @@
 #include "xivrender/preview_effects.hpp"
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/fg_diagnostics.hpp"
+#include "xivrender/gpu_telemetry.hpp"
 #include "xivrender/rest_phase.hpp"
 #include "xivrender/failure_diagnosis.hpp"
 
@@ -1477,7 +1478,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         ImGui::PopFont();
         ImGui::SameLine();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + g.font * 0.3f);
-        ImGui::TextDisabled("v0.4.65");
+        ImGui::TextDisabled("v0.4.66");
         ImGui::EndGroup();
         const float title_end = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
         const float switch_w = overlay_ui::layout_switch_width(s);
@@ -1612,6 +1613,68 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         ImGui::SameLine(0.0f, gp);
         status_tile("HDR", hdr_v, hdr_sub, hdr_dot, hdr_on, tw);
         gap(10);
+
+        const auto gpu = gpu_telemetry::sample();
+        if (gpu.available) {
+            ImVec4 gpu_dot = g.t.accent;
+            if (gpu.has_temperature) {
+                if (gpu.temperature_c >= 85.0f) gpu_dot = C::Err;
+                else if (gpu.temperature_c >= 75.0f) gpu_dot = C::Warn;
+            }
+            std::string gpu_line;
+            char buf[64]{};
+            if (gpu.has_temperature) {
+                std::snprintf(buf, sizeof(buf), "%.0f C", double(gpu.temperature_c));
+                gpu_line += buf;
+                if (gpu.has_hotspot) {
+                    std::snprintf(buf, sizeof(buf), " (%.0f C hotspot)", double(gpu.hotspot_c));
+                    gpu_line += buf;
+                }
+            }
+            if (gpu.has_power) {
+                if (!gpu_line.empty()) gpu_line += "   |   ";
+                std::snprintf(buf, sizeof(buf), "%.0f W", double(gpu.power_watts));
+                gpu_line += buf;
+            }
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * s, 8.0f * s));
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f * s);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, C::Card);
+            ImGui::PushStyleColor(ImGuiCol_Border, C::CardBorder);
+            if (ImGui::BeginChild("##xiv_gpu_bar", ImVec2(0.0f, 0.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                auto *dl = ImGui::GetWindowDrawList();
+                const ImVec2 p = ImGui::GetCursorScreenPos();
+                const float r = 4.0f * s;
+                dl->AddCircleFilled(ImVec2(p.x + r, p.y + g.font * 0.52f), r, ImGui::GetColorU32(gpu_dot));
+                ImGui::Dummy(ImVec2(r * 2.0f + 4.0f * s, g.font));
+                ImGui::SameLine(0.0f, 4.0f * s);
+                ImGui::TextDisabled("GPU");
+                ImGui::SameLine(0.0f, 10.0f * s);
+                ImGui::TextUnformatted(gpu_line.c_str());
+                if (!gpu.adapter_name.empty()) {
+                    const std::string right_text = gpu.provider.empty()
+                        ? gpu.adapter_name
+                        : gpu.adapter_name + "  (" + gpu.provider + ")";
+                    const float rw = ImGui::CalcTextSize(right_text.c_str()).x;
+                    const float avail = ImGui::GetContentRegionAvail().x;
+                    if (avail > rw + 16.0f * s) {
+                        ImGui::SameLine(ImGui::GetWindowWidth() - 14.0f * s - rw);
+                        ImGui::TextDisabled("%s", right_text.c_str());
+                    }
+                }
+            }
+            ImGui::EndChild();
+            if (ImGui::IsItemHovered()) {
+                std::string tip = gpu.adapter_name.empty() ? "Active graphics adapter" : gpu.adapter_name;
+                if (!gpu.provider.empty()) tip += " via " + gpu.provider;
+                if (!gpu.has_hotspot) tip += "\nGPU Hotspot is not exposed by this driver.";
+                tooltip(tip.c_str());
+            }
+            ImGui::PopStyleColor(2);
+            ImGui::PopStyleVar(2);
+            gap(10);
+        }
     }
 
     // --- Attention card ------------------------------------------------------
@@ -2725,7 +2788,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         tooltip("Read file versions and availability without reloading libraries.");
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.65\n") +
+            std::string details = std::string("XIVRender 0.4.66\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +

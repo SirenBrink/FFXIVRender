@@ -17,6 +17,7 @@
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/rest_phase.hpp"
 #include "xivrender/fg_diagnostics.hpp"
+#include "xivrender/gpu_telemetry.hpp"
 #include "xivrender/overlay.hpp"
 #include "xivrender/native_dlss.hpp"
 #include "xivrender/ffxiv_signatures.hpp"
@@ -185,6 +186,7 @@ void on_swapchain(reshade::api::swapchain *chain, bool) {
         return;
     a.main_window = window;
     a.main_chain = chain;
+    gpu_telemetry::attach(reinterpret_cast<ID3D11Device *>(chain->get_device()->get_native()));
     if (a.native_allowed) {
         auto *device = reinterpret_cast<ID3D11Device *>(chain->get_device()->get_native());
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -222,7 +224,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.4.65; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.4.66; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -396,6 +398,7 @@ void begin_effects(reshade::api::effect_runtime *r, reshade::api::command_list *
 void end_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
                  reshade::api::resource_view v, reshade::api::resource_view s) {
     if (!game_effects(r)) return;
+    hdr::end_effects();
     fg::diagnostics::event("reshade.effects.end");
     fg::diagnostics::SlowScope phase("reshade.effects_restore");
     depth::end_effects(r, c, v, s);
@@ -571,7 +574,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     app().settings = loaded.settings;
     configure_logging(app().settings.logging);
     native_nr::set_root(app().root);
-    log_message("0.4.65: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
+    log_message("0.4.66: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");
     else if ((GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64") ||
@@ -654,6 +657,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE) {
     local_dlss::stop();
     hdr::shutdown();
     hdr::remove_output();
+    gpu_telemetry::shutdown();
     // Do not tear down another addon's hook library or free busy trampolines.
     reshade::unregister_addon(module);
     fg::diagnostics::event("addon.shutdown.end");
