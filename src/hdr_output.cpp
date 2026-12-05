@@ -144,7 +144,9 @@ struct DisplayProbe {
     ULONGLONG next = 0;
     bool matched = false;
     void poll(HWND window) {
-        if (!options().automatic_display) {
+        // Automatic mode follows the display. In manual mode, still read it once
+        // so the menu can offer the display's peak as the Peak brightness reset.
+        if (!options().automatic_display && display_known()) {
             next = 0;
             return;
         }

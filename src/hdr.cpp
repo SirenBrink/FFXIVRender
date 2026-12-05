@@ -683,6 +683,10 @@ void set_display(DisplayInfo info) {
     std::lock_guard lock(options_mutex);
     display = info;
 }
+bool display_known() {
+    std::lock_guard lock(options_mutex);
+    return display.known;
+}
 std::string display_status() {
     std::lock_guard lock(options_mutex);
     if (!display.known) return "Waiting for the game display's HDR information.";
