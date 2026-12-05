@@ -29,6 +29,7 @@ struct DisplayInfo {
     float peak = 0;
 };
 void set_display(DisplayInfo);
+bool display_known();
 HdrSettings display_settings(const Settings &);
 std::string display_status();
 void report(const char *);
