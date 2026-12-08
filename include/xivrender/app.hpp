@@ -18,6 +18,7 @@ struct Status {
     int last_created_model = -1;
     std::uint64_t creates = 0, evaluations = 0, failures = 0, real_presents = 0;
     std::uint64_t last_evaluation_tick = 0;
+    float real_fps = 0.0f;
 };
 Settings settings_snapshot();
 void request_settings(const Settings &);

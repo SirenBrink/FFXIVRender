@@ -18,6 +18,8 @@
 #include "xivrender/rest_phase.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/gpu_telemetry.hpp"
+#include "xivrender/lightwarden_compat.hpp"
+#include "xivrender/vram_guard.hpp"
 #include "xivrender/overlay.hpp"
 #include "xivrender/native_dlss.hpp"
 #include "xivrender/ffxiv_signatures.hpp"
@@ -186,7 +188,9 @@ void on_swapchain(reshade::api::swapchain *chain, bool) {
         return;
     a.main_window = window;
     a.main_chain = chain;
-    gpu_telemetry::attach(reinterpret_cast<ID3D11Device *>(chain->get_device()->get_native()));
+    auto *d3d11_device = reinterpret_cast<ID3D11Device *>(chain->get_device()->get_native());
+    gpu_telemetry::attach(d3d11_device);
+    vram_guard::attach(d3d11_device);
     if (a.native_allowed) {
         auto *device = reinterpret_cast<ID3D11Device *>(chain->get_device()->get_native());
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -224,7 +228,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.4.66; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.4.70; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -335,6 +339,7 @@ void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, c
     if (a.main_chain != chain)
         return;
     fg::diagnostics::Scope phase("reshade.present_callback");
+    gpu_telemetry::sample();
     ffxiv::finish_frame();
     // Redetection does not replace installed hooks while the renderer is live.
     native_nr::service();
@@ -347,7 +352,32 @@ void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, c
     }
     if (a.native_allowed)
         native_dlss::poll();
-    modify_status([](Status &status) { ++status.real_presents; });
+    static LARGE_INTEGER fps_freq{};
+    static LARGE_INTEGER fps_window_start{};
+    static std::uint64_t fps_window_frames = 0;
+    static float fps_smoothed = 0.0f;
+    if (fps_freq.QuadPart == 0)
+        QueryPerformanceFrequency(&fps_freq);
+    LARGE_INTEGER fps_now{};
+    QueryPerformanceCounter(&fps_now);
+    if (fps_window_start.QuadPart == 0) {
+        fps_window_start = fps_now;
+        fps_window_frames = 0;
+    } else {
+        ++fps_window_frames;
+        const double elapsed_s = double(fps_now.QuadPart - fps_window_start.QuadPart) / double(fps_freq.QuadPart);
+        if (elapsed_s >= 0.5) {
+            const float instant = float(double(fps_window_frames) / elapsed_s);
+            fps_smoothed = fps_smoothed > 0.0f ? (fps_smoothed * 0.4f + instant * 0.6f) : instant;
+            fps_window_start = fps_now;
+            fps_window_frames = 0;
+        }
+    }
+    modify_status([&](Status &status) {
+        ++status.real_presents;
+        if (fps_smoothed > 0.0f)
+            status.real_fps = fps_smoothed;
+    });
     const auto now = GetTickCount64();
     if (now - a.heartbeat >= 15000) {
         a.heartbeat = now;
@@ -389,8 +419,19 @@ void begin_effects(reshade::api::effect_runtime *r, reshade::api::command_list *
     if (hdr::active() || fg::output_requested()) {
         const auto resource = r->get_device()->get_resource_from_view(v);
         auto *texture = reinterpret_cast<ID3D11Texture2D *>(resource.handle);
-        hdr::begin_effects(texture, rest::frame() != 0);
-        fg::before_effects(texture);
+        bool skip_pre_tonemap = false;
+        if (lightwarden::present() && texture) {
+            D3D11_TEXTURE2D_DESC desc{};
+            texture->GetDesc(&desc);
+            // Lightwarden Pass 1 runs pre-tonemap on the linear float light buffer.
+            // Ignore it for post-tonemap HDR/FG effect capture; Pass 2 targets UNORM.
+            if (!lightwarden::is_display_unorm_format(desc.Format))
+                skip_pre_tonemap = true;
+        }
+        if (!skip_pre_tonemap) {
+            hdr::begin_effects(texture, rest::frame() != 0);
+            fg::before_effects(texture);
+        }
     }
     depth::begin_effects(r, c, v, s);
     fg::diagnostics::event("reshade.effects.begin");
@@ -399,6 +440,24 @@ void end_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
                  reshade::api::resource_view v, reshade::api::resource_view s) {
     if (!game_effects(r)) return;
     hdr::end_effects();
+    // When Lightwarden replaces REST ("Draw ReShade's effects before the game's UI"),
+    // end_effects on the display UNORM target before Present IS the finished HUDless frame.
+    if (lightwarden::present() && fg::output_requested()) {
+        const auto frame = rest::frame();
+        if (frame && r->get_device()->get_api() == reshade::api::device_api::d3d11) {
+            auto *context = reinterpret_cast<ID3D11DeviceContext *>(c->get_native());
+            if (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+                const auto resource = r->get_device()->get_resource_from_view(v);
+                auto *texture = reinterpret_cast<ID3D11Texture2D *>(resource.handle);
+                if (texture) {
+                    D3D11_TEXTURE2D_DESC desc{};
+                    texture->GetDesc(&desc);
+                    if (lightwarden::is_display_unorm_format(desc.Format))
+                        fg::rest_capture(texture, frame);
+                }
+            }
+        }
+    }
     fg::diagnostics::event("reshade.effects.end");
     fg::diagnostics::SlowScope phase("reshade.effects_restore");
     depth::end_effects(r, c, v, s);
@@ -422,6 +481,8 @@ void request_settings(const Settings &desired) {
         app().settings = normalized;
     }
     if (previous.logging != normalized.logging) configure_logging(normalized.logging);
+    if (previous.vram_emergency_mip_cap != normalized.vram_emergency_mip_cap)
+        vram_guard::set_enabled(normalized.vram_emergency_mip_cap);
     // Re-emit the current blocker even if logging was off during discovery.
     // This is a snapshot only: logging changes must not reset rendering.
     if (normalized.logging && !previous.logging) log_summary("logging enabled");
@@ -573,8 +634,9 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     auto loaded = load_settings(app().config);
     app().settings = loaded.settings;
     configure_logging(app().settings.logging);
+    vram_guard::set_enabled(app().settings.vram_emergency_mip_cap);
     native_nr::set_root(app().root);
-    log_message("0.4.66: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
+    log_message("0.4.70: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");
     else if ((GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64") ||
@@ -589,7 +651,17 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
         return FALSE;
     }
     discover();
-    if (app().native_allowed) {
+    if (lightwarden::present()) {
+        log_message("Lightwarden.addon64 detected: automatic Lightwarden Companion Mode active");
+        if (rest::suppressed_for_lightwarden())
+            log_message("ReshadeEffectShaderToggler (REST) was automatically disabled for Lightwarden by 00_XIVRenderPhase");
+        if (lightwarden::dlss_controls_requested(app().root)) {
+            lightwarden::set_dlss_yielded(true);
+            app().settings.dlss.enabled = false;
+            log_message("Lightwarden DLSS controls active; automatically yielding XIVRender DLSS controls for this session");
+        }
+    }
+    if (app().native_allowed && !lightwarden::dlss_yielded()) {
         wchar_t data[32768]{};
         const auto length = GetEnvironmentVariableW(L"ProgramData", data, DWORD(std::size(data)));
         std::string error;
@@ -600,15 +672,27 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
         } else log_message("Local DLSS policy unavailable: ProgramData location is missing");
     }
     ngx::before_native_shutdown(&preview::shutdown);
-    hdr::configure(app().settings, true);
+    const bool defer_hdr_to_lightwarden =
+        lightwarden::hdr_swapchain_requested(app().root) &&
+        !(app().settings.fg.enabled && app().settings.fg.backend != FrameGeneration::Off);
+    lightwarden::set_hdr_deferred(defer_hdr_to_lightwarden);
+    if (defer_hdr_to_lightwarden) {
+        auto session_cfg = app().settings;
+        session_cfg.hdr.enabled = false;
+        hdr::configure(session_cfg, true);
+        hdr::disable("Deferred to Lightwarden HDR output");
+        log_message("Lightwarden HDR swapchain active; automatically deferring XIVRender HDR for this session");
+    } else {
+        hdr::configure(app().settings, true);
+    }
     preview::configure(app().native_allowed && app().preview_allowed && app().settings.preview.dlss,app().settings.preview.nr_instance_limit);
     preview::effects::configure(app().settings.preview.dlss && app().settings.preview.effects);
-    screenshots::configure(app().settings.hdr.enabled && app().settings.hdr.screenshot_enabled,
+    screenshots::configure(hdr::active() && app().settings.hdr.screenshot_enabled,
                            app().settings.hdr.screenshot_profile==ScreenshotProfile::IccOnlyPq);
     fg::configure(app().settings, app().root / L"XIVRender" / L"runtime", true);
     if (hdr::active() && !app().native_allowed)
         hdr::disable("HDR unavailable: native FFXIV validation failed");
-    if (app().native_allowed) {
+    if (app().native_allowed && !defer_hdr_to_lightwarden) {
         std::string error;
         if (!hdr::install_output(error)) {
             hdr::disable(error.c_str());
@@ -657,6 +741,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE) {
     local_dlss::stop();
     hdr::shutdown();
     hdr::remove_output();
+    vram_guard::shutdown();
     gpu_telemetry::shutdown();
     // Do not tear down another addon's hook library or free busy trampolines.
     reshade::unregister_addon(module);

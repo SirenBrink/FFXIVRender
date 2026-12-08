@@ -19,6 +19,8 @@
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/gpu_telemetry.hpp"
+#include "xivrender/lightwarden_compat.hpp"
+#include "xivrender/vram_guard.hpp"
 #include "xivrender/rest_phase.hpp"
 #include "xivrender/failure_diagnosis.hpp"
 
@@ -493,7 +495,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         ImGui::TextUnformatted("XIVRender");
         ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::TextDisabled("v0.4.66");
+        ImGui::TextDisabled("v0.4.70");
 
         // Right-aligned layout switch + UI Scale, measured from the real font so nothing is cut off.
         // If they don't fit beside the title they move to their own line; if the window is too
@@ -599,15 +601,36 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         draw_status_pill("NR", nr_pill, nr_col, scale);
         ImGui::SameLine();
         draw_status_pill("HDR", hdr_pill, hdr_col, scale);
+        const double live_real_fps =
+            (fg_state.available && fg_state.rate_measured && fg_state.real_fps > 0.0) ? fg_state.real_fps
+                                                                                      : double(status.real_fps);
+        const bool fg_fps_active =
+            settings.fg.enabled && settings.fg.backend != FrameGeneration::Off &&
+            fg_state.available && fg_state.rate_measured && fg_state.displayed_fps > 0.0;
+        if (live_real_fps > 0.0 || fg_fps_active) {
+            char fbuf[64]{};
+            if (fg_fps_active && live_real_fps > 0.0)
+                std::snprintf(fbuf, sizeof(fbuf), "Real %.0f | FG %.0f (%uX)",
+                              live_real_fps, double(fg_state.displayed_fps), fg_state.factor);
+            else if (fg_fps_active)
+                std::snprintf(fbuf, sizeof(fbuf), "FG %.0f (%uX)", double(fg_state.displayed_fps), fg_state.factor);
+            else
+                std::snprintf(fbuf, sizeof(fbuf), "Real %.0f", live_real_fps);
+            ImGui::SameLine();
+            draw_status_pill("FPS", fbuf, Palette::StatusOk, scale);
+        }
         const auto gpu = gpu_telemetry::sample();
+        const auto vguard = vram_guard::stats();
         if (gpu.available) {
             ImVec4 gpu_col = Palette::StatusOk;
-            if (gpu.has_temperature) {
-                if (gpu.temperature_c >= 85.0f) gpu_col = Palette::StatusErr;
-                else if (gpu.temperature_c >= 75.0f) gpu_col = Palette::StatusWarn;
-            }
+            if ((gpu.has_temperature && gpu.temperature_c >= 85.0f) ||
+                (gpu.has_vram && gpu.vram_pressure >= 0.96f))
+                gpu_col = Palette::StatusErr;
+            else if ((gpu.has_temperature && gpu.temperature_c >= 75.0f) ||
+                     (gpu.has_vram && gpu.vram_pressure >= 0.85f))
+                gpu_col = Palette::StatusWarn;
             std::string gpu_pill;
-            char buf[64]{};
+            char buf[80]{};
             if (gpu.has_temperature) {
                 std::snprintf(buf, sizeof(buf), "%.0f C", double(gpu.temperature_c));
                 gpu_pill += buf;
@@ -617,12 +640,40 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 std::snprintf(buf, sizeof(buf), "%.0f W", double(gpu.power_watts));
                 gpu_pill += buf;
             }
+            if (gpu.has_vram) {
+                if (!gpu_pill.empty()) gpu_pill += " | ";
+                std::snprintf(buf, sizeof(buf), "VRAM %.1f/%.1fG",
+                              gpu.vram_used_mb / 1024.0, gpu.vram_budget_mb / 1024.0);
+                gpu_pill += buf;
+            }
+            if (gpu.has_ram) {
+                if (!gpu_pill.empty()) gpu_pill += " | ";
+                std::snprintf(buf, sizeof(buf), "RAM %.1f/%.0fG",
+                              gpu.ram_used_mb / 1024.0, gpu.ram_total_mb / 1024.0);
+                gpu_pill += buf;
+            }
             if (!gpu_pill.empty()) {
                 ImGui::SameLine();
-                draw_status_pill("GPU", gpu_pill, gpu_col, scale);
+                draw_status_pill("SYS", gpu_pill, gpu_col, scale);
                 if (ImGui::IsItemHovered()) {
                     std::string tip = gpu.adapter_name.empty() ? "Active GPU" : gpu.adapter_name;
                     if (!gpu.provider.empty()) tip += " (" + gpu.provider + ")";
+                    if (gpu.has_vram) {
+                        std::snprintf(buf, sizeof(buf), "\nVRAM: %.0f / %.0f MB (%.0f%% of DXGI budget)",
+                                      gpu.vram_used_mb, gpu.vram_budget_mb, double(gpu.vram_pressure) * 100.0);
+                        tip += buf;
+                    }
+                    if (gpu.has_ram) {
+                        std::snprintf(buf, sizeof(buf), "\nSystem RAM: %.1f / %.1f GB",
+                                      gpu.ram_used_mb / 1024.0, gpu.ram_total_mb / 1024.0);
+                        tip += buf;
+                    }
+                    if (vguard.capped_textures > 0) {
+                        std::snprintf(buf, sizeof(buf), "\nEmergency VRAM mip cap saved %.1f MB (%llu textures)",
+                                      double(vguard.saved_bytes) / (1024.0 * 1024.0),
+                                      static_cast<unsigned long long>(vguard.capped_textures));
+                        tip += buf;
+                    }
                     if (gpu.has_hotspot) {
                         std::snprintf(buf, sizeof(buf), "\nHotspot: %.0f C", double(gpu.hotspot_c));
                         tip += buf;
@@ -634,6 +685,26 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
             }
         }
     });
+
+    if (lightwarden::present()) {
+        draw_card("##xiv_lightwarden", "Lightwarden Companion Mode (Automatic)", base_font, scale, [&](float) {
+            ImGui::TextWrapped("Lightwarden.addon64 detected. XIVRender is automatically coordinating settings:");
+            ImGui::BulletText("REST: %s",
+                              rest::suppressed_for_lightwarden()
+                                  ? "Automatically disabled for this session (no restart needed)"
+                                  : "Inactive (Lightwarden handles pre-UI effects)");
+            ImGui::BulletText("ReShade Depth: Automatically deferred to Lightwarden / Generic Depth");
+            ImGui::BulletText("FG HUDless: Automatically captured from Lightwarden's pre-UI pass");
+            ImGui::BulletText("DLSS: %s",
+                              lightwarden::dlss_yielded()
+                                  ? "Automatically yielded to Lightwarden DLSS controls"
+                                  : "Managed by XIVRender (Lightwarden follows render size)");
+            ImGui::BulletText("HDR: %s",
+                              lightwarden::hdr_deferred()
+                                  ? "Automatically deferred to Lightwarden HDR output"
+                                  : (hdr::active() ? "Active via XIVRender" : "Off (Lightwarden handles tone mapping / HDR)"));
+        });
+    }
 
     // --- Prominent Alert Card when any feature needs attention ---
     if (any_issue) {
@@ -1307,6 +1378,24 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                     ImGui::TextWrapped("%s", status.signatures.c_str());
             });
 
+            draw_card("##xiv_vram", "Memory & VRAM guard", base_font, scale, [&](float) {
+                changed |= ImGui::Checkbox("Emergency VRAM mip cap (last resort)", &settings.vram_emergency_mip_cap);
+                tooltip("Strictly a last resort: only engages when DXGI local VRAM usage exceeds 96% of budget. "
+                        "Drops mip 0 on newly loaded 2K/4K+ static compressed textures to prevent VRAM-paging lag spikes, "
+                        "and disengages automatically once VRAM drops below 88%.");
+                const auto vg = vram_guard::stats();
+                if (vg.capped_textures > 0) {
+                    ImGui::TextDisabled("Triggered: capped %llu textures (saved %.1f MB VRAM)%s",
+                                        static_cast<unsigned long long>(vg.capped_textures),
+                                        double(vg.saved_bytes) / (1024.0 * 1024.0),
+                                        vg.emergency_active ? " - active" : " - standby");
+                } else {
+                    ImGui::TextDisabled("%s", vg.enabled
+                                                  ? "Standby: engages only above 96% of DXGI VRAM budget."
+                                                  : "Disabled.");
+                }
+            });
+
             draw_card("##xiv_log", "Logging", base_font, scale, [&](float) {
                 changed |= ImGui::Checkbox("Enable logging", &settings.logging);
                 tooltip("Write XIVRender.log and detailed frame-generation logs. Takes effect immediately; use Save "
@@ -1351,7 +1440,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
 
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.66\n") +
+            std::string details = std::string("XIVRender 0.4.70\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +
