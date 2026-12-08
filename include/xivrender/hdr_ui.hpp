@@ -359,7 +359,7 @@ inline void SealFrame() {
     std::lock_guard lock(s.mutex);
     s.sealed = true;
 }
-inline void EndFrame() {
+inline void EndFrame(bool trim_aggressively = false) {
     auto &s = State();
     std::lock_guard lock(s.mutex);
     s.current.reset();
@@ -367,10 +367,11 @@ inline void EndFrame() {
     s.sealed = false;
     s.paused = false;
     ++s.frame;
-    // Retain masks referenced by deferred command lists. Unreferenced masks
-    // from old output sizes no longer need to occupy video memory.
+    // Retain masks referenced by deferred command lists. Under VRAM pressure,
+    // reclaim unreferenced mask slots much sooner (16 frames vs. 120 frames).
+    const std::uint64_t max_idle = trim_aggressively ? 16u : 120u;
     std::erase_if(s.slots, [&](const auto &slot) {
-        return slot.use_count() == 1 && s.frame - slot->last_used_frame > 120;
+        return slot.use_count() == 1 && s.frame - slot->last_used_frame > max_idle;
     });
 }
 inline void Reset() {

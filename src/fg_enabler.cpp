@@ -1,5 +1,6 @@
 #include "xivrender/fg_backend.hpp"
 #include "xivrender/fg_diagnostics.hpp"
+#include "xivrender/gpu_telemetry.hpp"
 #include "xivrender/ngx_parameters.hpp"
 #include "xivrender/enabler_pacing.hpp"
 #include "xivrender/enabler_camera.hpp"
@@ -486,12 +487,13 @@ class Enabler final : public Backend {
                            std::any_of(groups.begin(), groups.end(), [](const Group &g) { return !g.busy; });
                 })) { error = "Enabler output queue did not retire"; return false; }
             if (!checked(worker_result.load(), "Enabler presentation worker", error)) return false;
-            // Release generated textures only when interpolation is disabled; keep
-            // warm slots allocated across dynamic MFG factor changes so upshifts
-            // never stall on CreateCommittedResource.
-            if (!active) {
+            // Release generated textures when interpolation is disabled, OR under
+            // severe VRAM pressure (>= 90% of budget) so idle higher-factor slots
+            // give VRAM back. Otherwise keep warm slots allocated across dynamic
+            // MFG factor changes so upshifts never stall on CreateCommittedResource.
+            if (!active || gpu_telemetry::vram_pressure() >= 0.90f) {
                 for(auto &g:groups)if(!g.busy)
-                    for(auto &tex:g.generated)tex.Reset();
+                    for(unsigned n=active?count:0;n<g.generated.size();++n)g.generated[n].Reset();
             }
             current = 0;
             while (groups[current].busy) ++current;

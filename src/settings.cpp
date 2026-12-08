@@ -118,6 +118,7 @@ const std::vector<Field> &fields() {
             FIELD("general", "ui_layout", ui_layout),
             FIELD("general", "nr_toggle_key", nr_toggle_key),
             FIELD("general", "nr_toggle_modifiers", nr_toggle_modifiers),
+            FIELD("general", "vram_emergency_mip_cap", vram_emergency_mip_cap),
             FIELD("dlss", "enabled", dlss.enabled),
             FIELD("dlss", "quality", dlss.quality),
             FIELD("dlss", "model_preset", dlss.model_preset),

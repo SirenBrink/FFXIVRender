@@ -1,4 +1,5 @@
 #include "xivrender/hdr.hpp"
+#include "xivrender/gpu_telemetry.hpp"
 #include "xivrender/preview.hpp"
 #include "xivrender/hdr_composition.hpp"
 #include "xivrender/fg_policy.hpp"
@@ -1030,12 +1031,17 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
 }
 void finish_frame() {
     scene::EndFrame();
-    ui::EndFrame();
+    ui::EndFrame(gpu_telemetry::vram_high_pressure());
     auto &s = core();
     std::lock_guard lock(s.mutex);
     s.scene_valid = false;
     s.effects_valid = false;
     s.effects_before_ui = false;
+    if (!active()) {
+        s.scene = {};
+        s.reference = {};
+        s.effects = {};
+    }
 }
 void shutdown() {
     fg_ui = false;

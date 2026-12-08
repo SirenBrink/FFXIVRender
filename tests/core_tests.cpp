@@ -68,6 +68,7 @@ void check_settings(const std::filesystem::path &folder) {
     changed.nr_toggle_key = 0x74;
     changed.nr_toggle_modifiers = 5;
     check(changed.nr.runtime_id == "310.9.16-compat", "Patched 310.9.16 must remain the default");
+    changed.vram_emergency_mip_cap = false;
     changed.dlss.quality = DlssQuality::Performance;
     changed.dlss.model_preset = DlssModelPreset::L;
     changed.dlss.hdr_input = true;

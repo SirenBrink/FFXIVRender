@@ -150,6 +150,9 @@ struct PreviewSettings {
 
 struct Settings {
     bool logging = true;
+    // Last-resort VRAM guard: caps mip 0 on newly loaded 2K/4K+ static BCn
+    // textures ONLY when DXGI local VRAM usage exceeds 96% of budget.
+    bool vram_emergency_mip_cap = true;
     // 0.0 = automatic resolution-based scaling; otherwise explicit multiplier [0.75, 2.0].
     float ui_scale = 0.0f;
     // Menu accent color as 0xRRGGBB (Appearance tab). Default NVIDIA green.

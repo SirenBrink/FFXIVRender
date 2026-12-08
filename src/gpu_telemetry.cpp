@@ -1,9 +1,10 @@
 #include "xivrender/gpu_telemetry.hpp"
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -478,18 +479,26 @@ struct State {
     UINT vendor_id = 0;
     LUID adapter_luid{};
     std::string adapter_name;
+    ComPtr<IDXGIAdapter3> adapter3;
+    ComPtr<IDXGIDevice3> dxgi_device3;
     NvmlBackend nvml;
     AdlBackend adl;
     IgclBackend igcl;
     ULONGLONG last_poll_ms = 0;
+    ULONGLONG last_trim_ms = 0;
     Snapshot cached;
 
     void close_backends() {
         nvml.close();
         adl.close();
         igcl.close();
+        adapter3.Reset();
+        dxgi_device3.Reset();
     }
 };
+
+std::atomic<float> g_vram_pressure{0.0f};
+std::atomic<bool> g_vram_over_budget{false};
 
 State &state() {
     static State *s = new State();
@@ -522,10 +531,15 @@ void attach(ID3D11Device *device) {
     s.vendor_id = desc.VendorId;
     s.adapter_luid = desc.AdapterLuid;
     s.adapter_name = wide_to_utf8(desc.Description);
+    adapter.As(&s.adapter3);
+    dxgi_device.As(&s.dxgi_device3);
     s.cached = Snapshot{};
     s.cached.adapter_name = s.adapter_name;
     s.last_poll_ms = 0;
+    s.last_trim_ms = 0;
     s.attached = true;
+    g_vram_pressure.store(0.0f, std::memory_order_relaxed);
+    g_vram_over_budget.store(false, std::memory_order_relaxed);
 
     if (s.vendor_id == kVendorNvidia)
         s.nvml.init(s.adapter_name);
@@ -555,6 +569,40 @@ Snapshot sample() {
     else if (s.vendor_id == kVendorIntel)
         ok = s.igcl.poll(next);
 
+    if (s.adapter3) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+        if (SUCCEEDED(s.adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi)) &&
+            vmi.Budget > 0) {
+            constexpr double kMiB = 1024.0 * 1024.0;
+            next.has_vram = true;
+            next.vram_used_mb = static_cast<double>(vmi.CurrentUsage) / kMiB;
+            next.vram_budget_mb = static_cast<double>(vmi.Budget) / kMiB;
+            next.vram_pressure = static_cast<float>(static_cast<double>(vmi.CurrentUsage) /
+                                                    static_cast<double>(vmi.Budget));
+            g_vram_pressure.store(next.vram_pressure, std::memory_order_relaxed);
+            const bool prev_over = g_vram_over_budget.load(std::memory_order_relaxed);
+            const bool now_over = prev_over ? (next.vram_pressure >= 0.88f) : (next.vram_pressure >= 0.96f);
+            g_vram_over_budget.store(now_over, std::memory_order_release);
+            // Proactively ask DXGI/D3D11 to trim idle driver allocations when
+            // VRAM approaches budget (throttled to at most once every 10s).
+            if (next.vram_pressure >= 0.92f && s.dxgi_device3 && (s.last_trim_ms == 0 || now - s.last_trim_ms >= 10000)) {
+                s.last_trim_ms = now;
+                s.dxgi_device3->Trim();
+            }
+            ok = true;
+        }
+    }
+
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    if (GlobalMemoryStatusEx(&mem) && mem.ullTotalPhys > 0) {
+        constexpr double kMiB = 1024.0 * 1024.0;
+        next.has_ram = true;
+        next.ram_total_mb = static_cast<double>(mem.ullTotalPhys) / kMiB;
+        next.ram_used_mb = static_cast<double>(mem.ullTotalPhys - mem.ullAvailPhys) / kMiB;
+        ok = true;
+    }
+
     next.available = ok;
     if (ok) {
         s.cached = next;
@@ -562,6 +610,18 @@ Snapshot sample() {
         s.cached = next;
     }
     return s.cached;
+}
+
+float vram_pressure() {
+    return g_vram_pressure.load(std::memory_order_relaxed);
+}
+
+bool vram_high_pressure() {
+    return g_vram_pressure.load(std::memory_order_relaxed) >= 0.85f;
+}
+
+bool vram_over_budget() {
+    return g_vram_over_budget.load(std::memory_order_acquire);
 }
 
 void shutdown() {
@@ -573,7 +633,10 @@ void shutdown() {
     s.adapter_luid = {};
     s.adapter_name.clear();
     s.last_poll_ms = 0;
+    s.last_trim_ms = 0;
     s.cached = Snapshot{};
+    g_vram_pressure.store(0.0f, std::memory_order_relaxed);
+    g_vram_over_budget.store(false, std::memory_order_relaxed);
 }
 
 } // namespace xivrender::gpu_telemetry
