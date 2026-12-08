@@ -86,6 +86,10 @@ def main():
             raise SystemExit('Private DLSS Enabler adaptation differs from its validated hash.')
         payload(root/'build/XIVRender.addon64','XIVRender.addon64')
         payload(root/'build/00_XIVRenderPhase.addon64','00_XIVRenderPhase.addon64')
+        payload(root/'fonts/Inter-Regular.ttf','XIVRender/fonts/Inter-Regular.ttf')
+        payload(root/'fonts/Inter-LICENSE.txt','XIVRender/fonts/Inter-LICENSE.txt')
+        payload(root/'tools/penumbra_tex_optimizer.py','XIVRender/tools/penumbra_tex_optimizer.py')
+        payload(root/'tools/Optimize-Penumbra-Textures.cmd','XIVRender/tools/Optimize-Penumbra-Textures.cmd')
         payload(root/'external/nvapi/License.txt','XIVRender/licenses/NVAPI-LICENSE.txt')
         # FFXIV loads SR from beside ffxiv_dx11.exe. The private runtime copy
         # cannot satisfy that startup dependency if the root DLL was removed.
