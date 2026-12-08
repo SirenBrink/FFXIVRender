@@ -51,4 +51,11 @@ inline bool bridge_ready() {
             return fn();
     return false;
 }
+inline bool suppressed_for_lightwarden() {
+    using Fn = bool(*)();
+    if (auto mod = phase_module())
+        if (auto fn = reinterpret_cast<Fn>(GetProcAddress(mod, "XIVRenderRestSuppressedForLightwarden")))
+            return fn();
+    return false;
+}
 }

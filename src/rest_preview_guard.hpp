@@ -10,9 +10,20 @@
 namespace preview_guard {
 thread_local unsigned private_depth=0;
 inline std::atomic<bool> ready{false};
+inline std::atomic<bool> suppressed_for_lightwarden{false};
 inline std::atomic<uint64_t> suppressed{0};
 inline std::atomic<uint64_t> forwarded{0};
 inline std::atomic<HMODULE> owner{nullptr};
+
+inline bool lightwarden_loaded() {
+    if (suppressed_for_lightwarden.load(std::memory_order_relaxed))
+        return true;
+    const bool found = GetModuleHandleW(L"Lightwarden.addon64") != nullptr ||
+                       GetModuleHandleW(L"Lightwarden.addon") != nullptr;
+    if (found)
+        suppressed_for_lightwarden.store(true, std::memory_order_release);
+    return found;
+}
 inline std::mutex mutex;
 inline std::vector<void*> callbacks;
 inline std::vector<void(*)()> resetters;
@@ -48,7 +59,7 @@ template<class R,class... A> struct Bank<R(*)(A...)>{
     inline static std::array<std::atomic<Fn>,32> originals{};
     inline static size_t count=0;
     template<size_t I> static R call(A... args){
-        if(private_depth || foreign_device(args...)){++suppressed;if constexpr(!std::is_void_v<R>)return R{};else return;}
+        if(private_depth || foreign_device(args...) || lightwarden_loaded()){++suppressed;if constexpr(!std::is_void_v<R>)return R{};else return;}
         if(auto fn=originals[I].load()){++forwarded;return fn(std::forward<A>(args)...);}
         if constexpr(!std::is_void_v<R>)return R{};
     }
@@ -76,7 +87,19 @@ template<class Fn>void protect(void* callback){
     }
 }
 void register_event(reshade::addon_event event,void* callback){
-    if(from_rest(callback))switch(event){
+    if(from_rest(callback)){
+        // Lightwarden loads alphabetically before REST and provides its own pre-UI
+        // ReShade pass. Drop REST registrations automatically so users never need
+        // to manually disable/rename REST or restart the game.
+        if(lightwarden_loaded()){
+            static std::atomic<bool> logged{false};
+            if(!logged.exchange(true,std::memory_order_relaxed))
+                reshade::log::message(reshade::log::level::info,
+                    "XIVRenderPhase: Lightwarden detected; automatically disabling ReshadeEffectShaderToggler (REST) for this session.");
+            ++suppressed;
+            return;
+        }
+        switch(event){
 #define GUARD(e) case reshade::addon_event::e:protect<reshade::addon_event_traits<reshade::addon_event::e>::decl>(callback);break
         GUARD(init_device);GUARD(destroy_device);
         GUARD(init_effect_runtime);GUARD(destroy_effect_runtime);
@@ -87,11 +110,15 @@ void register_event(reshade::addon_event event,void* callback){
         GUARD(reshade_open_overlay);GUARD(reshade_overlay_uniform_variable);GUARD(reshade_overlay_technique);
 #undef GUARD
         default:break;
+        }
     }
     original_register(event,callback);
 }
 void register_overlay(const char* name,void(*callback)(reshade::api::effect_runtime*)){
-    if(from_rest(reinterpret_cast<void*>(callback)))protect<decltype(callback)>(reinterpret_cast<void*>(callback));
+    if(from_rest(reinterpret_cast<void*>(callback))){
+        if(lightwarden_loaded()){++suppressed;return;}
+        protect<decltype(callback)>(reinterpret_cast<void*>(callback));
+    }
     original_overlay(name,callback);
 }
 void remove_callbacks(){

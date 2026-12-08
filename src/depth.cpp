@@ -2,6 +2,7 @@
 // Adapted from OptiScaler misc/FfxivReShadeDepth.cpp (SirenBrink fork).
 #include <xivrender/depth.hpp>
 #include <xivrender/app.hpp>
+#include <xivrender/lightwarden_compat.hpp>
 #include <xivrender/depth_effect_cache.hpp>
 #include <xivrender/guide_motion.hpp>
 #include <xivrender/rtgi_scale.hpp>
@@ -180,6 +181,10 @@ void begin_effects(api::effect_runtime *runtime, api::command_list *, api::resou
     // with fixed-ratio DLSS; compact storage is not their full contract.
     if(effects.output_sized && !effects.manual) data.output_sized_consumer=true;
     if(!automatic) return;
+    if (lightwarden::present()) {
+        data.message = "Deferred to Lightwarden depth (Generic Depth retained)";
+        return;
+    }
     if (!effects.texture.handle) {
         data.message = "Waiting for a compiled ReShade depth texture";
         return;

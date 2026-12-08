@@ -17,6 +17,7 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION = "Rejects HUD isolatio
 extern "C" __declspec(dllexport) void XIVRenderRestBegin(std::uint64_t frame) { active_frame.store(frame); }
 extern "C" __declspec(dllexport) std::uint64_t XIVRenderRestFrame() { return active_frame.load(); }
 extern "C" __declspec(dllexport) bool XIVRenderPreviewBridgeReady(){return preview_guard::available();}
+extern "C" __declspec(dllexport) bool XIVRenderRestSuppressedForLightwarden(){return preview_guard::suppressed_for_lightwarden.load(std::memory_order_acquire);}
 extern "C" __declspec(dllexport) void XIVRenderPreviewScope(bool enter){if(enter)++preview_guard::private_depth;else if(preview_guard::private_depth)--preview_guard::private_depth;}
 extern "C" __declspec(dllexport) uint64_t XIVRenderPreviewSuppressed(){return preview_guard::suppressed.load();}
 extern "C" __declspec(dllexport) uint64_t XIVRenderPreviewForwarded(){return preview_guard::forwarded.load();}
