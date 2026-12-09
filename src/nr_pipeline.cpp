@@ -504,8 +504,27 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                                  !double_buffer))
             return s.fail(error);
         const auto runtime = s.root / L"XIVRender/runtime";
+        auto nr_dll = runtime / L"nr" / std::filesystem::path(cfg.runtime_id) / L"nvngx_dlssnr.dll";
+        {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(nr_dll, ec)) {
+                const bool want_310_8 = cfg.runtime_id.starts_with("310.8");
+                const wchar_t *fallbacks[] = {
+                    want_310_8 ? L"310.8-compat" : L"310.9.16-compat",
+                    want_310_8 ? L"310.8.0" : L"310.9.16",
+                    want_310_8 ? L"310.8" : L"310.9.16-compat",
+                };
+                for (const wchar_t *dir : fallbacks) {
+                    const auto candidate = runtime / L"nr" / dir / L"nvngx_dlssnr.dll";
+                    if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
+                        nr_dll = candidate;
+                        break;
+                    }
+                }
+            }
+        }
         EngineConfig options{runtime / L"XIVRender_nvngx.dll_nr.dll",
-                             runtime / L"nr" / std::filesystem::path(cfg.runtime_id) / L"nvngx_dlssnr.dll",
+                             nr_dll,
                              s.root / L"XIVRender/cache/nr", target.width, target.height};
         options.passes = target.passes;
         options.profiles = profiles;

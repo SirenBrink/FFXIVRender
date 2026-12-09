@@ -52,6 +52,10 @@ struct FrameGenerationSettings {
     bool reflex = true;
     LatencyReduction latency = LatencyReduction::Automatic;
     bool xefg_unlock = true;
+    bool dlssg_hud_interpolation = false;
+    bool xefg_hud_interpolation = false;
+    bool fsr_hud_interpolation = false;
+    bool force_borderless = false;
     bool fsr_mfg = false;
     bool operator==(const FrameGenerationSettings &) const = default;
 };
@@ -150,9 +154,9 @@ struct PreviewSettings {
 
 struct Settings {
     bool logging = true;
-    // Last-resort VRAM guard: caps mip 0 on newly loaded 2K/4K+ static BCn
-    // textures ONLY when DXGI local VRAM usage exceeds 96% of budget.
-    bool vram_emergency_mip_cap = true;
+    // Last-resort VRAM guard (opt-in): caps mip 0 on newly loaded 2K/4K+ static
+    // BCn textures ONLY when DXGI local VRAM usage exceeds 96% of budget.
+    bool vram_emergency_mip_cap = false;
     // 0.0 = automatic resolution-based scaling; otherwise explicit multiplier [0.75, 2.0].
     float ui_scale = 0.0f;
     // Menu accent color as 0xRRGGBB (Appearance tab). Default NVIDIA green.

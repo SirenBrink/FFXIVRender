@@ -546,6 +546,12 @@ bool read_fg_camera(std::uintptr_t at, fg::Camera &c, std::string &reason) {
         reason = "orthographic native camera";
         return false;
     }
+    // Some camera plugins and game views store vertical FOV in degrees (e.g. 45)
+    // while keeping a valid perspective projection matrix. Derive radians from
+    // projection[5] = 1 / tan(vfov / 2) before validating the lens.
+    if (!(c.fov > .05f && c.fov < 3.1f) && c.projection[5] > .05f && std::isfinite(c.projection[5])) {
+        c.fov = 2.0f * std::atan(1.0f / c.projection[5]);
+    }
     if (!(c.near_plane > 0 && c.near_plane < 100 && c.fov > .05f && c.fov < 3.1f && c.aspect > .25f &&
           c.aspect < 8)) {
         reason = "invalid native lens";

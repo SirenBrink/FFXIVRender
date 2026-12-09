@@ -139,6 +139,10 @@ const std::vector<Field> &fields() {
             FIELD("frame_generation", "reflex", fg.reflex),
             FIELD("frame_generation", "latency", fg.latency),
             FIELD("frame_generation", "xefg_unlock", fg.xefg_unlock),
+            FIELD("frame_generation", "dlssg_hud_interpolation", fg.dlssg_hud_interpolation),
+            FIELD("frame_generation", "xefg_hud_interpolation", fg.xefg_hud_interpolation),
+            FIELD("frame_generation", "fsr_hud_interpolation", fg.fsr_hud_interpolation),
+            FIELD("frame_generation", "force_borderless", fg.force_borderless),
             FIELD("frame_generation", "fsr_mfg", fg.fsr_mfg),
             FIELD("neural_rendering", "runtime_id", nr.runtime_id),
             FIELD("neural_rendering", "enabled", nr.enabled),
@@ -286,6 +290,11 @@ std::vector<std::string> normalize_settings(Settings &settings) {
         })) {
         settings.nr.runtime_id = defaults.nr.runtime_id;
         warnings.emplace_back("neural_rendering.runtime_id: invalid runtime identifier; default restored");
+    } else if (settings.nr.runtime_id == "310.8" || settings.nr.runtime_id == "310.8.0" ||
+               settings.nr.runtime_id == "310.8.0-compat") {
+        settings.nr.runtime_id = "310.8-compat";
+    } else if (settings.nr.runtime_id == "310.9" || settings.nr.runtime_id == "310.9.16") {
+        settings.nr.runtime_id = "310.9.16-compat";
     }
     range(settings.nr.passes, 1u, 8u, defaults.nr.passes, "neural_rendering.passes");
     const auto validate_profile = [&](NrPassProfile &p, const NrPassProfile &fallback,

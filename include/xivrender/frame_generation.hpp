@@ -85,7 +85,8 @@ class Presenter {
         return std::unique_lock<std::recursive_mutex>(presentation_mutex_);
     }
     bool initialize(ID3D11Device *, IDXGIFactory *, HWND, const DXGI_SWAP_CHAIN_DESC &, DXGI_FORMAT,
-                    std::string &);
+                    std::string &, bool external_hdr = false);
+    void set_external_color_space(DXGI_COLOR_SPACE_TYPE space);
     IDXGISwapChain4 *chain() const;
     ID3D12Device *device() const {
         return device12_.Get();
@@ -123,6 +124,9 @@ class Presenter {
     BudgetQuery query_budget_;
     std::uint64_t next_budget_check_ = 0;
     std::uint64_t generation_ = 0;
+    bool external_hdr_ = false;
+    DXGI_FORMAT external_format_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_COLOR_SPACE_TYPE external_color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     bool initialize_locked(ID3D11Device *, IDXGIFactory *, HWND, const DXGI_SWAP_CHAIN_DESC &, DXGI_FORMAT,
                            const Settings &, std::string &);
 };

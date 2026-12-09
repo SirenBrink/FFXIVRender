@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <MinHook.h>
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -11,18 +17,77 @@ namespace preview_guard {
 thread_local unsigned private_depth=0;
 inline std::atomic<bool> ready{false};
 inline std::atomic<bool> suppressed_for_lightwarden{false};
+inline std::atomic<int> lightwarden_on_disk{-1};
 inline std::atomic<uint64_t> suppressed{0};
 inline std::atomic<uint64_t> forwarded{0};
 inline std::atomic<HMODULE> owner{nullptr};
 
+inline bool addon_disabled_in_reshade_ini(const std::filesystem::path &dir, const std::string &needle_lower) {
+    std::ifstream in(dir / L"ReShade.ini");
+    if (!in.is_open())
+        return false;
+    bool in_addon_section = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto start = line.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos || line[start] == ';' || line[start] == '#')
+            continue;
+        if (line[start] == '[') {
+            const auto end = line.find(']', start + 1);
+            std::string sec = end != std::string::npos ? line.substr(start + 1, end - start - 1) : std::string{};
+            for (char &c : sec) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            in_addon_section = (sec == "addon");
+            continue;
+        }
+        if (!in_addon_section)
+            continue;
+        const auto eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        std::string key = line.substr(start, eq - start);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+        for (char &c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (key == "disabledaddons") {
+            std::string val = line.substr(eq + 1);
+            for (char &c : val) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return val.find(needle_lower) != std::string::npos;
+        }
+    }
+    return false;
+}
+
 inline bool lightwarden_loaded() {
     if (suppressed_for_lightwarden.load(std::memory_order_relaxed))
         return true;
-    const bool found = GetModuleHandleW(L"Lightwarden.addon64") != nullptr ||
-                       GetModuleHandleW(L"Lightwarden.addon") != nullptr;
-    if (found)
+    if (GetModuleHandleW(L"Lightwarden.addon64") != nullptr ||
+        GetModuleHandleW(L"Lightwarden.addon") != nullptr) {
         suppressed_for_lightwarden.store(true, std::memory_order_release);
-    return found;
+        return true;
+    }
+    // ReShade may load REST before Lightwarden depending on directory order.
+    // Check once whether Lightwarden.addon64 is present and enabled on disk.
+    int disk = lightwarden_on_disk.load(std::memory_order_relaxed);
+    if (disk < 0) {
+        disk = 0;
+        HMODULE self = nullptr;
+        wchar_t path[32768]{};
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&lightwarden_loaded), &self) &&
+            GetModuleFileNameW(self, path, 32768)) {
+            const auto dir = std::filesystem::path(path).parent_path();
+            std::error_code ec;
+            const bool exists = std::filesystem::is_regular_file(dir / L"Lightwarden.addon64", ec) ||
+                                std::filesystem::is_regular_file(dir / L"Lightwarden.addon", ec);
+            if (exists && !addon_disabled_in_reshade_ini(dir, "lightwarden"))
+                disk = 1;
+        }
+        lightwarden_on_disk.store(disk, std::memory_order_release);
+    }
+    if (disk != 0) {
+        suppressed_for_lightwarden.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
 }
 inline std::mutex mutex;
 inline std::vector<void*> callbacks;
@@ -46,7 +111,9 @@ bool from_rest(void* address){
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCWSTR>(address),&module)||!GetModuleFileNameW(module,path,32768))return false;
     auto name=wcsrchr(path,L'\\');name=name?name+1:path;
-    if(_wcsicmp(name,L"ReshadeEffectShaderToggler.addon64")&&_wcsicmp(name,L"ReshadeEffectShaderToggler.addon"))return false;
+    std::wstring lower(name);
+    for(wchar_t &ch:lower) ch=static_cast<wchar_t>(std::towlower(ch));
+    if(lower.find(L"shadertoggler")==std::wstring::npos)return false;
     owner=module;return true;
 }
 

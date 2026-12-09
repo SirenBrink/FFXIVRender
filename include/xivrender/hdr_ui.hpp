@@ -107,9 +107,10 @@ inline void BeforeDraw(ID3D11DeviceContext *c, F &&draw,
         // Capture third-party ImGui/overlay UI draws (e.g. Dalamud windows)
         // rendered directly onto the swapchain backbuffer so HDR highlights,
         // ReShade gain, and Frame Generation do not bleed through them.
+        const bool on_active_ui_target =
+            known_ui_frame == current_frame && known_ui_target && native.Get() == known_ui_target;
         const bool target_matches =
-            (known_backbuffer && native.Get() == known_backbuffer) ||
-            (known_ui_frame == current_frame && known_ui_target && native.Get() == known_ui_target);
+            (known_backbuffer && native.Get() == known_backbuffer) || on_active_ui_target;
         if (!target_matches)
             return;
         D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -122,7 +123,12 @@ inline void BeforeDraw(ID3D11DeviceContext *c, F &&draw,
             return;
         D3D11_RASTERIZER_DESC rsd{};
         rs->GetDesc(&rsd);
-        if (rsd.CullMode != D3D11_CULL_NONE || !rsd.ScissorEnable || rsd.FillMode != D3D11_FILL_SOLID)
+        // Before the game's 2D UI pass starts, require ImGui/Dalamud's scissor+cull-none signature.
+        // Once tagged UI draws have started on the active UI target, also capture FFXIV's own
+        // untagged 2D UI / nameplate draws (which use alpha blending without scissor).
+        if (rsd.FillMode != D3D11_FILL_SOLID)
+            return;
+        if (!on_active_ui_target && (rsd.CullMode != D3D11_CULL_NONE || !rsd.ScissorEnable))
             return;
     }
     std::array<ComPtr<ID3D11ShaderResourceView>, 8> inputs;
@@ -335,6 +341,11 @@ inline void BeforeExecute(ID3D11DeviceContext *context, const std::vector<std::s
             std::uint64_t(mask->width) * mask->height >= std::uint64_t(s.current->width) * s.current->height)
             s.current = mask;
     }
+}
+inline bool HasDrawsThisFrame(UINT width, UINT height) {
+    auto &s = State();
+    std::lock_guard lock(s.mutex);
+    return s.current != nullptr && s.current->width == width && s.current->height == height;
 }
 inline Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> Mask(ID3D11Device *device, UINT width, UINT height) {
     auto &s = State();

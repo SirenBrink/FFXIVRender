@@ -161,7 +161,17 @@ void tooltip(const char *text) {
     }
 }
 
-void draw_status_pill(const char *label, const std::string &state, ImVec4 color, float scale) {
+float measure_status_pill_width(const char *label, const std::string &state, float scale) {
+    const float pad_x = 9.0f * scale;
+    const float dot_r = 3.5f * scale;
+    const float dot_gap = 6.0f * scale;
+    const std::string text = std::string(label) + ": " + state;
+    const ImVec2 text_size = ImGui::CalcTextSize(text.c_str());
+    return pad_x * 2.0f + dot_r * 2.0f + dot_gap + text_size.x;
+}
+
+void draw_status_pill(const char *label, const std::string &state, ImVec4 color, float scale,
+                      float max_w = 0.0f) {
     auto *draw = ImGui::GetWindowDrawList();
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const float pad_x = 9.0f * scale;
@@ -171,7 +181,8 @@ void draw_status_pill(const char *label, const std::string &state, ImVec4 color,
 
     std::string text = std::string(label) + ": " + state;
     const ImVec2 text_size = ImGui::CalcTextSize(text.c_str());
-    const ImVec2 pill_size(pad_x * 2.0f + dot_r * 2.0f + dot_gap + text_size.x,
+    const float natural_w = pad_x * 2.0f + dot_r * 2.0f + dot_gap + text_size.x;
+    const ImVec2 pill_size(max_w > 0.0f ? std::min(natural_w, max_w) : natural_w,
                            pad_y * 2.0f + text_size.y);
 
     const ImU32 bg = ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, 0.14f));
@@ -183,9 +194,24 @@ void draw_status_pill(const char *label, const std::string &state, ImVec4 color,
     draw->AddRectFilled(pos, br, bg, pill_size.y * 0.5f);
     draw->AddRect(pos, br, border, pill_size.y * 0.5f, 0, 1.0f);
     draw->AddCircleFilled(ImVec2(pos.x + pad_x + dot_r, pos.y + pill_size.y * 0.5f), dot_r, dot);
+    draw->PushClipRect(ImVec2(pos.x + pad_x, pos.y), ImVec2(br.x - pad_x * 0.5f, br.y), true);
     draw->AddText(ImVec2(pos.x + pad_x + dot_r * 2.0f + dot_gap, pos.y + pad_y), txt, text.c_str());
+    draw->PopClipRect();
 
     ImGui::Dummy(pill_size);
+}
+
+void draw_status_pill_wrapped(const char *label, const std::string &state, ImVec4 color, float scale,
+                              float inner_w, float &row_x) {
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float pill_w = std::min(inner_w, measure_status_pill_width(label, state, scale));
+    if (row_x > 0.0f && row_x + spacing + pill_w <= inner_w) {
+        ImGui::SameLine();
+        row_x += spacing + pill_w;
+    } else {
+        row_x = pill_w;
+    }
+    draw_status_pill(label, state, color, scale, inner_w);
 }
 
 // Renders a rounded surface card using an auto-sizing border child so every
@@ -495,7 +521,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         ImGui::TextUnformatted("XIVRender");
         ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::TextDisabled("v0.4.70");
+        ImGui::TextDisabled("v0.4.79");
 
         // Right-aligned layout switch + UI Scale, measured from the real font so nothing is cut off.
         // If they don't fit beside the title they move to their own line; if the window is too
@@ -585,6 +611,9 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         if (hdr_issue) {
             hdr_pill = "Failed";
             hdr_col = Palette::StatusErr;
+        } else if (lightwarden::hdr_deferred() || hdr::external_passthrough()) {
+            hdr_pill = lightwarden::present() ? "Lightwarden" : "External HDR";
+            hdr_col = Palette::StatusOk;
         } else if (hdr::active()) {
             const auto opt = hdr::options();
             hdr_pill = opt.output == HdrOutput::ScRgb16Float ? "scRGB" : "HDR10 PQ";
@@ -594,13 +623,11 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
             hdr_col = Palette::StatusWarn;
         }
 
-        draw_status_pill("DLSS", dlss_pill, dlss_col, scale);
-        ImGui::SameLine();
-        draw_status_pill("FG", fg_pill, fg_col, scale);
-        ImGui::SameLine();
-        draw_status_pill("NR", nr_pill, nr_col, scale);
-        ImGui::SameLine();
-        draw_status_pill("HDR", hdr_pill, hdr_col, scale);
+        float pill_row_x = 0.0f;
+        draw_status_pill_wrapped("DLSS", dlss_pill, dlss_col, scale, inner_w, pill_row_x);
+        draw_status_pill_wrapped("FG", fg_pill, fg_col, scale, inner_w, pill_row_x);
+        draw_status_pill_wrapped("NR", nr_pill, nr_col, scale, inner_w, pill_row_x);
+        draw_status_pill_wrapped("HDR", hdr_pill, hdr_col, scale, inner_w, pill_row_x);
         const double live_real_fps =
             (fg_state.available && fg_state.rate_measured && fg_state.real_fps > 0.0) ? fg_state.real_fps
                                                                                       : double(status.real_fps);
@@ -616,8 +643,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 std::snprintf(fbuf, sizeof(fbuf), "FG %.0f (%uX)", double(fg_state.displayed_fps), fg_state.factor);
             else
                 std::snprintf(fbuf, sizeof(fbuf), "Real %.0f", live_real_fps);
-            ImGui::SameLine();
-            draw_status_pill("FPS", fbuf, Palette::StatusOk, scale);
+            draw_status_pill_wrapped("FPS", fbuf, Palette::StatusOk, scale, inner_w, pill_row_x);
         }
         const auto gpu = gpu_telemetry::sample();
         const auto vguard = vram_guard::stats();
@@ -653,8 +679,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 gpu_pill += buf;
             }
             if (!gpu_pill.empty()) {
-                ImGui::SameLine();
-                draw_status_pill("SYS", gpu_pill, gpu_col, scale);
+                draw_status_pill_wrapped("SYS", gpu_pill, gpu_col, scale, inner_w, pill_row_x);
                 if (ImGui::IsItemHovered()) {
                     std::string tip = gpu.adapter_name.empty() ? "Active GPU" : gpu.adapter_name;
                     if (!gpu.provider.empty()) tip += " (" + gpu.provider + ")";
@@ -689,6 +714,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
     if (lightwarden::present()) {
         draw_card("##xiv_lightwarden", "Lightwarden Companion Mode (Automatic)", base_font, scale, [&](float) {
             ImGui::TextWrapped("Lightwarden.addon64 detected. XIVRender is automatically coordinating settings:");
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::BulletText("REST: %s",
                               rest::suppressed_for_lightwarden()
                                   ? "Automatically disabled for this session (no restart needed)"
@@ -703,6 +729,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                               lightwarden::hdr_deferred()
                                   ? "Automatically deferred to Lightwarden HDR output"
                                   : (hdr::active() ? "Active via XIVRender" : "Off (Lightwarden handles tone mapping / HDR)"));
+            ImGui::PopTextWrapPos();
         });
     }
 
@@ -875,11 +902,16 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
             ImGui::Dummy(ImVec2(0.0f, 4.0f * scale));
 
             draw_card("##xiv_fg_ctrl", "Frame generation & pacing", base_font, scale, [&](float) {
-                changed |= ImGui::Checkbox("Enable frame generation", &settings.fg.enabled);
+                if (ImGui::Checkbox("Enable frame generation", &settings.fg.enabled)) {
+                    if (settings.fg.enabled && settings.fg.backend == FrameGeneration::Off)
+                        settings.fg.backend = FrameGeneration::DlssG;
+                    changed = true;
+                }
                 const char *fg_names[]{"Off", "NVIDIA DLSS-G", "Intel XeFG", "AMD FSR FG"};
                 int fg_backend = std::clamp(int(settings.fg.backend), 0, 3);
                 if (ImGui::Combo("Frame generation provider", &fg_backend, fg_names, IM_ARRAYSIZE(fg_names))) {
                     settings.fg.backend = static_cast<FrameGeneration>(fg_backend);
+                    settings.fg.enabled = fg_backend != 0;
                     settings.fg.factor =
                         std::min(settings.fg.factor, fg_backend == 3 ? (settings.fg.fsr_mfg ? 6u : 2u) : 6u);
                     changed = true;
@@ -897,6 +929,11 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                         settings.hdr.output == HdrOutput::ScRgb16Float)
                         ImGui::TextColored(Palette::StatusWarn,
                                            "FSR MFG needs 10-bit HDR/PQ. Classic FSR 2X also supports scRGB.");
+                    changed |= ImGui::Checkbox("Interpolate HUD & UI (FSR FG)", &settings.fg.fsr_hud_interpolation);
+                    tooltip("Off (default): passes HUDless color (Classic FSR 2X) or composites the native UI mask "
+                            "(FSR MFG) so HUD and nameplates stay crisp without ghosting (moving HUD updates at base "
+                            "FPS). On: omits HUDless/UI compositing so FSR interpolates the full backbuffer including "
+                            "HUD and nameplates at the full generated framerate. Changes live.");
                 }
                 if (settings.fg.backend == FrameGeneration::DlssG) {
                     const char *presets[]{"Automatic", "Preset A", "Preset B", "Preset C"};
@@ -908,19 +945,33 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                     tooltip("Applies at a drained presentation boundary using verified native runtime hooks.");
                     if (!fg_state.preset_status.empty())
                         ImGui::TextDisabled("%s", fg_state.preset_status.c_str());
+                    changed |= ImGui::Checkbox("Interpolate HUD & UI (DLSS-G)", &settings.fg.dlssg_hud_interpolation);
+                    tooltip("Off (default): sends HUDless color + UI alpha mask to Streamline so HUD and nameplates "
+                            "stay crisp without ghosting (moving HUD updates at base FPS). On: omits HUDless/UI tags "
+                            "so DLSS-G interpolates the full backbuffer including HUD and nameplates at the full "
+                            "generated framerate. Changes live.");
                 }
                 if (settings.fg.backend == FrameGeneration::XeFG) {
                     changed |= ImGui::Checkbox("Enable verified XeFG 6X unlock", &settings.fg.xefg_unlock);
                     tooltip("Uses the verified 1.3.1.78 provider and generated-frame pacing. Changes retire and "
                             "recreate the provider live.");
+                    changed |= ImGui::Checkbox("Interpolate HUD & UI (XeFG)", &settings.fg.xefg_hud_interpolation);
+                    tooltip("Off (default): enables XeFG UI Composition (BACKBUFFER_HUDLESS_UITEXTURE) with an "
+                            "explicit UI mask + HUDless layer so HUD, opaque panels, and nameplates stay crisp "
+                            "without ghosting or bleed-through (moving HUD updates at base FPS). On: disables XeFG UI "
+                            "Composition so XeFG interpolates HUD and nameplates at the full generated framerate "
+                            "(matches OptiScaler's HUDless UI). Changes live.");
                 }
+                changed |= ImGui::Checkbox("Force borderless fullscreen", &settings.fg.force_borderless);
+                tooltip("Converts exclusive fullscreen to borderless windowed (matching OptiScaler's Force Borderless). "
+                        "Prevents exclusive-fullscreen mode switches that disable XeFG/DLSS-G or break overlays. "
+                        "Applies live and on startup.");
 
                 int fg_limit = settings.fg.backend == FrameGeneration::FsrFG  ? (settings.fg.fsr_mfg ? 6 : 2)
-                             : settings.fg.backend == FrameGeneration::XeFG   ? (settings.fg.xefg_unlock ? 6 : 2)
+                             : settings.fg.backend == FrameGeneration::XeFG   ? (settings.fg.xefg_unlock ? 6 : 4)
                                                                               : 6;
-                if (settings.fg.backend == FrameGeneration::FsrFG && settings.fg.fsr_mfg && fg_state.available &&
-                    fg_state.provider == FrameGeneration::FsrFG && fg_state.maximum >= 3)
-                    fg_limit = std::min(fg_limit, int(fg_state.maximum));
+                if (fg_state.available && fg_state.provider == settings.fg.backend && fg_state.maximum >= 2)
+                    fg_limit = std::clamp(int(fg_state.maximum), 2, 6);
 
                 int fg_factor = std::clamp(int(settings.fg.factor), 2, fg_limit);
                 if (ImGui::SliderInt("FG multiplier", &fg_factor, 2, fg_limit, "%dX")) {
@@ -1071,8 +1122,11 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 tooltip("Stabilizes PreSR residual edits (and Post-SR when the filter above is enabled) using motion, "
                         "depth and clean-scene history.");
 
-                const char *nr_versions[]{"310.9.16 (compatibility)", "310.8 (compatibility)"};
-                int nr_version = settings.nr.runtime_id == "310.8-compat" ? 1 : 0;
+                const char *nr_versions[]{"310.9.16 (compatibility)", "310.8.0 (compatibility)"};
+                const bool is_310_8 = settings.nr.runtime_id == "310.8-compat" ||
+                                      settings.nr.runtime_id == "310.8" ||
+                                      settings.nr.runtime_id == "310.8.0";
+                int nr_version = is_310_8 ? 1 : 0;
                 if (ImGui::Combo("NR version", &nr_version, nr_versions, IM_ARRAYSIZE(nr_versions))) {
                     settings.nr.runtime_id = nr_version ? "310.8-compat" : "310.9.16-compat";
                     changed = true;
@@ -1210,7 +1264,17 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                     draw_issue_callout("HDR", hdr_health.category, hdr_health.detail, hdr_health.remediation,
                                        0, 0, true, "Retry HDR", &hdr::retry);
                 }
-                if (hdr::display_settings(settings).enabled != hdr::active()) {
+                if (lightwarden::hdr_deferred() || hdr::external_passthrough()) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, Palette::StatusOk);
+                    ImGui::TextWrapped("%s",
+                                       lightwarden::present()
+                                           ? "Lightwarden's HDR swapchain is active; XIVRender passes it through "
+                                             "untouched (including for Frame Generation). Disable Lightwarden HDR to "
+                                             "use XIVRender HDR instead."
+                                           : "An external HDR swapchain is active; XIVRender passes it through "
+                                             "untouched to avoid double tone mapping.");
+                    ImGui::PopStyleColor();
+                } else if (hdr::display_settings(settings).enabled != hdr::active()) {
                     ImGui::TextColored(Palette::StatusWarn,
                                        "Output change is pending. If it cannot be applied, the previous output is "
                                        "retained.");
@@ -1440,7 +1504,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
 
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.70\n") +
+            std::string details = std::string("XIVRender 0.4.79\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +

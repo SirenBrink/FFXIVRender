@@ -5,6 +5,7 @@
 #include "xivrender/d3d11_work.hpp"
 #include "xivrender/d3d12_identity.hpp"
 #include "xivrender/d3d11_identity.hpp"
+#include "xivrender/lightwarden_compat.hpp"
 #include <dxgi1_6.h>
 #include <MinHook.h>
 #include <atomic>
@@ -17,6 +18,34 @@ namespace xivrender::hdr {
 using Microsoft::WRL::ComPtr;
 namespace {
 thread_local std::string setup_failure;
+bool is_hdr_format(DXGI_FORMAT format) {
+    return format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+}
+void apply_borderless_window(HWND window) {
+    if (!window || !IsWindow(window))
+        return;
+    const HMONITOR mon = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi))
+        return;
+    const RECT &r = mi.rcMonitor;
+    const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+    const LONG_PTR want_style = (style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)) | WS_POPUP;
+    const LONG_PTR ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    const LONG_PTR want_ex = ex & ~(WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+    RECT cur{};
+    GetWindowRect(window, &cur);
+    const bool rect_matches = cur.left == r.left && cur.top == r.top && cur.right == r.right && cur.bottom == r.bottom;
+    if (style != want_style || ex != want_ex || !rect_matches) {
+        if (style != want_style)
+            SetWindowLongPtrW(window, GWL_STYLE, want_style);
+        if (ex != want_ex)
+            SetWindowLongPtrW(window, GWL_EXSTYLE, want_ex);
+        SetWindowPos(window, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    }
+}
 HRESULT fail(HRESULT hr, const char *where) {
     std::ostringstream line;
     line << where << " (HRESULT 0x" << std::hex << std::setw(8) << std::setfill('0') << unsigned(hr) << ')';
@@ -67,9 +96,11 @@ class CaptureOutput {
     bool requested = false;
     UINT width = 0, height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 public:
     void present(ID3D11Device *device, ID3D11DeviceContext *context, HWND window,
-                 ID3D11RenderTargetView *source, DXGI_FORMAT output_format, UINT w, UINT h) {
+                 ID3D11RenderTargetView *source, DXGI_FORMAT output_format, DXGI_COLOR_SPACE_TYPE output_space,
+                 UINT w, UINT h) {
         const auto now = GetTickCount64();
         if (now >= next_poll) {
             next_poll = now + 500;
@@ -85,8 +116,9 @@ public:
             if (!requested) capture.Reset();
         }
         if (!requested || !source) return;
-        const bool reconfigure = !capture || format != output_format || width != w || height != h;
-        if (capture && reconfigure) {
+        const bool reconfigure =
+            !capture || format != output_format || color_space != output_space || width != w || height != h;
+        if (capture && (format != output_format || width != w || height != h)) {
             if (FAILED(capture->ResizeBuffers(0, w, h, output_format, 0))) capture.Reset();
         }
         if (!capture) {
@@ -111,15 +143,11 @@ public:
         }
         if (reconfigure) {
             ComPtr<IDXGISwapChain3> modern;
-            const auto space = output_format == DXGI_FORMAT_R16G16B16A16_FLOAT
-                                   ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-                                   : output_format == DXGI_FORMAT_R10G10B10A2_UNORM
-                                         ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-                                         : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-            if (SUCCEEDED(capture.As(&modern))) modern->SetColorSpace1(space);
+            if (SUCCEEDED(capture.As(&modern))) modern->SetColorSpace1(output_space);
             width = w;
             height = h;
             format = output_format;
+            color_space = output_space;
         }
         ComPtr<ID3D11Texture2D> destination;
         if (FAILED(capture->GetBuffer(0, IID_PPV_ARGS(&destination)))) { retry(now); return; }
@@ -190,6 +218,8 @@ class Output final : public IDXGISwapChain4 {
     DXGI_SWAP_CHAIN_DESC logical{};
     bool pq = true;
     bool is_hdr = true;
+    bool external_hdr = false;
+    DXGI_COLOR_SPACE_TYPE external_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     DXGI_FORMAT output_format = DXGI_FORMAT_UNKNOWN;
     std::unique_ptr<fg::Presenter> generator;
     std::uint64_t generator_generation = 0;
@@ -205,8 +235,13 @@ class Output final : public IDXGISwapChain4 {
         if (FAILED(hr))
             return fail(hr, "HDR swapchain description");
         output_format = actual.BufferDesc.Format;
-        is_hdr = output_format == DXGI_FORMAT_R10G10B10A2_UNORM ||
-                 output_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        external_hdr = is_hdr_format(logical.BufferDesc.Format);
+        // XIVRender HDR encoding only runs when we own the SDR->HDR conversion.
+        // When an upstream addon (e.g. Lightwarden) already supplied an HDR/10-bit
+        // swapchain, pass it straight through without double-encoding PQ.
+        is_hdr = !external_hdr &&
+                 (output_format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+                  output_format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         pq = output_format != DXGI_FORMAT_R16G16B16A16_FLOAT;
         logical.BufferDesc.Width = actual.BufferDesc.Width;
         logical.BufferDesc.Height = actual.BufferDesc.Height;
@@ -216,10 +251,9 @@ class Output final : public IDXGISwapChain4 {
         // A real, never-presented SDR chain preserves DXGI's special
         // UNORM/sRGB view rules. Plain UNORM textures cannot provide both views
         // and typeless stand-ins change the game's GetDesc contract.
-        // DXGI blt-discard exposes only buffer 0, even if BufferCount > 1.
-        // The native descriptor count is a presentation allocation policy,
-        // not the number of GetBuffer indices that the application can access.
-        const UINT accessible = logical.SwapEffect == DXGI_SWAP_EFFECT_DISCARD ? 1u : logical.BufferCount;
+        // D3D11 FLIP_DISCARD (and DISCARD) expose only buffer 0 through GetBuffer();
+        // calling GetBuffer(1) on our FLIP_DISCARD carrier returns DXGI_ERROR_INVALID_CALL (0x887A0001).
+        const UINT accessible = 1u;
         for (unsigned i = 0; i < accessible; ++i) {
             ComPtr<ID3D11Texture2D> t;
             if (FAILED(hr = carrier->GetBuffer(i, IID_PPV_ARGS(&t))))
@@ -237,6 +271,14 @@ class Output final : public IDXGISwapChain4 {
         // out-of-bounds access on the next Present. Another resize can retry.
         if (buffers.empty())
             return DXGI_ERROR_INVALID_CALL;
+        if (fg::options().force_borderless) {
+            BOOL fs = FALSE;
+            if (chain && SUCCEEDED(chain->GetFullscreenState(&fs, nullptr)) && fs) {
+                chain->SetFullscreenState(FALSE, nullptr);
+                logical.Windowed = TRUE;
+            }
+            apply_borderless_window(logical.OutputWindow);
+        }
         display_probe.poll(logical.OutputWindow);
         if (generator) {
             std::string error;
@@ -260,15 +302,21 @@ class Output final : public IDXGISwapChain4 {
                                  logical.BufferDesc.Width, logical.BufferDesc.Height, pq)) return E_FAIL;
                 screenshots::present(context.Get(),generator->target());
             }
+            const auto capture_space =
+                external_hdr ? external_color_space
+                             : (is_hdr ? (pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                             : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+                                       : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             capture_output.present(device.Get(), context.Get(), logical.OutputWindow, generator->target(),
-                                   output_format, logical.BufferDesc.Width, logical.BufferDesc.Height);
+                                   output_format, capture_space, logical.BufferDesc.Width, logical.BufferDesc.Height);
             return S_OK;
         }
         // The ordinary D3D11 fallback has no provider handoff to switch formats.
         // Only resize its private display buffers; the game's SDR carrier stays valid.
         const auto cfg = options();
-        const auto wanted = !cfg.enabled ? logical.BufferDesc.Format : cfg.output == HdrOutput::ScRgb16Float
-            ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R10G10B10A2_UNORM;
+        const auto wanted = external_hdr || !cfg.enabled ? logical.BufferDesc.Format
+                            : cfg.output == HdrOutput::ScRgb16Float ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                                                    : DXGI_FORMAT_R10G10B10A2_UNORM;
         if (wanted != last_wanted_format || hdr::consume_retry_request()) {
             last_wanted_format = wanted;
             ordinary_retry.reset();
@@ -360,9 +408,10 @@ class Output final : public IDXGISwapChain4 {
             return hr;
         }
         UINT support = 0;
-        const auto space = is_hdr ? (pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-                                        : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
-                                  : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        const auto space = external_hdr ? external_color_space
+                           : (is_hdr ? (pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                           : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+                                     : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         hr = chain->CheckColorSpaceSupport(space, &support);
         if (FAILED(hr) || !(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
             return fail(FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED, "HDR color-space support");
@@ -386,7 +435,16 @@ class Output final : public IDXGISwapChain4 {
         if (generator) {
             generator_generation = generator->generation();
         }
-        commit_output(is_hdr);
+        if (external_hdr) {
+            hdr::set_external_passthrough(true);
+            if (lightwarden::present())
+                lightwarden::set_hdr_deferred(true);
+            hdr::defer(lightwarden::present() ? "Deferred to Lightwarden HDR output (passthrough active)"
+                                              : "External HDR output active (passthrough)");
+        } else {
+            hdr::set_external_passthrough(false);
+            commit_output(is_hdr);
+        }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
@@ -595,10 +653,21 @@ class Output final : public IDXGISwapChain4 {
                    ? 0
                    : chain->GetCurrentBackBufferIndex() % unsigned(buffers.size());
     }
-    HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE) override {
+    HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE requested_space) override {
         std::lock_guard lock(output_mutex);
         if (!chain)
             return DXGI_ERROR_DEVICE_REMOVED;
+        if (external_hdr) {
+            const HRESULT hr = chain->SetColorSpace1(requested_space);
+            if (SUCCEEDED(hr)) {
+                external_color_space = requested_space;
+                if (generator)
+                    generator->set_external_color_space(requested_space);
+                const UINT info[]{UINT(output_format), UINT(requested_space)};
+                chain->SetPrivateData(output_info, sizeof(info), info);
+            }
+            return hr;
+        }
         return chain->SetColorSpace1(!is_hdr ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
                                              : (pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                                                    : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709));
@@ -638,6 +707,11 @@ class Output final : public IDXGISwapChain4 {
         std::lock_guard lock(output_mutex);
         if (!chain)
             return DXGI_ERROR_DEVICE_REMOVED;
+        if (a && fg::options().force_borderless) {
+            apply_borderless_window(logical.OutputWindow);
+            logical.Windowed = TRUE;
+            return S_OK;
+        }
         if (generator) {
             std::string error;
             if (!generator->drain(1000, error)) {
@@ -822,9 +896,11 @@ const wchar_t *output_window_class = L"FFXIVGAME";
 bool eligible(IUnknown *d, HWND window, const DXGI_SWAP_CHAIN_DESC &desc, ComPtr<ID3D11Device> &device) {
     if (creating || !d || !matches_output_window(window) || desc.SampleDesc.Count != 1 ||
         (desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) ||
-        (desc.SwapEffect != DXGI_SWAP_EFFECT_DISCARD && desc.SwapEffect != DXGI_SWAP_EFFECT_SEQUENTIAL) ||
+        (desc.SwapEffect != DXGI_SWAP_EFFECT_DISCARD && desc.SwapEffect != DXGI_SWAP_EFFECT_SEQUENTIAL &&
+         desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD && desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) ||
         (desc.BufferDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
-         desc.BufferDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM))
+         desc.BufferDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+         desc.BufferDesc.Format != DXGI_FORMAT_R10G10B10A2_UNORM))
         return false;
     DWORD pid = 0;
     RECT r{};
@@ -860,18 +936,40 @@ HRESULT wrap(IDXGISwapChain *raw, IDXGISwapChain *sdr, std::unique_ptr<CarrierWi
 HRESULT STDMETHODCALLTYPE create(IDXGIFactory *f, IUnknown *d, DXGI_SWAP_CHAIN_DESC *desc,
                                  IDXGISwapChain **out) {
     ComPtr<ID3D11Device> device;
-    if (!desc || !out || !eligible(d, desc->OutputWindow, *desc, device))
+    if (!desc || !out || !eligible(d, desc->OutputWindow, *desc, device)) {
+        if (!creating && desc && matches_output_window(desc->OutputWindow)) {
+            if (is_hdr_format(desc->BufferDesc.Format)) {
+                hdr::set_external_passthrough(true);
+                if (lightwarden::present())
+                    lightwarden::set_hdr_deferred(true);
+                hdr::defer(lightwarden::present() ? "Deferred to Lightwarden HDR output"
+                                                  : "External HDR swapchain active; XIVRender HDR deferred");
+            }
+            std::ostringstream msg;
+            msg << "FG swapchain skipped by eligibility check (format=" << unsigned(desc->BufferDesc.Format)
+                << ", swap_effect=" << unsigned(desc->SwapEffect)
+                << ", flags=0x" << std::hex << desc->Flags << std::dec
+                << ", samples=" << desc->SampleDesc.Count << ')';
+            fg::report(msg.str());
+        }
         return original(f, d, desc, out);
+    }
     setup_failure.clear();
     DisplayProbe{}.poll(desc->OutputWindow);
     const auto config = options();
-    const bool start_hdr = config.automatic_display ? config.enabled : active();
+    const bool external_hdr = is_hdr_format(desc->BufferDesc.Format);
+    const bool start_hdr = !external_hdr && (config.automatic_display ? config.enabled : active());
     auto hdr = *desc;
-    hdr.BufferDesc.Format = !start_hdr                                   ? desc->BufferDesc.Format
-                            : config.output == HdrOutput::ScRgb16Float ? DXGI_FORMAT_R16G16B16A16_FLOAT
+    hdr.BufferDesc.Format = external_hdr || !start_hdr                    ? desc->BufferDesc.Format
+                            : config.output == HdrOutput::ScRgb16Float    ? DXGI_FORMAT_R16G16B16A16_FLOAT
                                                                           : DXGI_FORMAT_R10G10B10A2_UNORM;
     hdr.BufferCount = std::max(2u, hdr.BufferCount);
     hdr.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    if (fg::options().force_borderless) {
+        hdr.Windowed = TRUE;
+        hdr.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+        apply_borderless_window(desc->OutputWindow);
+    }
     creating = true;
     ComPtr<IDXGISwapChain> sdr;
     auto native = *desc;
@@ -887,26 +985,28 @@ HRESULT STDMETHODCALLTYPE create(IDXGIFactory *f, IUnknown *d, DXGI_SWAP_CHAIN_D
     native.BufferUsage |= DXGI_USAGE_SHADER_INPUT;
     if (SUCCEEDED(hr))
         hr = original(f, d, &native, &sdr);
-    if (FAILED(hr))
+    if (FAILED(hr)) {
         fail(hr, "SDR carrier swapchain creation");
+        fg::report("FG unavailable: " + setup_failure);
+    }
     std::unique_ptr<fg::Presenter> generator;
     if (SUCCEEDED(hr)) {
         auto candidate = std::make_unique<fg::Presenter>();
         auto desired = hdr;
-        if (!start_hdr)
+        if (!start_hdr && !external_hdr)
             desired.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         desired.BufferDesc.Width = host->width;
         desired.BufferDesc.Height = host->height;
         std::string error;
         if (candidate->initialize(device.Get(), f, desc->OutputWindow, desired, desired.BufferDesc.Format,
-                                  error)) {
+                                  error, external_hdr)) {
             *out = candidate->chain();
             (*out)->AddRef();
             generator = std::move(candidate);
         } else
             fg::report("FG unavailable: " + error);
     }
-    if (SUCCEEDED(hr) && !generator && !start_hdr && !config.automatic_display) {
+    if (SUCCEEDED(hr) && !generator && !start_hdr && (!config.automatic_display || external_hdr)) {
         creating = false;
         sdr.Reset();
         return original(f, d, desc, out);
@@ -921,6 +1021,8 @@ HRESULT STDMETHODCALLTYPE create(IDXGIFactory *f, IUnknown *d, DXGI_SWAP_CHAIN_D
         hr = wrap(*out, sdr.Get(), host, device.Get(), *desc, out, std::move(generator));
         if (SUCCEEDED(hr))
             return hr;
+        if (!setup_failure.empty())
+            fg::report("FG unavailable: " + setup_failure);
         (*out)->Release();
         *out = nullptr;
     }
@@ -960,11 +1062,24 @@ HRESULT STDMETHODCALLTYPE create_hwnd(IDXGIFactory2 *f, IUnknown *d, HWND window
     setup_failure.clear();
     DisplayProbe{}.poll(window);
     const auto config = options();
+    const bool external_hdr = is_hdr_format(desc->Format);
     auto hdr = *desc;
-    hdr.Format = !config.enabled ? desc->Format : config.output == HdrOutput::ScRgb16Float ? DXGI_FORMAT_R16G16B16A16_FLOAT
-                                                             : DXGI_FORMAT_R10G10B10A2_UNORM;
+    hdr.Format = external_hdr || !config.enabled                  ? desc->Format
+                 : config.output == HdrOutput::ScRgb16Float       ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                                                  : DXGI_FORMAT_R10G10B10A2_UNORM;
     hdr.BufferCount = std::max(2u, hdr.BufferCount);
     hdr.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC full_copy{};
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *effective_full = full;
+    if (fg::options().force_borderless) {
+        hdr.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+        if (full) {
+            full_copy = *full;
+            full_copy.Windowed = TRUE;
+            effective_full = &full_copy;
+        }
+        apply_borderless_window(window);
+    }
     creating = true;
     ComPtr<IDXGISwapChain1> sdr;
     auto native = *desc;
@@ -978,10 +1093,12 @@ HRESULT STDMETHODCALLTYPE create_hwnd(IDXGIFactory2 *f, IUnknown *d, HWND window
     native.BufferUsage |= DXGI_USAGE_SHADER_INPUT;
     if (SUCCEEDED(hr))
         hr = original_hwnd(f, d, host->window, &native, nullptr, nullptr, &sdr);
-    if (FAILED(hr))
+    if (FAILED(hr)) {
         fail(hr, "SDR carrier swapchain creation");
+        fg::report("FG unavailable: " + setup_failure);
+    }
     if (SUCCEEDED(hr)) {
-        hr = original_hwnd(f, d, window, &hdr, full, restrict_to, out);
+        hr = original_hwnd(f, d, window, &hdr, effective_full, restrict_to, out);
         if (FAILED(hr))
             fail(hr, "HDR display swapchain creation");
     }

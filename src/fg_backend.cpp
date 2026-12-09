@@ -387,7 +387,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.4.70";
+        p.engineVersion = "XIVRender-0.4.79";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -777,9 +777,9 @@ class Streamline final : public Backend {
         const sl::ResourceTag tags[]{
             {&d, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &extent},
             {&m, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &extent},
-            {&h, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &full},
+            {p.hud_interpolation ? nullptr : &h, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &full},
             {&b, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &full},
-            {p.ui_coverage ? &ui : nullptr, sl::kBufferTypeUIAlpha, sl::ResourceLifecycle::eValidUntilPresent, &full}};
+            {(!p.hud_interpolation && p.ui_coverage) ? &ui : nullptr, sl::kBufferTypeUIAlpha, sl::ResourceLifecycle::eValidUntilPresent, &full}};
         pending_input_tags = true;
         if (tag(*token, viewport, tags, 5, cmd) != sl::Result::eOk) {
             error = "DLSS-G resource tags rejected";
@@ -943,6 +943,7 @@ class Xe final : public Backend {
     IDXGISwapChain4 *presenting_chain = nullptr; // Owned by the XeFG context.
     decltype(&xefgSwapChainSetEnabled) enable = nullptr;
     decltype(&xefgSwapChainSetNumInterpolatedFrames) count = nullptr;
+    decltype(&xefgSwapChainSetUiCompositionState) ui_comp = nullptr;
     decltype(&xefgSwapChainTagFrameConstants) constants = nullptr;
     decltype(&xefgSwapChainD3D12TagFrameResource) tag = nullptr;
     decltype(&xefgSwapChainSetPresentId) present_id = nullptr;
@@ -957,7 +958,9 @@ class Xe final : public Backend {
     std::atomic<std::uint32_t> latency_epoch{1};
     bool unlocked = false;
     bool pacing_active = false;
+    bool ui_comp_enabled = true;
     unsigned pacing_factor = 0;
+    unsigned last_render_width = 0, last_render_height = 0;
     bool slept(std::uint64_t id) const {
         const auto epoch = latency_epoch.load(std::memory_order_acquire);
         const auto stamp = (std::uint64_t(epoch) << 32) | unsigned(id);
@@ -1072,7 +1075,10 @@ class Xe final : public Backend {
         // even while preceding interpolation could still reference it.
         p.initFlags = XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH;
         p.maxInterpolatedFrames = limit - 1;
-        p.uiMode = XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS;
+        // Use HUDless + explicit UI-only texture with backbuffer refinement (Intel's
+        // recommended mode for both SDR and 10-bit HDR10) so opaque UI panels never
+        // suffer color-difference bleed-through when dark scenery moves behind them.
+        p.uiMode = XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS_UITEXTURE;
         auto n = chain_desc(desc, fmt);
         ComPtr<IDXGIFactory2> factory;
         if (FAILED(f->QueryInterface(IID_PPV_ARGS(&factory))))
@@ -1081,6 +1087,7 @@ class Xe final : public Backend {
                 factory.Get(), &p);
         // Intel leaves composition disabled by default even with a HUDless UI mode.
         XE_CALL(xefgSwapChainSetUiCompositionState, context, XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED);
+        ui_comp_enabled = true;
         diagnostics::event("xefg.hud_composition.enabled");
         XE_CALL(xefgSwapChainD3D12GetSwapChainPtr, context, __uuidof(IDXGISwapChain4),
                 reinterpret_cast<void **>(chain.GetAddressOf()));
@@ -1089,6 +1096,8 @@ class Xe final : public Backend {
         enable = fg.get<decltype(xefgSwapChainSetEnabled)>("xefgSwapChainSetEnabled");
         count =
             fg.get<decltype(xefgSwapChainSetNumInterpolatedFrames)>("xefgSwapChainSetNumInterpolatedFrames");
+        ui_comp =
+            fg.get<decltype(xefgSwapChainSetUiCompositionState)>("xefgSwapChainSetUiCompositionState");
         constants = fg.get<decltype(xefgSwapChainTagFrameConstants)>("xefgSwapChainTagFrameConstants");
         tag = fg.get<decltype(xefgSwapChainD3D12TagFrameResource)>("xefgSwapChainD3D12TagFrameResource");
         present_id = fg.get<decltype(xefgSwapChainSetPresentId)>("xefgSwapChainSetPresentId");
@@ -1155,6 +1164,17 @@ class Xe final : public Backend {
         // re-lock on the first clean post-switch frame.
         xefg_set_output_limit(active ? p.max_output_fps : 0, (active && !factor_changed) ? source_ms : 0,
                               configured_factor);
+        const bool want_ui_comp = !p.hud_interpolation;
+        if (ui_comp && ui_comp_enabled != want_ui_comp) {
+            const auto ui_state = want_ui_comp ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED
+                                               : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED;
+            const auto ui_res = ui_comp(context, ui_state);
+            diagnostics::event("xefg.hud_composition.changed", p.frame, want_ui_comp ? 1 : 0, int(ui_res));
+            if (ui_res == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                ui_comp_enabled = want_ui_comp;
+                xefg_request_pacing_recovery();
+            }
+        }
         // Intel initializes interpolation disabled. Change that state only
         // at real transitions, after the required XeLL resume above.
         if (pacing_active != active) {
@@ -1189,15 +1209,21 @@ class Xe final : public Backend {
             error = "XeFG present ID rejected: " + std::to_string(int(id_result));
             return false;
         }
-        if (!active)
+        if (!active) {
+            last_render_width = last_render_height = 0;
             return true;
+        }
+        const bool size_changed = last_render_width && last_render_height &&
+                                  (last_render_width != p.render_width || last_render_height != p.render_height);
+        last_render_width = p.render_width;
+        last_render_height = p.render_height;
         xefg_swapchain_frame_constant_data_t c{};
         std::memcpy(c.viewMatrix, p.camera.view.data(), 64);
         std::memcpy(c.projectionMatrix, p.camera.projection.data(), 64);
         c.jitterOffsetX = p.jitter_x;
         c.jitterOffsetY = p.jitter_y;
         c.motionVectorScaleX = c.motionVectorScaleY = 1;
-        c.resetHistory = p.reset;
+        c.resetHistory = (p.reset || size_changed) ? 1u : 0u;
         // Intel documents zero when a reliable frame duration is unavailable.
         // Our CPU interval minus scheduler waits is not frame time: gameplay
         // showed it oscillating between 9 and 49 ms while XeLL learned from it.
@@ -1210,14 +1236,16 @@ class Xe final : public Backend {
             return false;
         }
         const xefg_swapchain_resource_type_t kinds[]{
-            XEFG_SWAPCHAIN_RES_DEPTH, XEFG_SWAPCHAIN_RES_MOTION_VECTOR, XEFG_SWAPCHAIN_RES_HUDLESS_COLOR};
-        ID3D12Resource *resources[]{p.depth, p.motion, p.hudless};
-        for (unsigned i = 0; i < 3; ++i) {
+            XEFG_SWAPCHAIN_RES_DEPTH, XEFG_SWAPCHAIN_RES_MOTION_VECTOR,
+            XEFG_SWAPCHAIN_RES_HUDLESS_COLOR, XEFG_SWAPCHAIN_RES_UI};
+        ID3D12Resource *resources[]{p.depth, p.motion, p.hudless, p.ui_color};
+        const unsigned count_res = p.ui_color ? 4u : 3u;
+        for (unsigned i = 0; i < count_res; ++i) {
             xefg_swapchain_d3d12_resource_data_t r{};
             r.type = kinds[i];
             r.validity = XEFG_SWAPCHAIN_RV_ONLY_NOW;
             r.pResource = resources[i];
-            r.resourceSize = i == 2 ? xefg_swapchain_2d_t{p.width, p.height}
+            r.resourceSize = i >= 2 ? xefg_swapchain_2d_t{p.width, p.height}
                                     : xefg_swapchain_2d_t{p.render_width, p.render_height};
             r.incomingState = D3D12_RESOURCE_STATE_COMMON;
             const auto tag_result = tag(context, cmd, id, &r);
@@ -1567,7 +1595,8 @@ class Fsr final : public Backend {
         c.frameGenerationCallbackUserContext = this;
         c.frameID = frame;
         c.generationRect = {0, 0, int(p.width), int(p.height)};
-        c.HUDLessColor = ffxApiGetResourceDX12(p.hudless, FFX_API_RESOURCE_STATE_COMMON);
+        c.HUDLessColor = p.hud_interpolation ? FfxApiResource{}
+                                             : ffxApiGetResourceDX12(p.hudless, FFX_API_RESOURCE_STATE_COMMON);
         last_configuration = c;
         if (configure_context(&model, &c.header) != FFX_API_RETURN_OK) {
             error = "FSR frame configuration failed";

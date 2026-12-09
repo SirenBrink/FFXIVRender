@@ -80,7 +80,7 @@ void write_loop() noexcept {
         output << "{\"schema\":1,\"kind\":\"session\",\"pid\":" << GetCurrentProcessId()
                << ",\"qpc_frequency\":" << frequency.QuadPart << ",\"utc\":\""
                << utc.wYear << '-' << utc.wMonth << '-' << utc.wDay << 'T' << utc.wHour << ':'
-               << utc.wMinute << ':' << utc.wSecond << "Z\",\"version\":\"0.4.70\"}\n";
+               << utc.wMinute << ':' << utc.wSecond << "Z\",\"version\":\"0.4.79\"}\n";
         std::uint64_t bytes = 0;
         for (;;) {
             std::deque<Record> batch;
@@ -125,7 +125,7 @@ void write_loop() noexcept {
                 }
                 output.open(s.file, std::ios::binary | std::ios::trunc);
                 output << "{\"kind\":\"continuation\",\"schema\":1,\"qpc_frequency\":" << frequency.QuadPart
-                       << ",\"version\":\"0.4.70\"}\n";
+                       << ",\"version\":\"0.4.79\"}\n";
             }
         }
     } catch (...) { s.failure = ERROR_UNHANDLED_EXCEPTION; }

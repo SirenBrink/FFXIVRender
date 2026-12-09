@@ -9,9 +9,11 @@ struct Packet {
     ID3D12Resource *backbuffer = nullptr;
     // Same fenced input cohort: transmittance for Enabler, opacity for DLSS-G.
     ID3D12Resource *ui_coverage = nullptr;
+    // Same fenced input cohort: premultiplied UI-only RGBA in backbuffer format for XeFG.
+    ID3D12Resource *ui_color = nullptr;
     unsigned width = 0, height = 0, render_width = 0, render_height = 0;
     float jitter_x = 0, jitter_y = 0, milliseconds = 16.67f;
-    bool reset = true, valid = false, hdr = false, dynamic = false;
+    bool reset = true, valid = false, hdr = false, dynamic = false, hud_interpolation = false;
     // Native FFXIV DRS is independent of a dynamic interpolation multiplier.
     bool variable_resolution = false;
     const void *source_feature = nullptr;

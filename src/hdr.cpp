@@ -18,6 +18,7 @@ namespace xivrender::hdr {
 using Microsoft::WRL::ComPtr;
 namespace {
 std::atomic<bool> enabled{false};
+std::atomic<bool> external_passthrough_active{false};
 std::atomic<bool> fg_ui{false};
 std::atomic<bool> presented_scene{false};
 std::atomic<bool> retry_requested{false};
@@ -26,15 +27,22 @@ std::atomic<float> bloom_radius_live{1.0f};
 std::mutex options_mutex;
 HdrSettings requested;
 FrameGeneration requested_provider = FrameGeneration::Off;
+bool requested_fsr_mfg = false;
 DisplayInfo display;
 FailureDiagnosis current_failure;
 bool valid_peak() {
     return std::isfinite(display.peak) && display.peak >= 80 && display.peak <= 10000;
 }
-HdrSettings resolve_display(HdrSettings hdr, FrameGeneration provider) {
-    if (!hdr.automatic_display) return hdr;
+HdrSettings resolve_display(HdrSettings hdr, FrameGeneration provider, bool fsr_mfg = false) {
+    if (!hdr.automatic_display) {
+        if (hdr.enabled && hdr.output == HdrOutput::ScRgb16Float &&
+            !fg::supported_format(provider, DXGI_FORMAT_R16G16B16A16_FLOAT, true, fsr_mfg))
+            hdr.output = HdrOutput::Pq10;
+        return hdr;
+    }
     hdr.enabled = hdr.enabled && display.known && display.hdr;
-    hdr.output = display.bits > 10 && fg::supported_format(provider, DXGI_FORMAT_R16G16B16A16_FLOAT, true)
+    hdr.output = display.bits > 10 &&
+                         fg::supported_format(provider, DXGI_FORMAT_R16G16B16A16_FLOAT, true, fsr_mfg)
         ? HdrOutput::ScRgb16Float : HdrOutput::Pq10;
     if (display.hdr && valid_peak()) hdr.peak_nits = display.peak;
     hdr.paper_white_nits = std::min(hdr.paper_white_nits, hdr.peak_nits);
@@ -618,6 +626,7 @@ void configure(const Settings &s, bool startup) {
     std::lock_guard lock(options_mutex);
     requested = s.hdr;
     requested_provider = s.fg.enabled ? s.fg.backend : FrameGeneration::Off;
+    requested_fsr_mfg = s.fg.fsr_mfg;
     vignette_strength_live.store(std::clamp(s.hdr.vignette_strength, 0.0f, 1.0f), std::memory_order_relaxed);
     bloom_radius_live.store(std::clamp(s.hdr.bloom_radius, 0.0f, 1.0f), std::memory_order_relaxed);
     if (startup) {
@@ -628,6 +637,7 @@ void configure(const Settings &s, bool startup) {
     }
 }
 void track_fg_ui(bool enable) { fg_ui = enable; }
+bool ui_drawn_this_frame(unsigned width, unsigned height) { return ui::HasDrawsThisFrame(width, height); }
 bool active() {
     return enabled.load();
 }
@@ -644,6 +654,18 @@ void disable(const char *reason) {
     if (reason && *reason)
         set_failure(reason);
     report(reason);
+}
+void defer(const char *reason) {
+    enabled = false;
+    clear_failure();
+    if (reason && *reason)
+        report(reason);
+}
+void set_external_passthrough(bool active) {
+    external_passthrough_active.store(active, std::memory_order_release);
+}
+bool external_passthrough() {
+    return external_passthrough_active.load(std::memory_order_acquire);
 }
 FailureDiagnosis failure_info() {
     std::lock_guard lock(options_mutex);
@@ -673,12 +695,11 @@ bool warmup(ID3D11DeviceContext *c, unsigned w, unsigned h) {
 }
 HdrSettings options() {
     std::lock_guard lock(options_mutex);
-    return resolve_display(requested, requested_provider);
+    return resolve_display(requested, requested_provider, requested_fsr_mfg);
 }
 HdrSettings display_settings(const Settings &s) {
-    if (!s.hdr.automatic_display) return s.hdr;
     std::lock_guard lock(options_mutex);
-    return resolve_display(s.hdr, s.fg.enabled ? s.fg.backend : FrameGeneration::Off);
+    return resolve_display(s.hdr, s.fg.enabled ? s.fg.backend : FrameGeneration::Off, s.fg.fsr_mfg);
 }
 void set_display(DisplayInfo info) {
     std::lock_guard lock(options_mutex);
@@ -688,7 +709,7 @@ std::string display_status() {
     std::lock_guard lock(options_mutex);
     if (!display.known) return "Waiting for the game display's HDR information.";
     if (!display.hdr) return "Windows reports SDR on the game display.";
-    const auto target = resolve_display(requested, requested_provider);
+    const auto target = resolve_display(requested, requested_provider, requested_fsr_mfg);
     std::ostringstream line;
     line << "Display link: " << display.bits << " bpc. Selected: "
          << (target.output == HdrOutput::ScRgb16Float ? "16-bit scRGB" : "10-bit PQ")
@@ -1046,6 +1067,7 @@ void finish_frame() {
 void shutdown() {
     fg_ui = false;
     enabled = false;
+    external_passthrough_active = false;
     std::lock_guard hooks_lock(hook_mutex);
     for (auto *t : native_hook_targets)
         MH_DisableHook(t);

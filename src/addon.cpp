@@ -17,6 +17,7 @@
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/rest_phase.hpp"
 #include "xivrender/fg_diagnostics.hpp"
+#include "xivrender/fg_policy.hpp"
 #include "xivrender/gpu_telemetry.hpp"
 #include "xivrender/lightwarden_compat.hpp"
 #include "xivrender/vram_guard.hpp"
@@ -190,7 +191,8 @@ void on_swapchain(reshade::api::swapchain *chain, bool) {
     a.main_chain = chain;
     auto *d3d11_device = reinterpret_cast<ID3D11Device *>(chain->get_device()->get_native());
     gpu_telemetry::attach(d3d11_device);
-    vram_guard::attach(d3d11_device);
+    if (settings_snapshot().vram_emergency_mip_cap)
+        vram_guard::attach(d3d11_device);
     if (a.native_allowed) {
         auto *device = reinterpret_cast<ID3D11Device *>(chain->get_device()->get_native());
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -228,7 +230,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.4.70; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.4.79; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -441,7 +443,9 @@ void end_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
     if (!game_effects(r)) return;
     hdr::end_effects();
     // When Lightwarden replaces REST ("Draw ReShade's effects before the game's UI"),
-    // end_effects on the display UNORM target before Present IS the finished HUDless frame.
+    // end_effects on the display UNORM target before full-screen UI draws IS the finished HUDless frame.
+    // Guard with !hdr::ui_drawn_this_frame(desc.Width, desc.Height) so offscreen portrait draws
+    // never block capture, while post-UI Present-time effects never pollute FG's HUDless texture.
     if (lightwarden::present() && fg::output_requested()) {
         const auto frame = rest::frame();
         if (frame && r->get_device()->get_api() == reshade::api::device_api::d3d11) {
@@ -452,7 +456,8 @@ void end_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
                 if (texture) {
                     D3D11_TEXTURE2D_DESC desc{};
                     texture->GetDesc(&desc);
-                    if (lightwarden::is_display_unorm_format(desc.Format))
+                    if (lightwarden::is_display_unorm_format(desc.Format) &&
+                        !hdr::ui_drawn_this_frame(desc.Width, desc.Height))
                         fg::rest_capture(texture, frame);
                 }
             }
@@ -471,23 +476,44 @@ Settings settings_snapshot() {
     std::lock_guard lock(app().mutex);
     return app().settings;
 }
+void enforce_fg_priority(Settings &s) {
+    if (!s.fg.enabled || s.fg.backend == FrameGeneration::Off)
+        return;
+    // FG takes priority: automatically switch incompatible 16-bit scRGB HDR to 10-bit PQ.
+    if (s.hdr.enabled && s.hdr.output == HdrOutput::ScRgb16Float &&
+        !fg::supported_format(s.fg.backend, DXGI_FORMAT_R16G16B16A16_FLOAT, true, s.fg.fsr_mfg)) {
+        s.hdr.output = HdrOutput::Pq10;
+    }
+}
+Settings effective_hdr_settings(Settings s) {
+    if (lightwarden::hdr_deferred() || hdr::external_passthrough())
+        s.hdr.enabled = false;
+    return s;
+}
 void request_settings(const Settings &desired) {
     auto normalized = desired;
     normalize_settings(normalized);
+    enforce_fg_priority(normalized);
     Settings previous;
     {
         std::lock_guard lock(app().mutex);
         previous = app().settings;
         app().settings = normalized;
     }
+    const auto effective = effective_hdr_settings(normalized);
     if (previous.logging != normalized.logging) configure_logging(normalized.logging);
-    if (previous.vram_emergency_mip_cap != normalized.vram_emergency_mip_cap)
+    if (previous.vram_emergency_mip_cap != normalized.vram_emergency_mip_cap) {
         vram_guard::set_enabled(normalized.vram_emergency_mip_cap);
+        if (normalized.vram_emergency_mip_cap && app().main_chain) {
+            auto *d3d11_device = reinterpret_cast<ID3D11Device *>(app().main_chain->get_device()->get_native());
+            vram_guard::attach(d3d11_device);
+        }
+    }
     // Re-emit the current blocker even if logging was off during discovery.
     // This is a snapshot only: logging changes must not reset rendering.
     if (normalized.logging && !previous.logging) log_summary("logging enabled");
     if (previous.hdr != normalized.hdr || previous.fg != normalized.fg)
-        hdr::configure(normalized);
+        hdr::configure(effective);
     if (previous.preview != normalized.preview) {
         preview::configure(app().native_allowed && app().preview_allowed && normalized.preview.dlss,
                            normalized.preview.nr_instance_limit);
@@ -496,10 +522,10 @@ void request_settings(const Settings &desired) {
     if (previous.hdr.enabled != normalized.hdr.enabled ||
         previous.hdr.screenshot_enabled != normalized.hdr.screenshot_enabled ||
         previous.hdr.screenshot_profile != normalized.hdr.screenshot_profile)
-        screenshots::configure(normalized.hdr.enabled && normalized.hdr.screenshot_enabled,
-                               normalized.hdr.screenshot_profile == ScreenshotProfile::IccOnlyPq);
+        screenshots::configure(effective.hdr.enabled && effective.hdr.screenshot_enabled,
+                               effective.hdr.screenshot_profile == ScreenshotProfile::IccOnlyPq);
     if (previous.fg != normalized.fg || previous.dlss != normalized.dlss || previous.hdr != normalized.hdr)
-        fg::configure(normalized);
+        fg::configure(effective);
     if (previous.dlss != normalized.dlss) {
         ffxiv::finish_frame();
         const auto epoch = ++app().epoch;
@@ -633,10 +659,11 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     app().config = app().root / L"XIVRender.ini";
     auto loaded = load_settings(app().config);
     app().settings = loaded.settings;
+    enforce_fg_priority(app().settings);
     configure_logging(app().settings.logging);
     vram_guard::set_enabled(app().settings.vram_emergency_mip_cap);
     native_nr::set_root(app().root);
-    log_message("0.4.70: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
+    log_message("0.4.79: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");
     else if ((GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64") ||
@@ -661,7 +688,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
             log_message("Lightwarden DLSS controls active; automatically yielding XIVRender DLSS controls for this session");
         }
     }
-    if (app().native_allowed && !lightwarden::dlss_yielded()) {
+    if (app().native_allowed) {
         wchar_t data[32768]{};
         const auto length = GetEnvironmentVariableW(L"ProgramData", data, DWORD(std::size(data)));
         std::string error;
@@ -672,27 +699,26 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
         } else log_message("Local DLSS policy unavailable: ProgramData location is missing");
     }
     ngx::before_native_shutdown(&preview::shutdown);
-    const bool defer_hdr_to_lightwarden =
-        lightwarden::hdr_swapchain_requested(app().root) &&
-        !(app().settings.fg.enabled && app().settings.fg.backend != FrameGeneration::Off);
+    const bool defer_hdr_to_lightwarden = lightwarden::hdr_swapchain_requested(app().root);
     lightwarden::set_hdr_deferred(defer_hdr_to_lightwarden);
+    const auto startup_hdr_cfg = effective_hdr_settings(app().settings);
     if (defer_hdr_to_lightwarden) {
-        auto session_cfg = app().settings;
-        session_cfg.hdr.enabled = false;
-        hdr::configure(session_cfg, true);
-        hdr::disable("Deferred to Lightwarden HDR output");
+        hdr::configure(startup_hdr_cfg, true);
+        hdr::defer("Deferred to Lightwarden HDR output (passthrough active)");
         log_message("Lightwarden HDR swapchain active; automatically deferring XIVRender HDR for this session");
     } else {
-        hdr::configure(app().settings, true);
+        hdr::configure(startup_hdr_cfg, true);
     }
     preview::configure(app().native_allowed && app().preview_allowed && app().settings.preview.dlss,app().settings.preview.nr_instance_limit);
     preview::effects::configure(app().settings.preview.dlss && app().settings.preview.effects);
-    screenshots::configure(hdr::active() && app().settings.hdr.screenshot_enabled,
-                           app().settings.hdr.screenshot_profile==ScreenshotProfile::IccOnlyPq);
-    fg::configure(app().settings, app().root / L"XIVRender" / L"runtime", true);
+    screenshots::configure(hdr::active() && startup_hdr_cfg.hdr.screenshot_enabled,
+                           startup_hdr_cfg.hdr.screenshot_profile==ScreenshotProfile::IccOnlyPq);
+    fg::configure(startup_hdr_cfg, app().root / L"XIVRender" / L"runtime", true);
     if (hdr::active() && !app().native_allowed)
         hdr::disable("HDR unavailable: native FFXIV validation failed");
-    if (app().native_allowed && !defer_hdr_to_lightwarden) {
+    // Always install the swapchain output hook when native FFXIV is verified:
+    // Frame Generation requires this transport even if HDR is off or deferred.
+    if (app().native_allowed) {
         std::string error;
         if (!hdr::install_output(error)) {
             hdr::disable(error.c_str());

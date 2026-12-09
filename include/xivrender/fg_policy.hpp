@@ -45,11 +45,11 @@ inline unsigned maximum_factor(FrameGeneration backend, unsigned runtime_max, bo
         return std::min(unlock ? 6u : runtime_max, std::max(2u, runtime_max));
     return std::min(6u, runtime_max);
 }
-inline bool supported_format(FrameGeneration backend, DXGI_FORMAT format, bool hdr) {
+inline bool supported_format(FrameGeneration backend, DXGI_FORMAT format, bool hdr, bool fsr_mfg = false) {
     if (!hdr)
         return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM;
     return format == DXGI_FORMAT_R10G10B10A2_UNORM ||
-           ((backend == FrameGeneration::FsrFG || backend == FrameGeneration::Off) &&
+           ((backend == FrameGeneration::Off || (backend == FrameGeneration::FsrFG && !fsr_mfg)) &&
             format == DXGI_FORMAT_R16G16B16A16_FLOAT);
 }
 inline DXGI_FORMAT requested_output_format(const HdrSettings &settings) {

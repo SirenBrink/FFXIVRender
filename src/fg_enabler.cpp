@@ -513,7 +513,7 @@ class Enabler final : public Backend {
         parameters.Set("DLSSG.BackbufferHeight", p.height);
         parameters.Set("Width", p.width); parameters.Set("Height", p.height);
         parameters.Set("DLSSG.CmdQueue", static_cast<void *>(queue.Get()));
-        const bool owned_ui=active&&p.ui_coverage;
+        const bool owned_ui=active&&p.ui_coverage&&!p.hud_interpolation;
         if(ui_mode_known&&previous_ui_mode!=owned_ui)reset_next=true;
         previous_ui_mode=owned_ui;ui_mode_known=true;
         groups[current].reset=p.reset||reset_next;
@@ -542,7 +542,7 @@ class Enabler final : public Backend {
         parameters.Set("DLSSG.Backbuffer", static_cast<void *>(real.Get()));
         parameters.Set("DLSSG.Depth", static_cast<void *>(p.depth));
         parameters.Set("DLSSG.MVecs", static_cast<void *>(p.motion));
-        parameters.Set("DLSSG.HUDLess", static_cast<void *>(p.hudless));
+        parameters.Set("DLSSG.HUDLess", p.hud_interpolation ? nullptr : static_cast<void *>(p.hudless));
         parameters.Set("DLSSG.ColorBuffersHDR", p.hdr ? 1u : 0u);
         parameters.Set("DLSSG.DepthInverted", p.camera.inverted ? 1u : 0u);
         parameters.Set("DLSSG.CameraNear", p.camera.near_plane);

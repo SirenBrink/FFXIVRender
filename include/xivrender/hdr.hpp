@@ -11,6 +11,9 @@ bool active();
 // Render-thread commit after the actual output transaction succeeds.
 void commit_output(bool hdr);
 void disable(const char *reason);
+void defer(const char *reason);
+void set_external_passthrough(bool active);
+bool external_passthrough();
 bool warmup(ID3D11DeviceContext *, unsigned width, unsigned height);
 inline constexpr GUID output_info = {
     0x8648ae12, 0xe713, 0x4b92, {0x84, 0x44, 0xfa, 0xb4, 0x22, 0x59, 0xc5, 0x90}};
@@ -42,6 +45,7 @@ bool attach(ID3D11DeviceContext *, std::string &error);
 void tag(ID3D11PixelShader *, const void *, size_t);
 void tag_vertex(ID3D11VertexShader *, const void *, size_t);
 void track_fg_ui(bool enabled);
+bool ui_drawn_this_frame(unsigned width, unsigned height);
 void register_backbuffer(ID3D11Texture2D *);
 void begin_effects(ID3D11Texture2D *, bool before_ui = false);
 void end_effects();

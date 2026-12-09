@@ -208,7 +208,8 @@ int main() {
     DynamicFactor boundary;
     for (std::uint64_t now = 0; now < 20000; now += 16)
         assert(boundary.update(now % 32 ? 16 : 17, 120, 4, true, 2, now) == 2);
-    // Dynamic min/max factor caps must strictly bound the chosen multiplier.
+    // Dynamic min/max factor caps must strictly bound the chosen multiplier,
+    // including live min/max adjustments and capped-output downshift probing.
     DynamicFactor bounded;
     unsigned capped_factor = bounded.update(8.0, 120, 4, true, 2, 0, true, 3);
     assert(capped_factor == 3);
@@ -222,6 +223,21 @@ int main() {
         assert(capped_factor >= 3 && capped_factor <= 4);
     }
     assert(capped_factor == 4);
+    // Live max cap reduction (4 -> 3) clamps immediately; live min raise (2 -> 3) floors immediately.
+    assert(bounded.update(50.0, 240, 3, true, 2, 40050, true, 2) == 3);
+    DynamicFactor cap_two_three;
+    unsigned f23 = cap_two_three.update(30.0, 240, 3, true, 2, 0, true, 2);
+    for (std::uint64_t now = 30; now <= 20000; now += 30) {
+        f23 = cap_two_three.update(30.0, 240, 3, true, 2, now, true, 2);
+        assert(f23 >= 2 && f23 <= 3);
+    }
+    assert(f23 == 3);
+    // Even with very high native FPS (250 base FPS vs 144 target), min=2 stays at 2X (never drops to 1X).
+    for (std::uint64_t now = 20010; now <= 35000; now += 10) {
+        f23 = cap_two_three.update(4.0, 144, 3, true, 2, now, true, 2);
+        assert(f23 >= 2 && f23 <= 3);
+    }
+    assert(f23 == 2);
     HdrSettings output;
     assert(requested_output_format(output) == DXGI_FORMAT_R8G8B8A8_UNORM);
     output.enabled = true;
