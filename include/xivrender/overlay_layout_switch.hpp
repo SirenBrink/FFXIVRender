@@ -61,8 +61,11 @@ inline bool layout_switch(unsigned &layout, float s, const LayoutSwitchColors &c
     bool changed = false;
     ImGui::PushID("##xiv_layout_switch");
     for (unsigned i = 0; i < 2; ++i) {
-        if (i)
+        if (i) {
             ImGui::SameLine(0.0f, 0.0f);
+            // SameLine() returns to the top of the row; keep both segments at the same height.
+            ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, origin.y));
+        }
         const float w = ImGui::CalcTextSize(names[i]).x + pad * 2.0f;
         ImGui::PushID(int(i));
         if (ImGui::InvisibleButton("##seg", ImVec2(w, h)) && layout != values[i]) {
