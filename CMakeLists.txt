@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 # independently installed MSVC toolsets during native addon development.
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded CACHE STRING "" FORCE)
 set(CMAKE_POLICY_DEFAULT_CMP0141 NEW)
-project(XIVRender VERSION 0.4.81 LANGUAGES C CXX)
+project(XIVRender VERSION 0.4.82 LANGUAGES C CXX)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
