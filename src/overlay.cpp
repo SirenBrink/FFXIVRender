@@ -116,8 +116,9 @@ Theme make_theme(unsigned rgb) {
 
 // Per-frame drawing context.
 struct Ctx {
-    float s = 1.0f;     // UI scale
-    float font = 13.0f; // scaled base font size
+    float s = 1.0f;     // layout scale: drawn text size relative to design_font
+    float font = 13.0f; // base font size as drawn, in pixels
+    float font_scale = 1.0f; // ReShade's own font scale, which ImGui applies on top of every PushFont size
     Theme t{};
 };
 Ctx g;
@@ -223,15 +224,35 @@ float resolve_ui_scale(const Settings &settings, reshade::api::effect_runtime *r
     return auto_ui_scale(runtime);
 }
 
+float reshade_font_scale() {
+    const auto &st = ImGui::GetStyle();
+    const float scale = st.FontScaleMain * st.FontScaleDpi;
+    return scale > 0.0f ? scale : 1.0f;
+}
+
+// Pushes a font size given in drawn pixels (like g.font).
+void push_font(float px) { ImGui::PushFont(nullptr, px / g.font_scale); }
+
+// All spacing and control sizes are designed for text of this size, in pixels.
+constexpr float design_font = 20.0f;
+
 struct StyleScope {
     int vars = 0;
     int colors = 0;
     float base_font = 13.0f;
 
-    StyleScope(float s, ImFont *font) {
+    // ui_scale: the menu's own scale. Sets g.font_scale, g.font and g.s.
+    StyleScope(float ui_scale, ImFont *font) {
         const auto &st = ImGui::GetStyle();
         base_font = st.FontSizeBase > 0.0f ? st.FontSizeBase : 13.0f;
-        ImGui::PushFont(font, base_font * s);
+        // ReShade scales fonts itself (by default 1.5x from 1440p and 2x from 2160p, and with Ctrl + mouse
+        // wheel). The layout follows the size the text is really drawn at, so boxes always match it and
+        // keep the same proportions at every font size.
+        g.font_scale = reshade_font_scale();
+        g.font = base_font * ui_scale * g.font_scale;
+        g.s = g.font / design_font;
+        const float s = g.s;
+        ImGui::PushFont(font, g.font / g.font_scale);
         auto var = [&](ImGuiStyleVar idx, float v) { ImGui::PushStyleVar(idx, v); ++vars; };
         auto var2 = [&](ImGuiStyleVar idx, ImVec2 v) { ImGui::PushStyleVar(idx, v); ++vars; };
         auto col = [&](ImGuiCol idx, ImVec4 c) { ImGui::PushStyleColor(idx, c); ++colors; };
@@ -245,6 +266,8 @@ struct StyleScope {
         var2(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f * s, 9.0f * s));
         var2(ImGuiStyleVar_ItemInnerSpacing, ImVec2(8.0f * s, 4.0f * s));
         var(ImGuiStyleVar_ScrollbarRounding, 8.0f * s);
+        // ReShade doesn't scale its table padding with the font, so the columns would end up too close.
+        var2(ImGuiStyleVar_CellPadding, ImVec2(st.CellPadding.x * g.font_scale, st.CellPadding.y * g.font_scale));
         col(ImGuiCol_Text, C::Text);
         col(ImGuiCol_TextDisabled, C::Muted);
         col(ImGuiCol_Border, C::FrameBorder);
@@ -308,7 +331,7 @@ void card(const char *id, const char *title, Fn &&body, ImVec4 bg = C::Card, ImV
     if (ImGui::BeginChild(id, ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         if (title && *title) {
-            ImGui::PushFont(nullptr, g.font * 1.12f);
+            push_font(g.font * 1.12f);
             ImGui::PushStyleColor(ImGuiCol_Text, title_col);
             ImGui::TextUnformatted(title);
             ImGui::PopStyleColor();
@@ -480,7 +503,7 @@ void live_text(const char *id, const std::string &text, ImVec4 col, float font_s
     const ImGuiID key = ImGui::GetID("##live");
     ImGui::PopID();
     const float w = ImGui::GetContentRegionAvail().x;
-    ImGui::PushFont(nullptr, g.font * font_scale);
+    push_font(g.font * font_scale);
     auto &r = reserved[key];
     if (std::abs(r.x - w) > 0.5f)
         r = ImVec2(w, 0.0f);
@@ -513,7 +536,7 @@ bool toggle(const char *label, bool *v, const char *tip = nullptr, const char *s
     float h = std::max(lsz.y, sh) + 4.0f * s;
     ImVec2 ssz(0, 0);
     if (sub) {
-        ImGui::PushFont(nullptr, g.font * 0.86f);
+        push_font(g.font * 0.86f);
         ssz = ImGui::CalcTextSize(sub, nullptr, false, text_w);
         ImGui::PopFont();
         h = std::max(lsz.y + 3.0f * s + ssz.y, sh) + 4.0f * s;
@@ -535,7 +558,7 @@ bool toggle(const char *label, bool *v, const char *tip = nullptr, const char *s
     const float ty = sub ? p.y + 2.0f * s : p.y + (h - lsz.y) * 0.5f;
     dl->AddText(nullptr, 0.0f, ImVec2(p.x, ty), u32(C::Text), label, label_end(label), text_w);
     if (sub) {
-        ImGui::PushFont(nullptr, g.font * 0.86f);
+        push_font(g.font * 0.86f);
         dl->AddText(nullptr, 0.0f, ImVec2(p.x, ty + lsz.y + 3.0f * s), u32(C::Muted), sub, nullptr, text_w);
         ImGui::PopFont();
     }
@@ -557,14 +580,14 @@ bool toggle(const char *label, bool *v, const char *tip = nullptr, const char *s
 // Draws text centered in [a,b], shrinking down to 78% if needed and clipping cleanly inside the button.
 void centered_text(ImDrawList *dl, ImVec2 a, ImVec2 b, float y, const char *text, ImVec4 col, float size) {
     float fs = size;
-    ImGui::PushFont(nullptr, fs);
+    push_font(fs);
     ImVec2 ts = ImGui::CalcTextSize(text);
     const float pad = 6.0f * g.s;
     const float room = std::max(1.0f, (b.x - a.x) - pad * 2.0f);
     if (ts.x > room && ts.x > 0.0f) {
         ImGui::PopFont();
         fs = std::max(size * 0.78f, size * room / ts.x);
-        ImGui::PushFont(nullptr, fs);
+        push_font(fs);
         ts = ImGui::CalcTextSize(text);
     }
     const float tx = ts.x <= room ? a.x + ((b.x - a.x) - ts.x) * 0.5f : a.x + pad;
@@ -595,12 +618,12 @@ bool segmented(const char *id, const std::vector<Seg> &items, int &sel) {
     // Measure the widest label/sub-label so we know how many columns fit comfortably without crowding.
     float max_item_w = 0.0f;
     for (const auto &it : items) {
-        ImGui::PushFont(nullptr, g.font);
+        push_font(g.font);
         const float lw = ImGui::CalcTextSize(it.label.c_str()).x;
         ImGui::PopFont();
         float sw = 0.0f;
         if (!it.sub.empty()) {
-            ImGui::PushFont(nullptr, g.font * 0.8f);
+            push_font(g.font * 0.8f);
             sw = ImGui::CalcTextSize(it.sub.c_str()).x;
             ImGui::PopFont();
         }
@@ -668,12 +691,12 @@ bool segmented(const char *id, const std::vector<Seg> &items, int &sel) {
 void fit_text(ImDrawList *dl, ImVec2 pos, float max_w, const char *text, ImVec4 col, float size) {
     const float safe_w = std::max(1.0f, max_w);
     float fs = size;
-    ImGui::PushFont(nullptr, fs);
+    push_font(fs);
     const float tw = tab_width(text);
     if (tw > safe_w && tw > 0.0f) {
         ImGui::PopFont();
         fs = std::max(size * 0.78f, size * safe_w / tw);
-        ImGui::PushFont(nullptr, fs);
+        push_font(fs);
     }
     dl->PushClipRect(ImVec2(pos.x, pos.y - 2.0f), ImVec2(pos.x + safe_w, pos.y + size * 1.45f), true);
     tab_draw(dl, ImVec2(pos.x, pos.y + (size - fs) * 0.4f), u32(col), text, text + std::strlen(text));
@@ -688,7 +711,7 @@ float content_right() { return ImGui::GetCursorScreenPos().x + ImGui::GetContent
 // when it would run past the right edge.
 void badge(const std::string &text, ImVec4 bg, ImVec4 fg, ImVec4 border) {
     const float s = g.s;
-    ImGui::PushFont(nullptr, g.font * 0.88f);
+    push_font(g.font * 0.88f);
     const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
     ImVec2 p = ImGui::GetCursorScreenPos();
     const ImVec2 sz(ts.x + 20.0f * s, ts.y + 8.0f * s);
@@ -1062,10 +1085,10 @@ void stat_box_grid(const std::vector<std::pair<const char *, std::string>> &item
     const float gp = 10.0f * s;
     float min_box_w = 0.0f;
     for (const auto &it : items) {
-        ImGui::PushFont(nullptr, g.font * 0.85f);
+        push_font(g.font * 0.85f);
         const float lw = tab_width(it.first);
         ImGui::PopFont();
-        ImGui::PushFont(nullptr, g.font * 1.2f);
+        push_font(g.font * 1.2f);
         const float vw = tab_width(it.second.c_str());
         ImGui::PopFont();
         min_box_w = std::max(min_box_w, std::max(lw, vw) * 0.90f + 26.0f * s);
@@ -1135,7 +1158,7 @@ void draw_issue_callout(const char *feature, FailureCategory category, const std
                         bool exhausted, const char *retry_label = nullptr,
                         const std::function<void()> &on_retry = {}) {
     const ImVec4 color = exhausted ? C::ErrText : C::WarnText;
-    ImGui::PushFont(nullptr, g.font * 1.0f);
+    push_font(g.font * 1.0f);
     colored_wrapped(color, std::string("[") + feature + " - " + failure_category_name(category) + "] " + detail);
     ImGui::PopFont();
     if (attempts > 0 && max_attempts > 0) {
@@ -1513,13 +1536,10 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         save_message = "Changes applied live. Click Save settings to keep them across restarts.";
     }
 
-    const float scale = resolve_ui_scale(settings, runtime);
-    g.s = scale;
     g.t = make_theme(settings.ui_accent);
     ImFont *menu_font = settings.ui_font == 1 ? find_inter_font() : nullptr;
-    StyleScope style(scale, menu_font);
-    g.font = style.base_font * scale;
-    const float s = scale;
+    StyleScope style(resolve_ui_scale(settings, runtime), menu_font);
+    const float s = g.s;
 
     bool changed = false;
 
@@ -1540,13 +1560,16 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     // Root area fills the add-on tab with the dark background.
     ImGui::PushStyleColor(ImGuiCol_ChildBg, C::Bg);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f * s, 14.0f * s));
-    ImGui::BeginChild("##xiv_root", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    // Scrolls only when the window is too short for the header, sidebar and footer.
+    ImGui::BeginChild("##xiv_root", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding, 0);
     ImGui::PopStyleVar();
 
     // --- Header: logo, title, UI scale ---------------------------------------
     {
         const ImVec2 p = ImGui::GetCursorScreenPos();
+        // Content width and right edge, which leave room for the scrollbar when it shows.
+        const float content_w = ImGui::GetContentRegionAvail().x;
+        const float content_end = ImGui::GetCursorPosX() + content_w;
         auto *dl = ImGui::GetWindowDrawList();
         // Logo: 33 px box (was 30); the gap below the header shrinks by the same 3 px,
         // so the header keeps its height.
@@ -1576,33 +1599,41 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         ImGui::Dummy(ImVec2(box, box));
         ImGui::SameLine(0.0f, 10.0f * s);
         ImGui::BeginGroup();
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (box - g.font * 1.4f) * 0.5f);
-        ImGui::PushFont(nullptr, g.font * 1.4f);
+        // SameLine() returns to the top of the row, so every item sets its own vertical position.
+        const float row_y = ImGui::GetCursorPosY();
+        const float title_y = row_y + (box - g.font * 1.4f) * 0.5f;
+        ImGui::SetCursorPosY(title_y);
+        push_font(g.font * 1.4f);
         ImGui::TextUnformatted("XIVRender");
         ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + g.font * 0.3f);
+        ImGui::SetCursorPosY(title_y + g.font * 0.3f);
         ImGui::TextDisabled("v0.4.81");
         ImGui::EndGroup();
         const float title_end = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
         const float switch_w = overlay_ui::layout_switch_width(s);
         const float right = switch_w + 14.0f * s + ui_scale_width(runtime) +
                             ImGui::CalcTextSize("UI scale").x + ImGui::GetStyle().ItemSpacing.x;
-        const float start_x = ImGui::GetWindowWidth() - 16.0f * s - right;
+        const float start_x = content_end - right;
         if (start_x >= title_end + 14.0f * s) {
             ImGui::SameLine();
             ImGui::SetCursorPosX(start_x);
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (box - ImGui::GetFrameHeight()) * 0.5f);
+            ImGui::SetCursorPosY(row_y + (box - ImGui::GetFrameHeight()) * 0.5f);
         } else {
             gap(6); // narrow window: switch and UI scale go on their own line
         }
+        const float controls_y = ImGui::GetCursorPosY();
         overlay_ui::LayoutSwitchColors sw{C::Frame, C::FrameBorder, g.t.accent, g.t.on_accent, C::Muted, g.t.sel_bg};
         changed |= overlay_ui::layout_switch(settings.ui_layout, s, sw);
-        if (ImGui::GetWindowWidth() - 32.0f * s >= right) // too narrow for both: UI scale goes under the switch
+        if (content_w >= right) { // too narrow for both: UI scale goes under the switch
             ImGui::SameLine(0.0f, 14.0f * s);
+            ImGui::SetCursorPosY(controls_y);
+        }
+        const float scale_y = ImGui::GetCursorPosY();
         ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("UI scale");
         ImGui::SameLine();
+        ImGui::SetCursorPosY(scale_y);
         changed |= ui_scale_selector(settings, runtime);
         gap(5); // 8 before the logo grew by 3
     }
@@ -1728,13 +1759,13 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         const float gp = 10.0f * s;
         float needed_tile_w = 0.0f;
         for (const auto &t : tiles) {
-            ImGui::PushFont(nullptr, g.font * 0.8f);
+            push_font(g.font * 0.8f);
             const float w1 = tab_width(t.label) + 14.0f * s;
             ImGui::PopFont();
-            ImGui::PushFont(nullptr, g.font * 1.04f);
+            push_font(g.font * 1.04f);
             const float w2 = tab_width(t.value.c_str());
             ImGui::PopFont();
-            ImGui::PushFont(nullptr, g.font * 0.82f);
+            push_font(g.font * 0.82f);
             const float w3 = tab_width(t.sub.c_str());
             ImGui::PopFont();
             needed_tile_w = std::max(needed_tile_w, std::max({w1, w2, w3}) * 0.90f + 28.0f * s);
@@ -1940,7 +1971,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     // --- Body: sidebar + content ----------------------------------------------
     // Footer height: one row of buttons, plus extra lines when the message has
     // to wrap below them (estimated from the measured text).
-    float footer_h = ImGui::GetFrameHeight() + 34.0f * s;
+    float footer_h = ImGui::GetFrameHeight() + 12.0f * s + ImGui::GetStyle().ItemSpacing.y * 3.0f + 2.0f;
     if (!save_message.empty()) {
         const auto &st = ImGui::GetStyle();
         float buttons = st.ItemSpacing.x * 2 + 16.0f * s;
@@ -1951,7 +1982,11 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         if (buttons + msg > avail)
             footer_h += ImGui::GetTextLineHeightWithSpacing() * std::ceil(msg / std::max(1.0f, avail));
     }
-    const float body_h = std::max(260.0f * s, ImGui::GetContentRegionAvail().y - footer_h);
+    // The body is never shorter than the sidebar, so every page stays reachable.
+    const float nav_row_h = std::max(36.0f * s, g.font + 18.0f * s);
+    const float nav_gap = 4.0f * s, nav_pad_y = 10.0f * s;
+    const float nav_h = nav_row_h * float(SectionCount) + nav_gap * float(SectionCount - 1) + nav_pad_y * 2.0f + 2.0f;
+    const float body_h = std::max(nav_h, ImGui::GetContentRegionAvail().y - footer_h);
     {
         const char *names[SectionCount]{"DLSS & Previews", "Frame Gen", "Neural Rendering", "HDR",
                                         "ReShade & Profiles", "Diagnostics", "Appearance"};
@@ -1964,16 +1999,16 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         const float nav_w = std::max(170.0f * s, widest + 26.0f * s + 14.0f * s + nav_pad * 2.0f + 2.0f);
         ImGui::PushStyleColor(ImGuiCol_ChildBg, C::NavBg);
         ImGui::PushStyleColor(ImGuiCol_Border, C::Divider);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(nav_pad, 10.0f * s));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(nav_pad, nav_pad_y));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f * s);
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 4.0f * s));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, nav_gap));
         ImGui::BeginChild("##xiv_nav", ImVec2(nav_w, body_h), ImGuiChildFlags_Borders,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         auto *dl = ImGui::GetWindowDrawList();
         for (int i = 0; i < SectionCount; ++i) {
             ImGui::PushID(i);
             const ImVec2 p = ImGui::GetCursorScreenPos();
-            const float w = ImGui::GetContentRegionAvail().x, h = std::max(36.0f * s, g.font + 18.0f * s);
+            const float w = ImGui::GetContentRegionAvail().x, h = nav_row_h;
             if (ImGui::InvisibleButton("##nav", ImVec2(w, h)))
                 section = i;
             const bool hovered = ImGui::IsItemHovered();
@@ -2786,7 +2821,9 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                            {"Presents", std::to_string(status.real_presents)}});
             gap(2);
             if (ImGui::BeginTable("##diag_kv", 2, ImGuiTableFlags_SizingFixedFit)) {
-                ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, 150.0f * s);
+                // At least as wide as the longest label, so wider fonts aren't cut off.
+                const float key_w = std::max(150.0f * s, ImGui::CalcTextSize("Preview effects").x + 4.0f * s);
+                ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, key_w);
                 ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
                 auto row = [](const char *k, const std::string &v) {
                     ImGui::TableNextColumn();
@@ -3084,11 +3121,11 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         tooltip("Copy the current rendering state and any failure diagnosis to the clipboard.");
         if (!save_message.empty()) {
             // Beside the buttons when it fits, otherwise wrapped on its own line.
-            const float right_edge = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
-            const float room = right_edge - ImGui::GetItemRectMax().x - 16.0f * s;
+            const float room = content_right() - ImGui::GetItemRectMax().x - 16.0f * s;
             if (ImGui::CalcTextSize(save_message.c_str()).x <= room) {
                 ImGui::SameLine(0.0f, 16.0f * s);
-                ImGui::AlignTextToFramePadding();
+                // colored_wrapped draws at the cursor, so move it down to the buttons' text line.
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + ImGui::GetStyle().FramePadding.y);
             }
             colored_wrapped(has_unsaved_changes ? C::WarnText : C::Muted, save_message);
         }
