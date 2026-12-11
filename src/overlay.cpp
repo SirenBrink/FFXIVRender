@@ -1573,7 +1573,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         ImGui::PopFont();
         ImGui::SameLine();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + g.font * 0.3f);
-        ImGui::TextDisabled("v0.4.79");
+        ImGui::TextDisabled("v0.4.81");
         ImGui::EndGroup();
         const float title_end = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
         const float switch_w = overlay_ui::layout_switch_width(s);
@@ -2102,7 +2102,13 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                                               "preview DLSS and uses additional memory.");
                         });
             ImGui::EndDisabled();
+            const bool preview_preset_taau =
+                settings.preview.dlss && settings.dlss.enabled &&
+                (settings.dlss.model_preset == DlssModelPreset::L || settings.dlss.model_preset == DlssModelPreset::M);
             status_line(preview::status(), settings.preview.dlss && !preview_health.failed);
+            if (preview_preset_taau)
+                colored_wrapped(C::Soft, "DLSS Preset L/M cannot share D3D11 NGX with concurrent preview instances; "
+                                         "using built-in 2X TAAU + CAS upscaling for previews and portraits.");
             if (preview_health.failed && !preview_health.blocked && ImGui::SmallButton("Retry preview DLSS"))
                 preview::retry();
         });
@@ -3043,7 +3049,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         tooltip("Read file versions and availability without reloading libraries.");
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.79\n") +
+            std::string details = std::string("XIVRender 0.4.81\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +

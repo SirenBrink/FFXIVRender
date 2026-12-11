@@ -387,7 +387,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.4.79";
+        p.engineVersion = "XIVRender-0.4.81";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {

@@ -230,7 +230,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.4.79; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.4.81; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -485,6 +485,18 @@ void enforce_fg_priority(Settings &s) {
         s.hdr.output = HdrOutput::Pq10;
     }
 }
+bool preview_preset_conflict(const Settings &s) {
+    return s.dlss.enabled &&
+           (s.dlss.model_preset == DlssModelPreset::L || s.dlss.model_preset == DlssModelPreset::M);
+}
+void apply_preview_settings(const Settings &s) {
+    const bool conflict = preview_preset_conflict(s);
+    const bool allow = app().native_allowed && app().preview_allowed && s.preview.dlss;
+    preview::set_taau_fallback(allow && conflict,
+                               "Preview 2X TAAU active (DLSS Preset L/M compatibility)");
+    preview::configure(allow, s.preview.nr_instance_limit);
+    preview::effects::configure(allow && s.preview.effects);
+}
 Settings effective_hdr_settings(Settings s) {
     if (lightwarden::hdr_deferred() || hdr::external_passthrough())
         s.hdr.enabled = false;
@@ -514,11 +526,8 @@ void request_settings(const Settings &desired) {
     if (normalized.logging && !previous.logging) log_summary("logging enabled");
     if (previous.hdr != normalized.hdr || previous.fg != normalized.fg)
         hdr::configure(effective);
-    if (previous.preview != normalized.preview) {
-        preview::configure(app().native_allowed && app().preview_allowed && normalized.preview.dlss,
-                           normalized.preview.nr_instance_limit);
-        preview::effects::configure(normalized.preview.dlss && normalized.preview.effects);
-    }
+    if (previous.preview != normalized.preview || previous.dlss != normalized.dlss)
+        apply_preview_settings(normalized);
     if (previous.hdr.enabled != normalized.hdr.enabled ||
         previous.hdr.screenshot_enabled != normalized.hdr.screenshot_enabled ||
         previous.hdr.screenshot_profile != normalized.hdr.screenshot_profile)
@@ -663,7 +672,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     configure_logging(app().settings.logging);
     vram_guard::set_enabled(app().settings.vram_emergency_mip_cap);
     native_nr::set_root(app().root);
-    log_message("0.4.79: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
+    log_message("0.4.81: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");
     else if ((GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64") ||
@@ -709,8 +718,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     } else {
         hdr::configure(startup_hdr_cfg, true);
     }
-    preview::configure(app().native_allowed && app().preview_allowed && app().settings.preview.dlss,app().settings.preview.nr_instance_limit);
-    preview::effects::configure(app().settings.preview.dlss && app().settings.preview.effects);
+    apply_preview_settings(app().settings);
     screenshots::configure(hdr::active() && startup_hdr_cfg.hdr.screenshot_enabled,
                            startup_hdr_cfg.hdr.screenshot_profile==ScreenshotProfile::IccOnlyPq);
     fg::configure(startup_hdr_cfg, app().root / L"XIVRender" / L"runtime", true);

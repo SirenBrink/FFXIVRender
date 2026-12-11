@@ -521,7 +521,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         ImGui::TextUnformatted("XIVRender");
         ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::TextDisabled("v0.4.79");
+        ImGui::TextDisabled("v0.4.81");
 
         // Right-aligned layout switch + UI Scale, measured from the real font so nothing is cut off.
         // If they don't fit beside the title they move to their own line; if the window is too
@@ -887,6 +887,12 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                         "processed; surrounding HUD is untouched. Requires preview DLSS and uses additional memory.");
                 ImGui::EndDisabled();
                 ImGui::TextWrapped("%s", preview::status().c_str());
+                if (settings.preview.dlss && settings.dlss.enabled &&
+                    (settings.dlss.model_preset == DlssModelPreset::L ||
+                     settings.dlss.model_preset == DlssModelPreset::M)) {
+                    ImGui::TextWrapped("DLSS Preset L/M cannot share D3D11 NGX with concurrent preview instances; "
+                                       "using built-in 2X TAAU + CAS upscaling for previews and portraits.");
+                }
                 if (preview_health.failed && !preview_health.blocked && ImGui::SmallButton("Retry preview DLSS"))
                     preview::retry();
             });
@@ -1504,7 +1510,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
 
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.79\n") +
+            std::string details = std::string("XIVRender 0.4.81\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +

@@ -9,7 +9,7 @@
 #include <wrl/client.h>
 #include <dxgi1_4.h>
 namespace xivrender::preview {
-inline std::atomic<bool> requested{false},stopping{false},ngx_ready{false};
+inline std::atomic<bool> requested{false},stopping{false},ngx_ready{false},taau_forced{false};
 inline std::atomic<bool> main_hdr{false};
 inline std::atomic<unsigned> limit{1};
 inline std::atomic<uint64_t> frame_number{0};

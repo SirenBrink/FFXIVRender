@@ -148,6 +148,24 @@ int main(){
         xivrender::preview::retry();
         assert(!xivrender::preview::diagnostics().failed);
     }
+    {
+        // 2X TAAU fallback must produce 2X upscaled output without calling NGX.
+        xivrender::preview::configure(true,1);
+        xivrender::preview::set_taau_fallback(true,"Preview 2X TAAU active (DLSS Preset L/M compatibility)");
+        assert(xivrender::preview::status().find("2X TAAU")!=std::string::npos);
+        assert(FfxivPreviewMotion::Ensure(motion,c.Get(),8,4));
+        s.nativeDepth=depth.texture;s.depthView=depth.view;s.width=8;s.height=4;s.motion=true;s.frame=2;s.inverted=true;
+        slot.native=native.texture;slot.lastUsed=GetTickCount64();
+        FfxivPreviewDLSS::Finish(s,c.Get(),native.texture.Get(),8,4);
+        assert(slot.valid&&slot.taau&&!slot.handle&&releases==5);
+        D3D11_TEXTURE2D_DESC td{};slot.composed.texture->GetDesc(&td);assert(td.Width==16&&td.Height==8);
+        c->CopyResource(read.Get(),slot.composed.texture.Get());
+        assert(SUCCEEDED(c->Map(read.Get(),0,D3D11_MAP_READ,0,&map)));
+        pixel=static_cast<unsigned char*>(map.pData);
+        assert(abs(int(pixel[0])-102)<=2&&abs(int(pixel[1])-102)<=2&&abs(int(pixel[2])-102)<=2&&abs(int(pixel[3])-64)<=1);
+        c->Unmap(read.Get(),0);
+        xivrender::preview::set_taau_fallback(false);
+    }
     xivrender::preview::shutdown();xivrender::preview::shutdown();assert(releases==5);
     std::cout<<"PASS: isolated preview 2X dimensions, private guides, alpha, state restoration, missing-guide fallback, failure diagnostics and idle resource retirement\n";
 }

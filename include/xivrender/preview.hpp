@@ -12,7 +12,9 @@ struct PreviewStatus {
 };
 void configure(bool enabled,unsigned instances);
 void set_main_hdr(bool enabled);
+void set_taau_fallback(bool forced, const std::string &reason = {});
 void set_blocked_reason(const std::string &reason);
+void set_paused_reason(const std::string &reason);
 void retry();
 PreviewStatus diagnostics();
 void tag(ID3D11PixelShader *,unsigned crc);
