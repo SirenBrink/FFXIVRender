@@ -124,6 +124,7 @@ const std::vector<Field> &fields() {
             FIELD("dlss", "model_preset", dlss.model_preset),
             FIELD("dlss", "hdr_input", dlss.hdr_input),
             FIELD("dlss", "automatic_mip_bias", dlss.automatic_mip_bias),
+            FIELD("dlss", "native_jitter", dlss.native_jitter),
             FIELD("frame_generation", "enabled", fg.enabled),
             FIELD("frame_generation", "backend", fg.backend),
             FIELD("frame_generation", "factor", fg.factor),

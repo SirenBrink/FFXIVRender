@@ -1608,7 +1608,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         ImGui::PopFont();
         ImGui::SameLine();
         ImGui::SetCursorPosY(title_y + g.font * 0.3f);
-        ImGui::TextDisabled("v0.4.82");
+        ImGui::TextDisabled("v0.4.84");
         ImGui::EndGroup();
         const float title_end = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
         const float switch_w = overlay_ui::layout_switch_width(s);
@@ -2116,6 +2116,12 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                             changed |= toggle("Automatic texture detail", &settings.dlss.automatic_mip_bias,
                                               "Updates texture mip bias when the actual render resolution changes.");
                         });
+            ImGui::BeginDisabled(settings.dlss.quality == DlssQuality::Game);
+            changed |= toggle("Reduce WorldToScreen / plugin wiggle (native jitter)", &settings.dlss.native_jitter,
+                              "Uses FFXIV's native raster jitter amplitude instead of boosting to full +/-0.5 px "
+                              "in fixed DLSS quality modes. Stops Dalamud WorldToScreen overlays (such as Avarice) "
+                              "and nameplates from shaking, at a slight cost to sub-pixel DLSS AA sharpness.");
+            ImGui::EndDisabled();
             if (status.native_dlss_hooks && settings.dlss.enabled &&
                 status.last_created_model != int(settings.dlss.model_preset))
                 muted("Model change pending a new native DLSS feature.");
@@ -3095,7 +3101,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         tooltip("Read file versions and availability without reloading libraries.");
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.82\n") +
+            std::string details = std::string("XIVRender 0.4.84\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +

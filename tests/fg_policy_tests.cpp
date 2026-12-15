@@ -238,6 +238,32 @@ int main() {
         assert(f23 >= 2 && f23 <= 3);
     }
     assert(f23 == 2);
+    // Calm switching (DLSS-G / FSR-FG): an external Reflex/VRR cap below target
+    // (147 FPS cap vs 160 FPS target, min=3X, max=6X) must learn the cap and
+    // settle at 3X without oscillating 3X <-> 4X under normal frame jitter.
+    DynamicFactor calm_capped;
+    unsigned calm_f = calm_capped.update(20.4, 160, 6, true, 3, 0, true, 3, true);
+    assert(calm_f == 3);
+    unsigned calm_switches = 0;
+    unsigned late_switches = 0;
+    for (std::uint64_t now = 20; now <= 60000; now += 20) {
+        const double jitter = ((now / 400) % 2 == 0) ? 0.6 : -0.6;
+        const double ms = (1000.0 * calm_f / 147.0) + jitter;
+        const unsigned next = calm_capped.update(ms, 160, 6, true, 3, now, true, 3, true);
+        if (next != calm_f) {
+            ++calm_switches;
+            if (now >= 12000) ++late_switches;
+        }
+        calm_f = next;
+        assert(calm_f >= 3 && calm_f <= 6);
+    }
+    assert(calm_f == 3 && calm_switches <= 2 && late_switches == 0);
+    // When base FPS genuinely drops under heavy load (35 FPS), calm switching
+    // still upshifts to 4X and stays there because 4X delivers real FPS gain.
+    for (std::uint64_t now = 60028; now <= 75000; now += 28) {
+        calm_f = calm_capped.update(28.5, 160, 6, true, 3, now, true, 3, true);
+    }
+    assert(calm_f == 4);
     HdrSettings output;
     assert(requested_output_format(output) == DXGI_FORMAT_R8G8B8A8_UNORM);
     output.enabled = true;

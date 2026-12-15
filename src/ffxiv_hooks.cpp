@@ -452,9 +452,10 @@ void observe_update(std::uintptr_t renderer, float elapsed) {
 std::uintptr_t generate(std::uintptr_t opaque, float *x, float *y, unsigned frame, unsigned phases) {
     auto &s = state();
     Call call(s);
+    const auto dlss = settings_snapshot().dlss;
     if (!s.active.load(std::memory_order_acquire) ||
         reinterpret_cast<std::uintptr_t>(_ReturnAddress()) != s.base + s.addresses.halton_camera_return ||
-        !x || !y || !fixed_dlss_resolution(settings_snapshot().dlss))
+        !x || !y || !fixed_dlss_resolution(dlss) || dlss.native_jitter)
         return s.generator(opaque, x, y, frame, phases);
     std::uintptr_t config = 0, renderer = 0, device = 0;
     std::array<unsigned char, 0x7c> bytes{};

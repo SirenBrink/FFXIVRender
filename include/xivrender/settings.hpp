@@ -25,6 +25,7 @@ struct DlssSettings {
     DlssModelPreset model_preset = DlssModelPreset::Automatic;
     bool hdr_input = false;
     bool automatic_mip_bias = false;
+    bool native_jitter = false;
     bool operator==(const DlssSettings &) const = default;
 };
 

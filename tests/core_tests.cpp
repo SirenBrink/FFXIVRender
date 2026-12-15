@@ -73,6 +73,7 @@ void check_settings(const std::filesystem::path &folder) {
     changed.dlss.model_preset = DlssModelPreset::L;
     changed.dlss.hdr_input = true;
     changed.dlss.automatic_mip_bias = false;
+    changed.dlss.native_jitter = true;
     changed.fg.backend = FrameGeneration::XeFG;
     changed.fg.factor = 6;
     changed.fg.dynamic = true;

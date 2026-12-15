@@ -1036,10 +1036,12 @@ struct Presenter::Impl final : Global::Sink {
                                                : false;
         packet.max_output_fps = cfg.max_output_fps;
         packet.target_fps = cfg.max_output_fps > 0 ? std::min(cfg.target_fps, unsigned(cfg.max_output_fps)) : cfg.target_fps;
+        const bool calm_switching = provider != FrameGeneration::XeFG;
         const auto factor = backend_max <= 1 ? 1u
                             : dynamic.update(packet.milliseconds, packet.target_fps,
                                              cfg.dynamic ? dyn_max : backend_max, cfg.dynamic,
-                                             cfg.factor, GetTickCount64(), true, dyn_min);
+                                             cfg.factor, GetTickCount64(), true, dyn_min,
+                                             calm_switching);
         const bool attempted_interpolation = enabled;
         if (!quarantined && !backend->prepare(slot.commands.Get(), packet, factor, enabled, error)) {
             backend->stop();

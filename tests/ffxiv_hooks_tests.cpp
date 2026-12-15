@@ -610,6 +610,13 @@ void native_camera_without_dlss_controls() {
         static_cast<const float *>(process_jitter_packet(state(), address, native_jitter.data(), caller));
     assert(aligned != native_jitter.data() && std::abs(aligned[0] - .25f) < 1e-6f &&
            std::abs(aligned[1] + .125f) < 1e-6f && native_jitter == original_jitter);
+    // Native jitter keeps NGX aligned to the game's raster_ndc while leaving Halton strength unboosted.
+    requested.dlss.native_jitter = true;
+    const auto *native_aligned =
+        static_cast<const float *>(process_jitter_packet(state(), address, native_jitter.data(), caller));
+    assert(native_aligned != native_jitter.data() && std::abs(native_aligned[0] - .25f) < 1e-6f &&
+           std::abs(native_aligned[1] + .125f) < 1e-6f && native_jitter == original_jitter);
+    requested.dlss.native_jitter = false;
     requested.dlss.enabled = false;
     requested.fg.enabled = requested.fg.reflex = false;
     fg::configure(requested, {}, true);
