@@ -285,9 +285,12 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
                "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 49 8B F9 "
                "49 8B F0 4C 8B F2 48 8B 98 20 42 00 00 48 85 DB 74 41 48 8B 05 ?? ?? ?? ?? 80 78 54 02",
                "native size query", out);
+    // The renderer field displacement differs between client builds (0x710 on
+    // the 2026-10-20 global build, 0x700 on the 2026.11.05 Traditional Chinese
+    // build); it is wildcarded here and decoded below.
     const auto update = unique(image,
                                "4C 8B DC 57 48 81 EC D0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 "
-                               "60 F3 0F 10 81 10 07 00 00 0F 57 D2",
+                               "60 F3 0F 10 81 ?? ?? 00 00 0F 57 D2",
                                "renderer update", out);
     const auto dispatch = unique(image,
                                  "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 20 48 8D 59 08 48 "
@@ -360,12 +363,18 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
         root_calls(image, entries, *update, *dispatch)) {
         auto bytes = image.read(*update, 128);
         const auto device = find_pattern(bytes, "4C 8B 35 ?? ?? ?? ?? 41 0F 29 73 D8");
-        if (device.valid && device.offsets.size() == 1) {
+        // movss xmm0, [rcx+disp32] reads the float that follows the native
+        // render-size words; those words start 0x10 bytes earlier.
+        std::uint32_t field = 0;
+        const bool decoded = load(bytes, 30, field) && field >= 0x10 && field <= 0x2000;
+        if (device.valid && device.offsets.size() == 1 && decoded) {
             const auto global = relative(image, *update + std::uint32_t(device.offsets[0]), 3, 7);
             if (global && image.writable(*global)) {
                 a.renderer_update = *update;
                 a.resize_dispatch = *dispatch;
                 a.device_global = *global;
+                a.renderer_native_sizes = field - 0x10;
+                out.evidence.push_back("renderer native sizes decoded at +" + hex(a.renderer_native_sizes));
             }
         }
     }

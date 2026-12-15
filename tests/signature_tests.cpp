@@ -129,8 +129,9 @@ int main(int argc, char **argv) {
                   << " dispatcher=" << a.resize_dispatch << " getter=" << a.jitter_getter
                   << " packetReturn=" << a.jitter_packet_return << " Halton=" << a.halton_generator
                   << " camera=" << a.camera_update << " cameraReturn=" << a.halton_camera_return
-                  << " preview=" << a.preview_accessor << std::dec << '\n';
-        assert(report.supported);
+                  << " preview=" << a.preview_accessor << " nativeSizes=" << a.renderer_native_sizes << std::dec
+                  << '\n';
+        assert(report.supported && a.renderer_native_sizes);
         // A duplicate otherwise-valid selector must not choose the first match.
         const auto raw = parse_pe(bytes);
         assert(raw);

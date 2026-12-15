@@ -461,7 +461,8 @@ std::uintptr_t generate(std::uintptr_t opaque, float *x, float *y, unsigned fram
     std::array<unsigned char, 0x7c> bytes{};
     std::array<unsigned short, 3> native{};
     if (!settings(s, config, bytes) || !read(s.base + s.addresses.renderer_global, renderer) ||
-        !read(renderer + 0x700, native) || !native[2])
+        !s.addresses.renderer_native_sizes || !read(renderer + s.addresses.renderer_native_sizes, native) ||
+        !native[2])
         return s.generator(opaque, x, y, frame, phases);
     float scaling = 0, amount = 0;
     std::memcpy(&scaling, bytes.data() + 0x4c, 4);
@@ -689,6 +690,7 @@ bool addresses_equal(const Addresses &a, const Addresses &b) {
     return a.settings_global == b.settings_global && a.renderer_global == b.renderer_global &&
            a.render_manager_global == b.render_manager_global && a.device_global == b.device_global &&
            a.query_size == b.query_size && a.renderer_update == b.renderer_update &&
+           a.renderer_native_sizes == b.renderer_native_sizes &&
            a.resize_dispatch == b.resize_dispatch && a.jitter_getter == b.jitter_getter &&
            a.feature_descriptor_compare == b.feature_descriptor_compare && a.game_main == b.game_main &&
            a.frontend_reference == b.frontend_reference &&
