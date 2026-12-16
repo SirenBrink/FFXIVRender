@@ -264,6 +264,59 @@ int main() {
         calm_f = calm_capped.update(28.5, 160, 6, true, 3, now, true, 3, true);
     }
     assert(calm_f == 4);
+    // Native NVIDIA fractional Dynamic MFG is used for any non-trivial range
+    // (min < max); equal bounds (min == max) use fixed integer eOn.
+    assert(use_native_dynamic_fg(true, true, 2, 6, 6));
+    assert(use_native_dynamic_fg(true, true, 2, 4, 6));
+    assert(use_native_dynamic_fg(true, true, 3, 5, 6));
+    assert(!use_native_dynamic_fg(true, true, 3, 3, 6));
+    assert(!use_native_dynamic_fg(true, false, 2, 6, 6));
+    assert(!use_native_dynamic_fg(false, true, 2, 6, 6));
+    // BoundedFractionalTarget: 2X-4X ceiling enforcement & jitter stability.
+    BoundedFractionalTarget cap24;
+    unsigned t24 = cap24.update(22.2, 240, 2, 4, 6, 0);
+    assert(t24 == 240);
+    unsigned t24_changes = 0;
+    for (std::uint64_t now = 22; now <= 10000; now += 22) {
+        const double ms = 22.2 + ((now / 200) % 2 == 0 ? 0.3 : -0.3); // ~45 real FPS
+        const unsigned next = cap24.update(ms, 240, 2, 4, 6, now, 4.0, true);
+        if (next != t24) ++t24_changes;
+        t24 = next;
+    }
+    assert(t24 >= 175 && t24 <= 181 && t24_changes <= 2);
+    // When real FPS rises to 70 FPS (70*4 = 280 >= 240), releases back to 240.
+    for (std::uint64_t now = 10014; now <= 15000; now += 14)
+        t24 = cap24.update(14.3, 240, 2, 4, 6, now, 3.4, true);
+    assert(t24 == 240);
+    // BoundedFractionalTarget: 3X-5X floor, mid-range fractional, and ceiling.
+    BoundedFractionalTarget range35;
+    unsigned t35 = range35.update(16.7, 160, 3, 5, 6, 0);
+    for (std::uint64_t now = 17; now <= 5000; now += 17)
+        t35 = range35.update(16.67, 160, 3, 5, 6, now, 2.7, true); // 60 real FPS -> 3X = 180
+    assert(t35 >= 178 && t35 <= 182);
+    for (std::uint64_t now = 5022; now <= 12000; now += 22)
+        t35 = range35.update(22.22, 160, 3, 5, 6, now, 3.6, true); // 45 real FPS -> exact 160 (3.56X)
+    assert(t35 == 160);
+    for (std::uint64_t now = 12036; now <= 20000; now += 36)
+        t35 = range35.update(35.7, 160, 3, 5, 6, now, 5.2, true); // 28 real FPS -> 5X = ~139
+    assert(t35 >= 136 && t35 <= 141);
+    // Reflex/VRR min-clamp anti-oscillation: target 120, min 3X, real FPS paced 50 -> 39 at 3.0X.
+    BoundedFractionalTarget vrr_min;
+    unsigned tv = vrr_min.update(20.0, 120, 3, 5, 6, 0);
+    for (std::uint64_t now = 20; now <= 3000; now += 20)
+        tv = vrr_min.update(20.0, 120, 3, 5, 6, now, 2.4, true);
+    assert(tv >= 148 && tv <= 152);
+    unsigned vrr_changes = 0;
+    for (std::uint64_t now = 3025; now <= 15000; now += 25) {
+        const unsigned next = vrr_min.update(25.6, 120, 3, 5, 6, now, 3.0, true); // Reflex paced to 39 FPS
+        if (next != tv) ++vrr_changes;
+        tv = next;
+    }
+    assert(vrr_changes == 0 && tv >= 148);
+    // Heavy scene drops real FPS to 28 and ratio rises above 3.15 -> releases back to 120.
+    for (std::uint64_t now = 15036; now <= 22000; now += 36)
+        tv = vrr_min.update(35.7, 120, 3, 5, 6, now, 4.3, true);
+    assert(tv == 120);
     HdrSettings output;
     assert(requested_output_format(output) == DXGI_FORMAT_R8G8B8A8_UNORM);
     output.enabled = true;

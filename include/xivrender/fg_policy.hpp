@@ -69,6 +69,102 @@ inline HdrSettings committed_output_settings(HdrSettings requested, DXGI_FORMAT 
 }
 // Manual dMFG fallback uses base-frame time, never the generated Present rate.
 // Changes require a sustained decision and never mutate an in-flight packet.
+inline bool use_native_dynamic_fg(bool dynamic_enabled, bool native_supported,
+                                  unsigned dyn_min, unsigned dyn_max, unsigned backend_max) {
+    return dynamic_enabled && native_supported && backend_max >= 2 && dyn_min < dyn_max;
+}
+
+// Shapes Streamline's dynamicTargetFrameRate so NVIDIA's native fractional
+// DLSSGMode::eDynamic obeys custom [minimum, maximum] multiplier bounds while
+// avoiding per-frame option churn and Reflex/VRR min-clamp oscillation.
+class BoundedFractionalTarget {
+    double average_ms_ = 0;
+    unsigned active_target_ = 0;
+    unsigned base_target_ = 0;
+    unsigned min_factor_ = 2;
+    unsigned max_factor_ = 6;
+    std::uint64_t last_update_ = 0;
+    bool initialized_ = false;
+    bool min_clamped_ = false;
+    bool max_clamped_ = false;
+  public:
+    void reset() {
+        average_ms_ = 0;
+        active_target_ = 0;
+        initialized_ = false;
+        min_clamped_ = max_clamped_ = false;
+    }
+    unsigned update(double ms, unsigned target, unsigned minimum, unsigned maximum,
+                    unsigned backend_max, std::uint64_t now,
+                    double observed_ratio = 0.0, bool ratio_valid = false) {
+        const unsigned ceiling = std::max(2u, backend_max);
+        const unsigned hi = std::clamp(maximum, 2u, ceiling);
+        const unsigned lo = std::clamp(minimum, 2u, hi);
+        const unsigned clamped_target = std::clamp(target, 30u, 1000u);
+        if (!initialized_ || base_target_ != clamped_target ||
+            min_factor_ != lo || max_factor_ != hi || now < last_update_) {
+            base_target_ = clamped_target;
+            min_factor_ = lo;
+            max_factor_ = hi;
+            active_target_ = clamped_target;
+            average_ms_ = (std::isfinite(ms) && ms >= 1.0 && ms <= 250.0) ? ms : 0.0;
+            last_update_ = now;
+            initialized_ = true;
+            min_clamped_ = max_clamped_ = false;
+            return active_target_;
+        }
+        if (!std::isfinite(ms) || ms < 1.0 || ms > 250.0)
+            return active_target_;
+        // Calm 750 ms EMA of real-frame interval so brief jitter does not churn options.
+        average_ms_ += average_ms_ ? (ms - average_ms_) * (1.0 - std::exp(-ms / 750.0)) : ms;
+        const double real_fps = 1000.0 / average_ms_;
+        const bool enforce_min = lo > 2u || (ratio_valid && observed_ratio < 1.92);
+        const bool enforce_max = hi < ceiling;
+        double desired = double(clamped_target);
+        bool want_min = false;
+        bool want_max = false;
+        if (enforce_max) {
+            // Slight 2% margin under hi so fractional cadence stays <= max.
+            const double max_fps = real_fps * (double(hi) - 0.02);
+            if (desired > max_fps) {
+                desired = max_fps;
+                want_max = true;
+            }
+        }
+        if (enforce_min) {
+            const double min_fps = real_fps * double(lo);
+            if (desired < min_fps) {
+                desired = min_fps;
+                want_min = true;
+            }
+        }
+        // Reflex/VRR anti-oscillation: while min-clamped, do not lower the elevated
+        // target while Reflex is pacing real FPS down right at the floor
+        // (observed_ratio near lo). Only release downward once ratio rises above lo
+        // or the max ceiling takes over.
+        if (min_clamped_ && !want_max && desired < double(active_target_) &&
+            ratio_valid && observed_ratio <= double(lo) + 0.15) {
+            return active_target_;
+        }
+        const unsigned rounded = std::clamp(unsigned(std::lround(desired)), 30u, 1000u);
+        const bool entering_or_leaving = (want_min != min_clamped_) || (want_max != max_clamped_);
+        const double delta = std::abs(double(rounded) - double(active_target_));
+        const double deadband = std::max(4.0, double(active_target_) * 0.03);
+        const bool ratio_breach = ratio_valid &&
+                                  ((enforce_max && observed_ratio > double(hi) + 0.12) ||
+                                   (lo > 2u && observed_ratio < double(lo) - 0.12));
+        const unsigned cooldown = ratio_breach ? 300u : 750u;
+        if ((delta >= deadband || (entering_or_leaving && rounded == clamped_target && delta >= 1.0)) &&
+            now - last_update_ >= cooldown) {
+            active_target_ = rounded;
+            last_update_ = now;
+            min_clamped_ = want_min;
+            max_clamped_ = want_max;
+        }
+        return active_target_;
+    }
+};
+
 class DynamicFactor {
     double average_ = 0;
     std::uint64_t changed_ = 0, candidate_since_ = 0;

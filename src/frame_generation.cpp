@@ -261,6 +261,9 @@ struct Presenter::Impl final : Global::Sink {
     FrameCohort::Counters reported_cohort;
     Constants values{};
     DynamicFactor dynamic;
+    BoundedFractionalTarget fractional_target;
+    double last_observed_ratio = 0;
+    bool last_rate_measured = false;
     std::chrono::steady_clock::time_point last_time{};
     ULONGLONG rate_started = 0;
     std::uint64_t rate_real = 0, rate_displayed = 0;
@@ -1023,24 +1026,39 @@ struct Presenter::Impl final : Global::Sink {
         const unsigned backend_max = backend->maximum();
         const unsigned dyn_max = std::clamp(cfg.dynamic_max_factor, 2u, std::max(2u, backend_max));
         const unsigned dyn_min = std::clamp(cfg.dynamic_min_factor, 2u, dyn_max);
-        // Route Dynamic FG through host DynamicFactor across every provider (DLSS-G, XeFG,
-        // and FSR-MFG): Streamline's native DLSSGMode::eDynamic ignores numFramesToGenerate
-        // (so it cannot enforce custom max ceilings and can drop to 1X below min=2X).
-        // Enabling cap-aware downshift probing on all providers also keeps Reflex/VRR/output-FPS
-        // caps from pinning DLSS-G or FSR-MFG at dyn_max.
-        packet.dynamic = false;
+        // Use NVIDIA's native DLSSGMode::eDynamic (per-frame fractional cadence,
+        // e.g. 2.3X) whenever Dynamic FG is active on DLSS-G with a non-trivial
+        // range (dyn_min < dyn_max). BoundedFractionalTarget shapes
+        // dynamicTargetFrameRate so custom min/max bounds (e.g. 2X-4X, 3X-5X)
+        // are respected without per-frame option churn. Equal bounds (min == max)
+        // run fixed integer eOn.
+        packet.dynamic = fg::use_native_dynamic_fg(cfg.dynamic, backend->native_dynamic_supported(),
+                                                   dyn_min, dyn_max, backend_max);
         packet.hud_interpolation =
             provider == FrameGeneration::DlssG ? cfg.dlssg_hud_interpolation
           : provider == FrameGeneration::XeFG  ? cfg.xefg_hud_interpolation
           : provider == FrameGeneration::FsrFG ? cfg.fsr_hud_interpolation
                                                : false;
         packet.max_output_fps = cfg.max_output_fps;
-        packet.target_fps = cfg.max_output_fps > 0 ? std::min(cfg.target_fps, unsigned(cfg.max_output_fps)) : cfg.target_fps;
+        const unsigned base_target =
+            cfg.max_output_fps > 0 ? std::min(cfg.target_fps, unsigned(cfg.max_output_fps)) : cfg.target_fps;
+        const auto tick_now = GetTickCount64();
+        if (packet.dynamic) {
+            packet.target_fps = fractional_target.update(
+                packet.milliseconds, base_target, dyn_min, dyn_max, backend_max,
+                tick_now, last_observed_ratio, last_rate_measured);
+            // Keep host DynamicFactor cleanly reset in case bounds change or eDynamic falls back.
+            dynamic.update(packet.milliseconds, base_target, dyn_max, false, dyn_min, tick_now, false, dyn_min);
+        } else {
+            fractional_target.reset();
+            packet.target_fps = base_target;
+        }
         const bool calm_switching = provider != FrameGeneration::XeFG;
         const auto factor = backend_max <= 1 ? 1u
+                            : packet.dynamic ? dyn_max
                             : dynamic.update(packet.milliseconds, packet.target_fps,
                                              cfg.dynamic ? dyn_max : backend_max, cfg.dynamic,
-                                             cfg.factor, GetTickCount64(), true, dyn_min,
+                                             cfg.factor, tick_now, true, dyn_min,
                                              calm_switching);
         const bool attempted_interpolation = enabled;
         if (!quarantined && !backend->prepare(slot.commands.Get(), packet, factor, enabled, error)) {
@@ -1227,8 +1245,9 @@ struct Presenter::Impl final : Global::Sink {
         }
         update([&](Status &s) {
             s.available = true;
-            s.native_dynamic = enabled && presenting.dynamic;
-            s.active = enabled && backend->last_presented() > 1;
+            s.native_dynamic = enabled && presenting.dynamic && backend->native_dynamic_supported();
+            s.active = enabled && (backend->last_presented() > 1 ||
+                                   (s.native_dynamic && backend->last_presented() >= 1));
             s.provider = cfg.enabled && cfg.backend != FrameGeneration::Off ? provider : FrameGeneration::Off;
             s.factor = enabled ? std::clamp(backend->last_presented(), 1u, factor) : 1;
             s.maximum = backend->maximum();
@@ -1252,6 +1271,8 @@ struct Presenter::Impl final : Global::Sink {
                 s.real_fps = double(real) / seconds;
                 s.displayed_fps = double(displayed) / seconds;
                 s.rate_measured = true;
+                last_observed_ratio = s.observed_ratio;
+                last_rate_measured = true;
                 rate_started = now;
                 rate_real = s.real_frames;
                 rate_displayed = s.displayed;

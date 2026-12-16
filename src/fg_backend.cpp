@@ -320,7 +320,7 @@ class Streamline final : public Backend {
     sl::Result bind_result = sl::Result::eErrorDeviceNotCreated;
     std::uint64_t presents = 0;
     unsigned last_count = 1;
-    bool running = false, reflex_on = false, supports_dynamic = false;
+    bool running = false, reflex_on = false, supports_dynamic = false, native_dynamic_rejected = false;
     unsigned reflex_limit_us = 0;
     bool ui_recomposition = false;
     bool pending_input_tags = false;
@@ -387,7 +387,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.4.84";
+        p.engineVersion = "XIVRender-0.4.86";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -625,7 +625,7 @@ class Streamline final : public Backend {
         o.onErrorCallback = [](const sl::APIError &e) {
             diagnostics::event("sdk.dxgi_error", 0, unsigned(e.hres));
         };
-        const bool native_dynamic = p.dynamic && supports_dynamic;
+        const bool native_dynamic = p.dynamic && supports_dynamic && !native_dynamic_rejected;
         o.mode = !enabled         ? sl::DLSSGMode::eOff
                  : native_dynamic ? sl::DLSSGMode::eDynamic
                                   : sl::DLSSGMode::eOn;
@@ -685,7 +685,16 @@ class Streamline final : public Backend {
             o.flags |= sl::DLSSGFlags::eRetainResourcesWhenOff;
         }
         if (enabled || running) {
-            const auto result = set(viewport, o);
+            auto result = set(viewport, o);
+            if (result != sl::Result::eOk && native_dynamic) {
+                diagnostics::event("dlssg.native_dynamic_fallback", p.frame, unsigned(o.mode),
+                                   o.numFramesToGenerate, o.dynamicTargetFrameRate, int(result));
+                supports_dynamic = false;
+                native_dynamic_rejected = true;
+                o.mode = sl::DLSSGMode::eOn;
+                o.dynamicTargetFrameRate = 0.f;
+                result = set(viewport, o);
+            }
             if (!have_options || o.mode != last_options.mode ||
                 o.numFramesToGenerate != last_options.numFramesToGenerate ||
                 o.dynamicTargetFrameRate != last_options.dynamicTargetFrameRate || result != sl::Result::eOk)
@@ -920,7 +929,7 @@ class Streamline final : public Backend {
         return true;
     }
     bool native_dynamic_supported() const override {
-        return supports_dynamic;
+        return supports_dynamic && !native_dynamic_rejected;
     }
     std::uint64_t displayed() const override {
         return presents;
