@@ -41,6 +41,9 @@ struct Addresses {
     std::uint32_t renderer_native_sizes = 0;
     std::uint32_t feature_descriptor_compare = 0;
     std::uint32_t game_main = 0, frontend_reference = 0, frontend_state_reference = 0;
+    // Struct offset (not an RVA) of TerritoryLoadState in GameMain. The connected
+    // flag sits 2 bytes before it, the next and current territory IDs 4 and 8 after.
+    std::uint32_t game_main_load_state = 0;
     std::uint32_t jitter_getter = 0, jitter_packet_return = 0, halton_generator = 0, halton_camera_return = 0,
                   camera_update = 0;
     std::uint32_t preview_accessor = 0, simulation_tick = 0, framework_vtable = 0;

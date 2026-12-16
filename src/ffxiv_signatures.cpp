@@ -305,15 +305,24 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
     // controls while withholding the menu scaling policy.
     const auto frontend =
         unique(image, "48 8D 0D ?? ?? ?? ?? 0F 28 F2 48 89 44 24 ??", "GameMain frontend state", out);
-    const auto frontend_state =
+    // TerritoryLoadState is GameMain+0x4100 on the global build and +0x4098 on
+    // the 2026.11.05 Traditional Chinese build, whose loader also orders its
+    // prologue differently; that shape is tried only when the global one is absent.
+    auto frontend_state =
         unique(image, "8B 05 ?? ?? ?? ?? 41 8B E8 83 C0 FE", "GameMain territory state reference", out);
+    if (!frontend_state)
+        frontend_state = unique(image, "8B 05 ?? ?? ?? ?? 4D 8B F9 83 C0 FE",
+                                "GameMain territory state reference (alternate loader)", out);
     if (frontend && frontend_state) {
         const auto instance = relative(image, *frontend, 3, 7);
         const auto load_state = relative(image, *frontend_state, 2, 6);
-        if (instance && image.writable(*instance, 0x4170) && load_state == *instance + 0x4100) {
+        if (instance && load_state && image.writable(*instance, 0x4170) && *load_state >= *instance + 0x4000 &&
+            *load_state + 12 <= *instance + 0x4170) {
             a.game_main = *instance;
+            a.game_main_load_state = *load_state - *instance;
             a.frontend_reference = *frontend;
             a.frontend_state_reference = *frontend_state;
+            out.evidence.push_back("GameMain territory load state decoded at +" + hex(a.game_main_load_state));
         }
     }
     const auto accessor =
@@ -411,8 +420,12 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
     }
     // FFXIVClientStructs Framework virtual slot 4. Resolve the vtable from
     // the constructor and validate the target against this PE's unwind table.
-    const auto framework =
-        unique(image, "48 8D 05 ?? ?? ?? ?? ?? ?? ?? 48 8B F1 49 89 6B", "Framework vtable", out);
+    // The 2026.11.05 Traditional Chinese build orders the constructor prologue
+    // differently; its shape is tried only when the global one is absent.
+    auto framework = unique(image, "48 8D 05 ?? ?? ?? ?? ?? ?? ?? 48 8B F1 49 89 6B", "Framework vtable", out);
+    if (!framework)
+        framework = unique(image, "48 8D 05 ?? ?? ?? ?? 66 C7 41 08 00 00 48 89 01 48 8B F1",
+                           "Framework vtable (alternate constructor)", out);
     if (framework) {
         const auto table = relative(image, *framework, 3, 7);
         if (table) {

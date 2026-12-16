@@ -152,6 +152,7 @@ struct Fixture {
         const auto offset = reinterpret_cast<std::uintptr_t>(game_main.data()) - state().base;
         assert(offset && offset <= UINT32_MAX);
         state().addresses.game_main = static_cast<std::uint32_t>(offset);
+        state().addresses.game_main_load_state = 0x4100;
         config[0x45] = 0;
     }
     void tick() {

@@ -129,9 +129,11 @@ int main(int argc, char **argv) {
                   << " dispatcher=" << a.resize_dispatch << " getter=" << a.jitter_getter
                   << " packetReturn=" << a.jitter_packet_return << " Halton=" << a.halton_generator
                   << " camera=" << a.camera_update << " cameraReturn=" << a.halton_camera_return
-                  << " preview=" << a.preview_accessor << " nativeSizes=" << a.renderer_native_sizes << std::dec
+                  << " preview=" << a.preview_accessor << " nativeSizes=" << a.renderer_native_sizes
+                  << " tick=" << a.simulation_tick << " frameworkGlobal=" << a.framework_global
+                  << " gameMain=" << a.game_main << " loadState=" << a.game_main_load_state << std::dec
                   << '\n';
-        assert(report.supported && a.renderer_native_sizes);
+        assert(report.supported && a.renderer_native_sizes && a.simulation_tick && a.framework_global);
         // A duplicate otherwise-valid selector must not choose the first match.
         const auto raw = parse_pe(bytes);
         assert(raw);
