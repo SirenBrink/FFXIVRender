@@ -128,7 +128,9 @@ float4 sample_clean(float2 uv) {
  float z=Aux1.Load(int3(DepthOrigin+d,0)).r;
  float2 v=Aux2.Load(int3(MotionOrigin+m,0)).rg*MotionNormalize+MotionJitterUV;
  PreparedDepth[id.xy]=isfinite(z)?z:(DepthInverted?0:1);
- PreparedMotion[id.xy]=all(isfinite(v))?pack_uv(uv+v)-pack_uv(uv):0;
+ float2 pm=all(isfinite(v))?(pack_uv(uv+v)-pack_uv(uv))*float2(ModelSize):0;
+ float2 limit=2.0*float2(ModelSize);
+ PreparedMotion[id.xy]=clamp(pm,-limit,limit);
 }
 RWTexture2D<float4> Composed:register(u0);
 float3 sample_model(Texture2D<float4> image,float2 uv) {
@@ -273,7 +275,8 @@ float3 resolve_residual(float2 uv, uint2 id) {
      float3 remembered=sum/weight;
      float3 sameSign=(lo*hi>0 && lo*remembered>0)?1:0;
      previous=lerp(previous,remembered,stationary*sameSign);
-     float blend=lerp(HistoryWeight,min(HistoryWeight,.5),saturate(length(motion*OutputSize)/8));
+     float minBlend=Padding2?min(HistoryWeight,.5):min(HistoryWeight,.15);
+     float blend=lerp(HistoryWeight,minBlend,saturate(length(motion*OutputSize)/6));
      filtered=lerp(filtered,previous,blend);
    }
  }

@@ -620,8 +620,8 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                           frame->colour_out.texture12.Get(),
                           reset,
                           f.depth_inverted,
-                          float(target.width),
-                          float(target.height),
+                          1.0f,
+                          1.0f,
                           cfg.feedback};
     evaluation.live_profiles = keep_current_grid ? nullptr : &profiles;
     evaluation.bottleneck_interval = cfg.bottleneck_interval;

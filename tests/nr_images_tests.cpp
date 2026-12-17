@@ -137,8 +137,8 @@ void compressed_guides_and_strength() {
             assert(std::abs(half_value(green) - std::clamp(v - .03125, 0., .9375)) < .001);
             const auto ix = std::min(15u, unsigned(u * 16)), iy = std::min(15u, unsigned(v * 16));
             assert(std::abs(actual_depth - depth[iy * 16 + ix]) < .00001);
-            assert(std::abs(half_value(vx) - (pack(u + .03125) - pack(u))) < .00015);
-            assert(std::abs(half_value(vy) - (pack(v - .015625) - pack(v))) < .00015);
+            assert(std::abs(half_value(vx) - (pack(u + .03125) - pack(u)) * 12.0) < .002);
+            assert(std::abs(half_value(vy) - (pack(v - .015625) - pack(v)) * 12.0) < .002);
         }
     // An identity correction must retain all native detail and alpha despite
     // compression. Turning the effect strength off must also preserve bytes.
@@ -502,7 +502,8 @@ void run() {
     std::uint16_t vx = 0, vy = 0;
     std::memcpy(&vx, mv_bytes.data(), 2);
     std::memcpy(&vy, mv_bytes.data() + 2, 2);
-    assert(vx == 0x3400 && vy == 0xb000);
+    // PreparedMotion is stored in model pixels (ModelSize = 2x2): 0.25*2 = 0.5 (0x3800), -0.125*2 = -0.25 (0xb400).
+    assert(vx == 0x3800 && vy == 0xb400);
     f.color_jittered = true;
     f.motion_jitter_uv_x = -.125f;
     if (!images.Prepare(device.Get(), f, 2, 2, prepared.uav.Get(), pdepth.uav.Get(), pmotion.uav.Get(), error))
@@ -512,7 +513,7 @@ void run() {
     assert(std::abs(first_depth - .23f) < .00001f);
     const auto jitter_motion = read(device.Get(), context.Get(), pmotion.texture.Get(), 4);
     std::memcpy(&vx, jitter_motion.data(), 2);
-    assert(vx == 0x3000); // Raster-jitter delta is part of the pre-SR motion field.
+    assert(vx == 0x3400); // Raster-jitter delta is part of the pre-SR motion field (0.125*2 = 0.25 px).
     f.color_jittered = false;
     f.motion_jitter_uv_x = 0;
     std::vector<std::uint16_t> edited(2 * 2 * 4);

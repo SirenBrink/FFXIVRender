@@ -112,6 +112,7 @@ inline NrPassProfile nr_pass_profile(const NeuralRenderingSettings &s, unsigned 
         return s.later_passes[pass - 1].profile;
     auto p = s.profile;
     p.tone = 0; // Avoid compounding local tone on inherited later passes.
+    p.skin = 0; // Avoid compounding face/skin micro-noise on inherited later passes.
     return p;
 }
 

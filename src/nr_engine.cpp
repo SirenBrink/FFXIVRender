@@ -151,7 +151,11 @@ struct Engine::Impl {
         p.Set("CreationNodeMask", 1u);
         p.Set("VisibilityNodeMask", 1u);
         p.Set("DLSSNR.Hint.Render.Preset", tuning.preset);
+        p.Set("DLSSNR.ScalingRatio", 1.0f);
+        p.Set("PerfQualityValue", 0);
         p.Set("DLSSNR.Style", tuning.style);
+        p.Set("DLSSNR.GlobalToneStrength", 1.0f);
+        p.Set("DLSSNR.MaskBlendMode", 0u);
         apply_tuning(p, tuning);
         p.Set("DLSSNR.UICorrection", 0u);
         p.Set("DLSSNR.ControlMask", static_cast<void *>(nullptr));
