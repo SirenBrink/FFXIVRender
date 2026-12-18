@@ -58,10 +58,12 @@ struct Engine::Impl {
     decltype(&XIVNR_Close) close = nullptr;
     ComPtr<ID3D12Device> device;
     std::array<std::unique_ptr<ngx::Parameters>, 8> parameters;
+    std::unique_ptr<ngx::Parameters> face_parameters;
     std::unique_ptr<Feedback> feedback;
     ComPtr<ID3D12DescriptorHeap> pending_descriptors;
     Session *session = nullptr;
     std::array<void *, 8> features{};
+    void *face_feature = nullptr;
     EngineConfig config;
     EngineStatus status;
     Record record = Record::None;
@@ -240,9 +242,16 @@ bool Engine::Open(ID3D12Device *device, const EngineConfig &config, std::string 
                 s.parameters[i] = std::make_unique<ngx::Parameters>(*s.parameters[0]);
             s.configure_parameters(i);
         }
-        if (config.passes > 1) {
+        if (config.keep_faces) {
+            s.face_parameters = std::make_unique<ngx::Parameters>(*s.parameters[0]);
+            auto twin_tuning = config.profiles[0];
+            twin_tuning.auto_mask = true;
+            twin_tuning.skin = 0.0f;
+            Impl::apply_tuning(*s.face_parameters, twin_tuning);
+        }
+        if (config.passes > 1 || config.keep_faces) {
             s.feedback = std::make_unique<Feedback>();
-            if (!s.feedback->Initialize(device, config.width, config.height, error)) {
+            if (!s.feedback->Initialize(device, config.width, config.height, error, config.keep_faces)) {
                 s.status.phase = EnginePhase::Failed;
                 ++s.status.failures;
                 return false;
@@ -284,6 +293,13 @@ bool Engine::RecordCreate(ID3D12GraphicsCommandList *commands, std::string &erro
             const auto result = s.create(s.session, commands, s.parameters[i].get(), &s.features[i]);
             if (result != success || !s.features[i])
                 return s.failed(error, "NR feature creation", result == success ? internal_error : result);
+            ++s.status.creates;
+        }
+        if (s.config.keep_faces && s.face_parameters) {
+            const auto result = s.create(s.session, commands, s.face_parameters.get(), &s.face_feature);
+            if (result != success || !s.face_feature)
+                return s.failed(error, "NR Keep Faces twin feature creation",
+                                result == success ? internal_error : result);
             ++s.status.creates;
         }
         s.status.phase = EnginePhase::CreationRecorded;
@@ -371,6 +387,8 @@ bool Engine::RecordEvaluate(ID3D12GraphicsCommandList *commands, const Evaluatio
             p.Set("DLSSNR.Depth", frame.depth);
             p.Set("DLSSNR.MVec", frame.motion);
             p.Set("DLSSNR.Output", frame.output);
+            if (i == 0 && s.config.keep_faces)
+                p.Set("DLSSNR.UseAutoMask", 0u);
             p.Set("DLSSNR.DepthInverted", frame.depth_inverted ? 1u : 0u);
             p.Set("DLSSNR.Reset", frame.reset || s.first_evaluation ? 1u : 0u);
             p.Set("DLSSNR.MVecScaleX", frame.motion_scale_x);
@@ -394,6 +412,38 @@ bool Engine::RecordEvaluate(ID3D12GraphicsCommandList *commands, const Evaluatio
                 if (s.feedback)
                     s.feedback->Finish(commands);
                 return s.failed(error, "NR evaluation", result);
+            }
+            if (s.config.keep_faces && s.feedback) {
+                if (i == 0 && s.face_feature && s.face_parameters && s.feedback->FaceTwin()) {
+                    s.feedback->PrepareFaceTwin(commands);
+                    auto &fp = *s.face_parameters;
+                    auto twin_tuning = s.config.profiles[0];
+                    twin_tuning.auto_mask = true;
+                    twin_tuning.skin = 0.0f;
+                    Impl::apply_tuning(fp, twin_tuning);
+                    fp.Set("DLSSNR.Color", frame.color);
+                    fp.Set("DLSSNR.Depth", frame.depth);
+                    fp.Set("DLSSNR.MVec", frame.motion);
+                    fp.Set("DLSSNR.Output", s.feedback->FaceTwin());
+                    fp.Set("DLSSNR.DepthInverted", frame.depth_inverted ? 1u : 0u);
+                    fp.Set("DLSSNR.Reset", frame.reset || s.first_evaluation ? 1u : 0u);
+                    fp.Set("DLSSNR.MVecScaleX", frame.motion_scale_x);
+                    fp.Set("DLSSNR.MVecScaleY", frame.motion_scale_y);
+                    fp.Set("XIVRender.RemainingPasses", 1u);
+                    fp.Set("XIVRender.BottleneckCompute", 1u);
+                    fp.Set("XIVRender.PreviousFence", static_cast<void *>(s.last_submission_fence.Get()));
+                    fp.Set("XIVRender.PreviousFenceValue",
+                           static_cast<unsigned long long>(s.last_submission_value));
+                    fp.Set("XIVRender.BottleneckInterval", 1u);
+                    const auto twin_res = s.evaluate(s.session, commands, s.face_feature, &fp);
+                    if (twin_res != success) {
+                        s.feedback->Finish(commands);
+                        return s.failed(error, "NR Keep Faces evaluation", twin_res);
+                    }
+                    s.feedback->CombineFaces(commands, s.pending_descriptors.Get(), 0, frame.output);
+                } else if (i > 0) {
+                    s.feedback->CombineFaces(commands, s.pending_descriptors.Get(), i, frame.output);
+                }
             }
         }
         if (s.feedback)
@@ -462,6 +512,12 @@ bool Engine::TryClose(std::string &error) {
                 return s.failed(error, "NR feature release", result);
             feature = nullptr;
         }
+        if (s.face_feature) {
+            const auto result = s.release(s.session, s.face_feature);
+            if (result != success)
+                return s.failed(error, "NR Keep Faces feature release", result);
+            s.face_feature = nullptr;
+        }
         if (s.session) {
             const auto result = s.close(s.session);
             if (result != success)
@@ -476,6 +532,7 @@ bool Engine::TryClose(std::string &error) {
     s.last_submission_fence.Reset();
     s.last_submission_value = 0;
     s.parameters = {};
+    s.face_parameters.reset();
     s.feedback.reset();
     s.pending_descriptors.Reset();
     s.device.Reset();

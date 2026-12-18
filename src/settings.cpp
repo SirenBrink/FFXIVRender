@@ -172,6 +172,7 @@ const std::vector<Field> &fields() {
             FIELD("neural_rendering", "edit_cadence", nr.edit_cadence),
             FIELD("neural_rendering", "post_sr_temporal_filter", nr.post_sr_temporal_filter),
             FIELD("neural_rendering", "hdr_input", nr.hdr_input),
+            FIELD("neural_rendering", "keep_faces", nr.keep_faces),
             FIELD("hdr", "enabled", hdr.enabled),
             FIELD("hdr", "output", hdr.output),
             FIELD("hdr", "peak_nits", hdr.peak_nits),

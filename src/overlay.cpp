@@ -1608,7 +1608,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         ImGui::PopFont();
         ImGui::SameLine();
         ImGui::SetCursorPosY(title_y + g.font * 0.3f);
-        ImGui::TextDisabled("v0.4.87");
+        ImGui::TextDisabled("v0.4.91");
         ImGui::EndGroup();
         const float title_end = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
         const float switch_w = overlay_ui::layout_switch_width(s);
@@ -2431,8 +2431,12 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                     }
                     changed |= toggle("Post-SR temporal residual filter", &settings.nr.post_sr_temporal_filter,
                                       "Off (recommended) applies Post-SR NR directly without double-accumulating over "
-                                      "the model's own temporal history. Enable to blend Post-SR edits with Temporal "
-                                      "residual history.");
+                                      "the model's own temporal history. Enable for multi-scale temporal stabilization "
+                                      "of broad lighting and fine detail.");
+                    changed |= toggle("Keep faces (twin-pass face protection)", &settings.nr.keep_faces,
+                                      "Runs a twin Pass 1 with character masking to recover NVIDIA's face mask, "
+                                      "preserving scene lighting on faces while stripping high-frequency face noise "
+                                      "across all passes. Adds one extra Pass 1 GPU evaluation.");
                 },
                 [&] {
                     changed |= slider_f("Temporal residual history", &settings.nr.residual_history, 0, .95f, "%.2f",
@@ -2539,7 +2543,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                         changed |= nr_profile(n.profile);
                     } else {
                         auto &pass = n.later_passes[size_t(pass_tab - 1)];
-                        if (toggle("Inherit pass 1 (local tone = 0)", &pass.inherit)) {
+                        if (toggle("Inherit pass 1", &pass.inherit)) {
                             if (!pass.inherit) {
                                 pass.profile = n.profile;
                                 pass.profile.tone = 0;
@@ -3117,7 +3121,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         tooltip("Read file versions and availability without reloading libraries.");
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.87\n") +
+            std::string details = std::string("XIVRender 0.4.91\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +

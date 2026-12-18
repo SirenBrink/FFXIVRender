@@ -363,6 +363,30 @@ BeginResult Bridge::Begin(Frame *&frame, unsigned timeout_ms, std::string &error
         return p.live(error) ? BeginResult::Busy : BeginResult::Unavailable;
     return TryBegin(frame, error);
 }
+BeginResult Bridge::WaitForD3D12Idle(unsigned timeout_ms, std::string &error) {
+    error.clear();
+    if (!impl_) {
+        error = "Interop generation is not initialized";
+        return BeginResult::Unavailable;
+    }
+    auto &p = *impl_;
+    if (!p.live(error))
+        return BeginResult::Unavailable;
+    if (!p.complete.value)
+        return BeginResult::Ready;
+    const auto completed = p.complete.fence12->GetCompletedValue();
+    if (completed == std::numeric_limits<std::uint64_t>::max()) {
+        p.fail("Interop fence reports device removal", DXGI_ERROR_DEVICE_REMOVED, error);
+        return BeginResult::Unavailable;
+    }
+    if (completed >= p.complete.value)
+        return BeginResult::Ready;
+    if (!timeout_ms)
+        return BeginResult::Busy;
+    if (!p.wait(p.complete, p.complete.value, GetTickCount64() + timeout_ms, error))
+        return p.live(error) ? BeginResult::Busy : BeginResult::Unavailable;
+    return BeginResult::Ready;
+}
 bool Bridge::Submit(Frame &frame, std::string &error) {
     error.clear();
     if (!impl_) {

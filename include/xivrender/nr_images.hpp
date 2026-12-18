@@ -45,6 +45,7 @@ class Images {
                    const NeuralRenderingSettings *settings = nullptr);
     bool HasHistory() const;
     void Reset();
+    void Shutdown();
     std::uint64_t StorageBytes() const;
 
   private:

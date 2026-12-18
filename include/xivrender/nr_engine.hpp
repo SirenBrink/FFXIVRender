@@ -20,6 +20,7 @@ struct EngineConfig {
     unsigned width = 0, height = 0;
     unsigned passes = 1;
     std::array<NrPassProfile, 8> profiles{};
+    bool keep_faces = false;
 };
 
 struct Evaluation {

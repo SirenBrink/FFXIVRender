@@ -359,7 +359,7 @@ bool nr_controls(NeuralRenderingSettings &s) {
                 changed |= nr_profile(s.profile);
             else {
                 auto &pass = s.later_passes[i - 1];
-                if (ImGui::Checkbox("Inherit pass 1 (local tone = 0)", &pass.inherit)) {
+                if (ImGui::Checkbox("Inherit pass 1", &pass.inherit)) {
                     if (!pass.inherit) {
                         pass.profile = s.profile;
                         pass.profile.tone = 0;
@@ -521,7 +521,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         ImGui::TextUnformatted("XIVRender");
         ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::TextDisabled("v0.4.87");
+        ImGui::TextDisabled("v0.4.91");
 
         // Right-aligned layout switch + UI Scale, measured from the real font so nothing is cut off.
         // If they don't fit beside the title they move to their own line; if the window is too
@@ -1151,7 +1151,12 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                         "50-75%.");
                 changed |= ImGui::Checkbox("Post-SR temporal residual filter", &settings.nr.post_sr_temporal_filter);
                 tooltip("Off (recommended) applies Post-SR NR directly without double-accumulating over the model's "
-                        "own temporal history. Enable to blend Post-SR edits with Temporal residual history.");
+                        "own temporal history. Enable for multi-scale temporal stabilization of broad lighting and "
+                        "fine detail.");
+                changed |= ImGui::Checkbox("Keep faces (twin-pass face protection)", &settings.nr.keep_faces);
+                tooltip("Runs a twin Pass 1 with character masking to recover NVIDIA's face mask, preserving scene "
+                        "lighting on faces while stripping high-frequency face noise across all passes. Adds one "
+                        "extra Pass 1 GPU evaluation.");
                 changed |= nr_slider("Temporal residual history", settings.nr.residual_history, 0, .95f);
                 tooltip("Stabilizes PreSR residual edits (and Post-SR when the filter above is enabled) using motion, "
                         "depth and clean-scene history.");
@@ -1538,7 +1543,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
 
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.87\n") +
+            std::string details = std::string("XIVRender 0.4.91\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +

@@ -323,6 +323,7 @@ class Streamline final : public Backend {
     bool running = false, reflex_on = false, supports_dynamic = false, native_dynamic_rejected = false;
     unsigned reflex_limit_us = 0;
     bool ui_recomposition = false;
+    bool ui_mode_known = false, last_hud_interpolation = false, last_ui_tagged = false;
     bool pending_input_tags = false;
     bool last_present_succeeded = false;
     // Non-owning, valid for the lifetime of the output.
@@ -387,7 +388,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.4.87";
+        p.engineVersion = "XIVRender-0.4.91";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -579,6 +580,9 @@ class Streamline final : public Backend {
         have_previous = false;
         frame_tokens.clear();
         ui_recomposition = false;
+        ui_mode_known = false;
+        last_hud_interpolation = false;
+        last_ui_tagged = false;
         dynamic_resolution_width = dynamic_resolution_height = 0;
         D3D12_COMMAND_QUEUE_DESC q{};
         q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -640,13 +644,15 @@ class Streamline final : public Backend {
         o.depthBufferFormat = DXGI_FORMAT_R32_FLOAT;
         o.mvecBufferFormat = DXGI_FORMAT_R16G16_FLOAT;
         o.hudLessBufferFormat = unsigned(format);
-        if (p.ui_coverage && !ui_recomposition) {
+        const bool tag_ui = !p.hud_interpolation && p.ui_coverage != nullptr;
+        if (tag_ui && !ui_recomposition) {
             ui_recomposition = true;
             diagnostics::event("dlssg.ui_recomposition", p.frame, p.width, p.height);
         }
         // Allocate the optional path once per output. A missing mask clears
         // its tag below, without repeatedly allocating/freeing this path.
         o.enableUserInterfaceRecomposition = ui_recomposition ? sl::eTrue : sl::eFalse;
+        o.uiBufferFormat = ui_recomposition ? DXGI_FORMAT_R8_UNORM : 0u;
         if (enabled) {
             if (p.variable_resolution) {
                 if (!p.render_width || !p.render_height) {
@@ -768,7 +774,12 @@ class Streamline final : public Backend {
         c.depthInverted = p.camera.inverted ? sl::eTrue : sl::eFalse;
         c.cameraMotionIncluded = sl::eTrue;
         c.motionVectors3D = sl::eFalse;
-        c.reset = (p.reset || !have_previous) ? sl::eTrue : sl::eFalse;
+        const bool ui_mode_changed = ui_mode_known &&
+                                     (last_hud_interpolation != p.hud_interpolation || last_ui_tagged != tag_ui);
+        ui_mode_known = true;
+        last_hud_interpolation = p.hud_interpolation;
+        last_ui_tagged = tag_ui;
+        c.reset = (p.reset || !have_previous || ui_mode_changed) ? sl::eTrue : sl::eFalse;
         c.orthographicProjection = sl::eFalse;
         c.motionVectorsDilated = sl::eFalse;
         c.motionVectorsJittered = sl::eFalse;
@@ -1174,6 +1185,7 @@ class Xe final : public Backend {
         xefg_set_output_limit(active ? p.max_output_fps : 0, (active && !factor_changed) ? source_ms : 0,
                               configured_factor);
         const bool want_ui_comp = !p.hud_interpolation;
+        bool ui_mode_changed = false;
         if (ui_comp && ui_comp_enabled != want_ui_comp) {
             const auto ui_state = want_ui_comp ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED
                                                : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED;
@@ -1181,6 +1193,7 @@ class Xe final : public Backend {
             diagnostics::event("xefg.hud_composition.changed", p.frame, want_ui_comp ? 1 : 0, int(ui_res));
             if (ui_res == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
                 ui_comp_enabled = want_ui_comp;
+                ui_mode_changed = true;
                 xefg_request_pacing_recovery();
             }
         }
@@ -1232,7 +1245,7 @@ class Xe final : public Backend {
         c.jitterOffsetX = p.jitter_x;
         c.jitterOffsetY = p.jitter_y;
         c.motionVectorScaleX = c.motionVectorScaleY = 1;
-        c.resetHistory = (p.reset || size_changed) ? 1u : 0u;
+        c.resetHistory = (p.reset || size_changed || ui_mode_changed) ? 1u : 0u;
         // Intel documents zero when a reliable frame duration is unavailable.
         // Our CPU interval minus scheduler waits is not frame time: gameplay
         // showed it oscillating between 9 and 49 ms while XeLL learned from it.
@@ -1364,6 +1377,7 @@ class Fsr final : public Backend {
     PresentationCount presented;
     unsigned last_count = 1;
     bool configuration_active = false;
+    bool ui_mode_known = false, last_hud_interpolation = false;
     ffxConfigureDescFrameGeneration last_configuration{};
     // Context creation descriptor chains remain alive until destruction, per SDK.
     ffxCreateBackendDX12Desc device_desc{};
@@ -1621,7 +1635,10 @@ class Fsr final : public Backend {
         d.jitterOffset = {p.jitter_x, p.jitter_y};
         d.motionVectorScale = {1, 1};
         d.frameTimeDelta = std::isfinite(p.milliseconds) ? std::clamp(p.milliseconds, 0.1f, 250.0f) : 16.67f;
-        d.reset = p.reset;
+        const bool ui_mode_changed = ui_mode_known && last_hud_interpolation != p.hud_interpolation;
+        ui_mode_known = true;
+        last_hud_interpolation = p.hud_interpolation;
+        d.reset = p.reset || ui_mode_changed;
         d.cameraNear = p.camera.near_plane;
         d.cameraFar = p.camera.infinite ? 0.f : p.camera.far_plane;
         d.cameraFovAngleVertical = p.camera.fov;

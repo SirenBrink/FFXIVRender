@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <sstream>
 
 namespace xivrender::nr {
@@ -79,11 +80,13 @@ Texture2D<float> DepthGuide:register(t3);
 Texture2D<float2> MotionGuide:register(t4);
 Texture2D<float4> History:register(t5);
 Texture2D<float> HistoryLuma:register(t6);
+Texture2D<float2> SceneStateIn:register(t7);
 RWTexture2D<float4> NextHistory:register(u1);
 RWTexture2D<float> NextLuma:register(u2);
 RWTexture2D<float4> PreparedColor:register(u0);
 RWTexture2D<float> PreparedDepth:register(u1);
 RWTexture2D<float2> PreparedMotion:register(u2);
+RWTexture2D<float2> SceneStateOut:register(u0);
 // Symmetric rational peripheral compression with a continuous derivative at
 // the central region. Extend outside the image for motion-vector endpoints.
 float pack_axis(float uv) {
@@ -102,26 +105,99 @@ float unpack_axis(float uv) {
 }
 float2 pack_uv(float2 uv) { return float2(pack_axis(uv.x),pack_axis(uv.y)); }
 float2 unpack_uv(float2 uv) { return float2(unpack_axis(uv.x),unpack_axis(uv.y)); }
+int mirror_coord(int p,int size) {
+ if(size<=1) return 0;
+ int period=size*2;
+ int m=((p%period)+period)%period;
+ return m<size?m:period-1-m;
+}
 float3 hdr_linear(float3 v){v=saturate(v);return float3(v.r<=.04045?v.r/12.92:pow((v.r+.055)/1.055,2.4),v.g<=.04045?v.g/12.92:pow((v.g+.055)/1.055,2.4),v.b<=.04045?v.b/12.92:pow((v.b+.055)/1.055,2.4));}
 float3 hdr_encode(float3 v){v=max(v,0);return float3(v.r<=.0031308?v.r*12.92:1.055*pow(v.r,1/2.4)-.055,v.g<=.0031308?v.g*12.92:1.055*pow(v.g,1/2.4)-.055,v.b<=.0031308?v.b*12.92:1.055*pow(v.b,1/2.4)-.055);}
-float3 hdr_pack(float3 v){v=max(v,0);float peak=max(v.r,max(v.g,v.b));if(peak>.75){float e=peak-.75;v*=(.75+.25*e/(.25+e))/peak;}return saturate(hdr_encode(v));}
+// Hue-preserving luminance Neutwo y/sqrt(y^2+1) + luminance gamut clip (RenoDX/GITC-Uplift, MIT).
+float3 gamut_clip(float3 rgb){float y=dot(rgb,float3(.212639,.715168,.072192));if(y<=0)return 0;if(y>=1)return 1;float k=1;if(rgb.r>1)k=min(k,(1-y)/(rgb.r-y));else if(rgb.r<0)k=min(k,y/(y-rgb.r));if(rgb.g>1)k=min(k,(1-y)/(rgb.g-y));else if(rgb.g<0)k=min(k,y/(y-rgb.g));if(rgb.b>1)k=min(k,(1-y)/(rgb.b-y));else if(rgb.b<0)k=min(k,y/(y-rgb.b));return saturate(y+(rgb-y)*k);}
+float3 hdr_pack(float3 v){v=max(v,0);float y=dot(v,float3(.212639,.715168,.072192));if(y>.75){float e=y-.75;v*=(.75+.25*e/(.25+e))/y;}return saturate(hdr_encode(gamut_clip(v)));}
 float3 hdr_expand(float3 v){v=hdr_linear(v);float peak=max(v.r,max(v.g,v.b));if(peak>.75){float e=peak-.75;v*=min(.75+.25*e/max(1-peak,1e-6),60000)/peak;}return v;}
+// Bjorn Ottosson OkLab (MIT) with signed cube root for chroma-preserving NR rebuild.
+float cbrt_s(float x){return sign(x)*pow(abs(x),1.0/3.0);}
+float3 linear_to_oklab(float3 c){
+ float l=cbrt_s(.4122214708*c.r+.5363325363*c.g+.0514459929*c.b);
+ float m=cbrt_s(.2119034982*c.r+.6806995451*c.g+.1073969566*c.b);
+ float s=cbrt_s(.0883024619*c.r+.2817188376*c.g+.6299787005*c.b);
+ return float3(.2104542553*l+.7936177850*m-.0040720468*s,
+               1.9779984951*l-2.4285922050*m+.4505937099*s,
+               .0259040371*l+.7827717662*m-.8086757660*s);
+}
+float3 oklab_to_linear(float3 lab){
+ float l=lab.x+.3963377774*lab.y+.2158037573*lab.z;
+ float m=lab.x-.1055613458*lab.y-.0638541728*lab.z;
+ float s=lab.x-.0894841775*lab.y-1.2914855480*lab.z;
+ l=l*l*l; m=m*m*m; s=s*s*s;
+ return float3(4.0767416621*l-3.3077115913*m+.2309699292*s,
+               -1.2684380046*l+2.6097574011*m-.3413193965*s,
+               -.0041960863*l-.7034186147*m+1.7076147010*s);
+}
 float4 sample_clean(float2 uv) {
  float2 p=uv*OutputSize-.5;
  int2 a=int2(floor(p)), b=a+1;
  float2 f=frac(p);
- a=clamp(a,0,int2(OutputSize)-1); b=clamp(b,0,int2(OutputSize)-1);
- float4 c00=Clean.Load(int3(OutputOrigin+uint2(a),0));
- float4 c10=Clean.Load(int3(OutputOrigin+uint2(b.x,a.y),0));
- float4 c01=Clean.Load(int3(OutputOrigin+uint2(a.x,b.y),0));
- float4 c11=Clean.Load(int3(OutputOrigin+uint2(b),0));
+ int2 sz=int2(OutputSize);
+ int2 am=int2(mirror_coord(a.x,sz.x),mirror_coord(a.y,sz.y));
+ int2 bm=int2(mirror_coord(b.x,sz.x),mirror_coord(b.y,sz.y));
+ float4 c00=Clean.Load(int3(OutputOrigin+uint2(am),0));
+ float4 c10=Clean.Load(int3(OutputOrigin+uint2(bm.x,am.y),0));
+ float4 c01=Clean.Load(int3(OutputOrigin+uint2(am.x,bm.y),0));
+ float4 c11=Clean.Load(int3(OutputOrigin+uint2(bm),0));
  return lerp(lerp(c00,c10,f.x),lerp(c01,c11,f.x),f.y);
+}
+// Area-average downscale when ModelSize < OutputSize to prevent hair/edge aliasing
+// (in linear light for HDR inputs and display space for SDR inputs).
+float3 sample_clean_area(uint2 id) {
+ float2 ratio=float2(OutputSize)/float2(ModelSize);
+ float2 lo=float2(id)*ratio, hi=lo+ratio;
+ int2 first=int2(floor(lo)), last=min(int2(ceil(hi))-1,int2(OutputSize)-1);
+ float3 sum=0; float total=0;
+ [loop] for(int y=first.y; y<=min(last.y,first.y+5); ++y) {
+  float cy=min(hi.y,float(y+1))-max(lo.y,float(y));
+  [loop] for(int x=first.x; x<=min(last.x,first.x+5); ++x) {
+   float cover=cy*(min(hi.x,float(x+1))-max(lo.x,float(x)));
+   float3 s=Clean.Load(int3(OutputOrigin+uint2(x,y),0)).rgb;
+   if(all(isfinite(s))) {
+    sum+=max(s,0)*cover; total+=cover;
+   }
+  }
+ }
+ float3 avg=total>0?sum/total:0;
+ return LinearHdr?(HdrInput?hdr_pack(avg):hdr_encode(saturate(avg))):avg;
+}
+[numthreads(1,1,1)] void SceneCut(uint3 id:SV_DispatchThreadID) {
+ if(any(id.xy!=0)) return;
+ float sum=0; float count=0;
+ [unroll] for(uint y=0;y<8;++y) [unroll] for(uint x=0;x<8;++x) {
+  uint2 p=uint2((float2(x,y)+.5)/8.0*float2(OutputSize));
+  p=min(p,OutputSize-1);
+  float3 c=Clean.Load(int3(OutputOrigin+p,0)).rgb;
+  if(all(isfinite(c))) {
+   float3 lin=LinearHdr?max(c,0):hdr_linear(c);
+   float yVal=max(dot(lin,float3(.212639,.715168,.072192)),0);
+   sum+=log2(yVal+1e-4); count+=1;
+  }
+ }
+ float mean=count>0?sum/count:0;
+ float2 prev=SceneStateIn.Load(int3(0,0,0));
+ bool cut=(HistoryValid!=0 && abs(mean-prev.x)>1.5);
+ SceneStateOut[uint2(0,0)]=float2(mean,cut?1.0:0.0);
 }
 [numthreads(8,8,1)] void Prepare(uint3 id:SV_DispatchThreadID) {
  if(any(id.xy>=ModelSize)) return;
  float2 uv=unpack_uv((id.xy+.5)/ModelSize);
- float4 c=sample_clean(uv);
- PreparedColor[id.xy]=float4(all(isfinite(c.rgb))?(LinearHdr?(HdrInput?hdr_pack(c.rgb):hdr_encode(saturate(c.rgb))):max(c.rgb,0)):0,1);
+ float3 prepared;
+ if(Work>=1 && (ModelSize.x<OutputSize.x || ModelSize.y<OutputSize.y)) {
+  prepared=sample_clean_area(id.xy);
+ } else {
+  float4 c=sample_clean(uv);
+  prepared=all(isfinite(c.rgb))?(LinearHdr?(HdrInput?hdr_pack(c.rgb):hdr_encode(saturate(c.rgb))):max(c.rgb,0)):0;
+ }
+ PreparedColor[id.xy]=float4(prepared,1);
  float2 guide_uv=uv+JitterUV;
  uint2 d=uint2(clamp(int2(floor(guide_uv*GuideSize)),0,int2(GuideSize)-1));
  uint2 m=uint2(clamp(int2(floor(guide_uv*MotionSize)),0,int2(MotionSize)-1));
@@ -255,7 +331,9 @@ float3 resolve_residual(float2 uv, uint2 id) {
    if(!Padding2 || w>.001) {lo=min(lo,v); hi=max(hi,v);}
  }
  filtered/=weightSum;
- if(HistoryValid && HistoryWeight>0 && isfinite(z) && all(isfinite(motion)) && all(prevUV>=0) && all(prevUV<=1)) {
+ bool sceneCut=(HistoryValid!=0 && SceneStateIn.Load(int3(0,0,0)).y>.5);
+ bool histOk=(HistoryValid!=0 && !sceneCut);
+ if(histOk && HistoryWeight>0 && isfinite(z) && all(isfinite(motion)) && all(prevUV>=0) && all(prevUV<=1)) {
    float2 hp=prevUV*OutputSize-.5, fraction=frac(hp);
    int2 base=int2(floor(hp)); float3 sum=0; float weight=0;
    [unroll] for(int y=0;y<2;y++) [unroll] for(int x=0;x<2;x++) {
@@ -275,9 +353,20 @@ float3 resolve_residual(float2 uv, uint2 id) {
      float3 remembered=sum/weight;
      float3 sameSign=(lo*hi>0 && lo*remembered>0)?1:0;
      previous=lerp(previous,remembered,stationary*sameSign);
-     float minBlend=Padding2?min(HistoryWeight,.5):min(HistoryWeight,.15);
-     float blend=lerp(HistoryWeight,minBlend,saturate(length(motion*OutputSize)/6));
-     filtered=lerp(filtered,previous,blend);
+     float speed=saturate(length(motion*OutputSize)/6);
+     if(Padding2) {
+       float blend=lerp(HistoryWeight,min(HistoryWeight,.5),speed);
+       filtered=lerp(filtered,previous,blend);
+     } else {
+       // Multi-scale Post-SR stabilization: separate broad lighting (low band)
+       // from fine detail so lighting stays calm while faces/details stay crisp.
+       float3 lowCur=(center+lo+hi)/3.0;
+       float3 detailCur=filtered-lowCur;
+       float3 detailPrev=previous-lowCur;
+       float lowBlend=lerp(HistoryWeight,min(HistoryWeight,.35),speed);
+       float detailBlend=lerp(min(HistoryWeight,.65),min(HistoryWeight,.15),speed);
+       filtered=lerp(lowCur,previous,lowBlend)+lerp(detailCur,detailPrev,detailBlend)-lerp(0,detailPrev,lowBlend);
+     }
    }
  }
  // Invalid guides cannot poison later history. Alpha stores log reverse-Z
@@ -308,10 +397,16 @@ float3 resolve_residual(float2 uv, uint2 id) {
      float3 after=Padding2?edited:hdr_linear(edited);
      float yBefore=dot(before,float3(.2126,.7152,.0722));
      float yAfter=dot(after,float3(.2126,.7152,.0722));
-     float yRatio=yBefore>1e-4?clamp(yAfter/yBefore,.25,4):1;
-     float3 ratio=(before>1e-4 && clean.rgb>=0)?clamp(after/max(before,1e-4),.25,4):yRatio;
+     float yRatio=yBefore>1e-4?clamp(yAfter/yBefore,.125,8):1;
+     float3 ratio=(before>1e-4 && clean.rgb>=0)?clamp(after/max(before,1e-4),.125,8):yRatio;
      ratio=(abs(ratio-1)<.002 || abs(edited-reference)<1e-6)?1:ratio;
-     delta=clean.rgb*(ratio-1);
+     float3 mulDelta=clean.rgb*(ratio-1);
+     // Preserve full additive micro-detail (darks, eyes, stitches, skin) in the
+     // [0,1] linear range; transition smoothly to proportional ratio above 1.0
+     // or for negative wide-gamut HDR channels so highlights never clip.
+     float3 addDelta=(abs(edited-reference)<1e-6)?0:(after-before);
+     float hdrWeight=(HdrInput!=0 || any(clean.rgb<0))?1:smoothstep(.85,1.15,max(clean.r,max(clean.g,clean.b)));
+     delta=lerp(addDelta,mulDelta,hdrWeight);
    }
  }
  float luma=dot(delta,float3(.2126,.7152,.0722));
@@ -326,7 +421,30 @@ float3 resolve_residual(float2 uv, uint2 id) {
    detail*=lerp(EnvironmentDetail,SkinDetail,skin);
    colour*=lerp(EnvironmentColour,SkinColour,skin);
  }
- float3 result=clean.rgb+detail*(luma.xxx+colour*(delta-luma.xxx));
+ float3 result=clean.rgb;
+ if(detail!=0 && all(isfinite(delta)) && any(delta!=0)) {
+  if(!any(clean.rgb<0) && all(isfinite(clean.rgb))) {
+   // OkLab luminance/chroma rebuild with near-black chroma guard to eliminate
+   // shadow/hair chroma noise while preserving exact identity at detail==0.
+   float3 baseLin=LinearHdr?clean.rgb:hdr_linear(clean.rgb);
+   float3 editLin=LinearHdr?max(clean.rgb+delta,0):hdr_linear(saturate(clean.rgb+delta));
+   float3 labBase=linear_to_oklab(baseLin);
+   float3 labEdit=linear_to_oklab(editLin);
+   float nearBlack=smoothstep(.0625,.125,min(labBase.x,labEdit.x));
+   if(detail==1 && colour==1 && nearBlack>=1) {
+    result=clean.rgb+delta;
+   } else {
+    float targetL=max(labBase.x+detail*(labEdit.x-labBase.x),0);
+    float2 cBase=labBase.yz/max(labBase.x,.0625);
+    float2 cEdit=labEdit.yz/max(labEdit.x,.0625);
+    float2 targetC=cBase+(detail*colour*nearBlack)*(cEdit-cBase);
+    float3 rebuilt=max(oklab_to_linear(float3(targetL,targetC*max(targetL,.0625))),0);
+    result=LinearHdr?rebuilt:saturate(hdr_encode(rebuilt));
+   }
+  } else {
+   result=clean.rgb+detail*(luma.xxx+colour*(delta-luma.xxx));
+  }
+ }
  Composed[id.xy]=float4(all(isfinite(result))?result:clean.rgb,clean.a);
 }
 )";
@@ -337,19 +455,50 @@ struct StateGuard {
         c->SwapDeviceContextState(own, &previous);
     }
     ~StateGuard() {
-        ID3D11ShaderResourceView *no_srvs[7]{};
+        ID3D11ShaderResourceView *no_srvs[8]{};
         ID3D11UnorderedAccessView *no_uavs[3]{};
-        context->CSSetShaderResources(0, 7, no_srvs);
+        context->CSSetShaderResources(0, 8, no_srvs);
         context->CSSetUnorderedAccessViews(0, 3, no_uavs, nullptr);
         context->SwapDeviceContextState(previous.Get(), nullptr);
     }
 };
+struct CachedShaders {
+    std::mutex mutex;
+    std::array<ComPtr<ID3DBlob>, 3> blobs;
+    bool compiled = false;
+};
+CachedShaders &shader_cache() {
+    static CachedShaders cache;
+    return cache;
+}
+bool ensure_shader_blobs(std::array<ComPtr<ID3DBlob>, 3> &out, std::string &error) {
+    auto &cache = shader_cache();
+    std::lock_guard lock(cache.mutex);
+    if (!cache.compiled) {
+        constexpr std::array<const char *, 3> entries{"Prepare", "Compose", "SceneCut"};
+        std::array<ComPtr<ID3DBlob>, 3> compiled;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            ComPtr<ID3DBlob> diagnostics;
+            if (!check(D3DCompile(shader, sizeof(shader), "XIVRender NR images", nullptr, nullptr, entries[i],
+                                  "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compiled[i], &diagnostics),
+                       "NR image shader", error)) {
+                if (diagnostics)
+                    error += ": " + std::string(static_cast<const char *>(diagnostics->GetBufferPointer()));
+                return false;
+            }
+        }
+        cache.blobs = std::move(compiled);
+        cache.compiled = true;
+    }
+    out = cache.blobs;
+    return true;
+}
 } // namespace
 struct Images::Impl {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext1> context;
     ComPtr<ID3DDeviceContextState> own;
-    ComPtr<ID3D11ComputeShader> prepare, compose;
+    ComPtr<ID3D11ComputeShader> prepare, compose, scene_cut;
     ComPtr<ID3D11Buffer> constants;
     struct View {
         ComPtr<ID3D11Texture2D> texture;
@@ -365,12 +514,16 @@ struct Images::Impl {
     std::array<ComPtr<ID3D11Texture2D>,2> luma;
     std::array<ComPtr<ID3D11ShaderResourceView>,2> luma_srv;
     std::array<ComPtr<ID3D11UnorderedAccessView>,2> luma_uav;
+    std::array<ComPtr<ID3D11Texture2D>,2> scene_state;
+    std::array<ComPtr<ID3D11ShaderResourceView>,2> scene_state_srv;
+    std::array<ComPtr<ID3D11UnorderedAccessView>,2> scene_state_uav;
+    unsigned scene_state_index=0;
     unsigned history_index=0;
     bool history_valid=false;
     unsigned width = 0, height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     bool initialize(ID3D11Device *d, std::string &error) {
-        if (device.Get() == d && own && prepare && compose && constants)
+        if (device.Get() == d && own && prepare && compose && scene_cut && constants)
             return true;
         if (!d) {
             error = "Native NR image device is unavailable";
@@ -390,19 +543,13 @@ struct Images::Impl {
                                                 &selected, &own),
                    "NR context state", error))
             return false;
-        for (const auto &[entry, target] :
-             std::array<std::pair<const char *, ComPtr<ID3D11ComputeShader> *>, 2>{
-                 {{"Prepare", &prepare}, {"Compose", &compose}}}) {
-            ComPtr<ID3DBlob> code, diagnostics;
-            if (!check(D3DCompile(shader, sizeof(shader), "XIVRender NR images", nullptr, nullptr, entry,
-                                  "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &diagnostics),
-                       "NR image shader", error)) {
-                if (diagnostics)
-                    error += ": " + std::string(static_cast<const char *>(diagnostics->GetBufferPointer()));
-                return false;
-            }
-            if (!check(d->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
-                                              target->ReleaseAndGetAddressOf()),
+        std::array<ComPtr<ID3DBlob>, 3> blobs;
+        if (!ensure_shader_blobs(blobs, error))
+            return false;
+        const std::array<ComPtr<ID3D11ComputeShader> *, 3> targets{&prepare, &compose, &scene_cut};
+        for (size_t i = 0; i < targets.size(); ++i) {
+            if (!check(d->CreateComputeShader(blobs[i]->GetBufferPointer(), blobs[i]->GetBufferSize(), nullptr,
+                                              targets[i]->ReleaseAndGetAddressOf()),
                        "NR compute shader", error))
                 return false;
         }
@@ -533,6 +680,31 @@ bool Images::HasHistory() const {
     return s.history_valid && s.history[0] && s.history[1];
 }
 void Images::Reset() {
+    // Release only textures, views, and temporal history while retaining the
+    // compiled compute shaders, context state, and constant buffer for the
+    // active D3D11 device so live NR setting/pass changes never stall for
+    // synchronous D3DCompile + CreateComputeShader on the render thread.
+    auto &s = *impl_;
+    s.views = {};
+    s.composite.Reset();
+    s.composite_view.Reset();
+    s.history = {};
+    s.history_srv = {};
+    s.history_uav = {};
+    s.luma = {};
+    s.luma_srv = {};
+    s.luma_uav = {};
+    s.scene_state = {};
+    s.scene_state_srv = {};
+    s.scene_state_uav = {};
+    s.scene_state_index = 0;
+    s.history_index = 0;
+    s.history_valid = false;
+    s.width = 0;
+    s.height = 0;
+    s.format = DXGI_FORMAT_UNKNOWN;
+}
+void Images::Shutdown() {
     *impl_ = Impl{};
 }
 bool Images::Prepare(ID3D11Device *device, const SourceFrame &f, unsigned mw, unsigned mh,
@@ -652,6 +824,31 @@ bool Images::Composite(ID3D11Device *device, const SourceFrame &f, unsigned mw, 
                 s.context->ClearUnorderedAccessViewFloat(s.luma_uav[i].Get(), empty);
             }
         }
+        if (!s.scene_state[0] || !s.scene_state[1]) {
+            D3D11_TEXTURE2D_DESC sc{};
+            sc.Width = 1;
+            sc.Height = 1;
+            sc.ArraySize = sc.MipLevels = sc.SampleDesc.Count = 1;
+            sc.Format = DXGI_FORMAT_R32G32_FLOAT;
+            sc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+            for (unsigned i = 0; i < 2; ++i) {
+                if (!check(device->CreateTexture2D(&sc, nullptr, s.scene_state[i].ReleaseAndGetAddressOf()),
+                           "NR scene state", error) ||
+                    !check(device->CreateShaderResourceView(s.scene_state[i].Get(), nullptr,
+                                                            s.scene_state_srv[i].ReleaseAndGetAddressOf()),
+                           "NR scene state SRV", error) ||
+                    !check(device->CreateUnorderedAccessView(s.scene_state[i].Get(), nullptr,
+                                                             s.scene_state_uav[i].ReleaseAndGetAddressOf()),
+                           "NR scene state UAV", error)) {
+                    s.scene_state = {};
+                    s.scene_state_srv = {};
+                    s.scene_state_uav = {};
+                    return false;
+                }
+                const float zero[4]{0, 0, 0, 0};
+                s.context->ClearUnorderedAccessViewFloat(s.scene_state_uav[i].Get(), zero);
+            }
+        }
         constants.temporal = f.reproject_only ? 2u : 1u;
         constants.history_weight = std::isfinite(f.history_weight) ? std::clamp(f.history_weight, 0.f, .95f) : 0;
         constants.history_valid = s.history_valid && !f.reset_residual;
@@ -664,26 +861,44 @@ bool Images::Composite(ID3D11Device *device, const SourceFrame &f, unsigned mw, 
         s.luma = {};
         s.luma_srv = {};
         s.luma_uav = {};
+        s.scene_state = {};
+        s.scene_state_srv = {};
+        s.scene_state_uav = {};
     }
     StateGuard guard(s.context.Get(), s.own.Get());
     ID3D11Buffer *buffers[]{s.constants.Get()};
+    if (use_temporal) {
+        // 1-thread scene-cut check: detects >1.5-stop brightness jumps (teleports/cutscenes).
+        ID3D11ShaderResourceView *cut_srvs[]{s.views[0].view.Get(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                                             nullptr, s.scene_state_srv[s.scene_state_index].Get()};
+        ID3D11UnorderedAccessView *cut_uavs[]{s.scene_state_uav[1 - s.scene_state_index].Get()};
+        s.context->CSSetShader(s.scene_cut.Get(), nullptr, 0);
+        s.context->CSSetConstantBuffers(0, 1, buffers);
+        s.context->CSSetShaderResources(0, 8, cut_srvs);
+        s.context->CSSetUnorderedAccessViews(0, 1, cut_uavs, nullptr);
+        s.context->Dispatch(1, 1, 1);
+        ID3D11UnorderedAccessView *no_uav[1]{};
+        s.context->CSSetUnorderedAccessViews(0, 1, no_uav, nullptr);
+        s.scene_state_index = 1 - s.scene_state_index;
+    }
     ID3D11ShaderResourceView *inputs[]{s.views[0].view.Get(), input, output,
                                        use_temporal ? s.views[1].view.Get() : nullptr,
                                        use_temporal ? s.views[2].view.Get() : nullptr,
                                        use_temporal ? s.history_srv[s.history_index].Get() : nullptr,
-                                       use_temporal ? s.luma_srv[s.history_index].Get() : nullptr};
+                                       use_temporal ? s.luma_srv[s.history_index].Get() : nullptr,
+                                       use_temporal ? s.scene_state_srv[s.scene_state_index].Get() : nullptr};
     ID3D11UnorderedAccessView *outputs[]{s.composite_view.Get(),
                                          use_temporal ? s.history_uav[1 - s.history_index].Get() : nullptr,
                                          use_temporal ? s.luma_uav[1 - s.history_index].Get() : nullptr};
     s.context->CSSetShader(s.compose.Get(), nullptr, 0);
     s.context->CSSetConstantBuffers(0, 1, buffers);
-    s.context->CSSetShaderResources(0, 7, inputs);
+    s.context->CSSetShaderResources(0, 8, inputs);
     s.context->CSSetUnorderedAccessViews(0, 3, outputs, nullptr);
     s.context->Dispatch((f.output_width + 7) / 8, (f.output_height + 7) / 8, 1);
     ID3D11UnorderedAccessView *none[3]{};
-    ID3D11ShaderResourceView *no_inputs[7]{};
+    ID3D11ShaderResourceView *no_inputs[8]{};
     s.context->CSSetUnorderedAccessViews(0, 3, none, nullptr);
-    s.context->CSSetShaderResources(0, 7, no_inputs);
+    s.context->CSSetShaderResources(0, 8, no_inputs);
     const D3D11_BOX box{0, 0, 0, f.output_width, f.output_height, 1};
     s.context->CopySubresourceRegion(f.color, 0, f.output_x, f.output_y, 0, s.composite.Get(), 0, &box);
     if (use_temporal) {

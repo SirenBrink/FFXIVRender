@@ -64,12 +64,12 @@ struct FrameGenerationSettings {
 struct NrPassProfile {
     unsigned preset = 0, style = 0;
     float intensity = 1, structure = 1, tone = 1, skin = -1;
-    bool auto_mask = true;
+    bool auto_mask = false;
     bool operator==(const NrPassProfile &) const = default;
 };
 struct NrPassOverride {
     bool inherit = true;
-    NrPassProfile profile{0, 0, 1, 1, 0, -1, true};
+    NrPassProfile profile{0, 0, 1, 1, 1, -1, false};
     bool operator==(const NrPassOverride &) const = default;
 };
 
@@ -102,6 +102,7 @@ struct NeuralRenderingSettings {
     // Post-SR NR already has internal temporal accumulation; off avoids double-EMA blur.
     bool post_sr_temporal_filter = false;
     bool hdr_input = false;
+    bool keep_faces = false;
     bool operator==(const NeuralRenderingSettings &) const = default;
 };
 
@@ -110,10 +111,7 @@ inline NrPassProfile nr_pass_profile(const NeuralRenderingSettings &s, unsigned 
         return s.profile;
     if (pass <= s.later_passes.size() && !s.later_passes[pass - 1].inherit)
         return s.later_passes[pass - 1].profile;
-    auto p = s.profile;
-    p.tone = 0; // Avoid compounding local tone on inherited later passes.
-    p.skin = 0; // Avoid compounding face/skin micro-noise on inherited later passes.
-    return p;
+    return s.profile;
 }
 
 struct HdrSettings {

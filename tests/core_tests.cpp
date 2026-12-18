@@ -122,6 +122,7 @@ void check_settings(const std::filesystem::path &folder) {
     changed.nr.edit_cadence = 3;
     changed.nr.post_sr_temporal_filter = true;
     changed.nr.hdr_input = true;
+    changed.nr.keep_faces = true;
     changed.hdr.enabled = true;
     changed.hdr.output = HdrOutput::ScRgb16Float;
     changed.hdr.peak_nits = 1400;
@@ -215,9 +216,8 @@ void check_settings(const std::filesystem::path &folder) {
     NeuralRenderingSettings inherit;
     inherit.profile = {2, 1, .6f, .7f, 1.4f, -.2f, false};
     auto derived = nr_pass_profile(inherit, 1);
-    check(derived.style == 1 && derived.intensity == .6f && derived.tone == 0 && derived.skin == 0 &&
-              !derived.auto_mask,
-          "Later passes inherit pass 1 but must not compound local tone or skin structure");
+    check(derived == inherit.profile,
+          "Inherited later passes must preserve full pass 1 profile (including local tone and skin)");
     inherit.later_passes[0].inherit = false;
     inherit.later_passes[0].profile.tone = .4f;
     check(nr_pass_profile(inherit, 1).tone == .4f, "Explicit later-pass tone must apply");

@@ -141,15 +141,30 @@ struct Shared {
 };
 constexpr char shader[] = XIVRENDER_HDR_COMPOSITION_HLSL XIVRENDER_HDR_OUTPUT_HLSL R"(
 cbuffer Constants:register(b0){uint2 OutputSize;uint2 RenderSize;uint2 DepthOrigin;uint2 MotionOrigin;uint2 MotionSize;uint2 ColorOrigin;float2 MotionScale;float2 Jitter;float2 PrevJitter;uint MotionJittered;uint Mode;uint LinearInput;uint OutputMode;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint HasEffects;uint PreserveEffects;uint Grade;};
-Texture2D<float4> Colour:register(t0);Texture2D<float> Depth:register(t1);Texture2D<float2> Motion:register(t2);Texture2D<float4> Before:register(t3);Texture2D<float4> After:register(t4);Texture2D<float4> HudlessIn:register(t5);
-RWTexture2D<float> OutDepth:register(u0);RWTexture2D<float2> OutMotion:register(u1);RWTexture2D<float4> Hudless:register(u2);RWTexture2D<float4> Final:register(u3);RWTexture2D<float> UICoverage:register(u4);RWTexture2D<float4> UIColor:register(u5);
+Texture2D<float4> Colour:register(t0);Texture2D<float> Depth:register(t1);Texture2D<float2> Motion:register(t2);Texture2D<float4> Before:register(t3);Texture2D<float4> After:register(t4);Texture2D<float4> HudlessIn:register(t5);Texture2D<uint> RestDiffValid:register(t6);
+RWTexture2D<float> OutDepth:register(u0);RWTexture2D<float2> OutMotion:register(u1);RWTexture2D<float4> Hudless:register(u2);RWTexture2D<float4> Final:register(u3);RWTexture2D<float> UICoverage:register(u4);RWTexture2D<float4> UIColor:register(u5);RWTexture2D<uint> OutRestDiffValid:register(u6);
+groupshared uint g_rest_world;groupshared uint g_rest_diff;
 float3 decode(float3 x){if(OutputMode)return sign(x)*pow(abs(x),2.2);x=max(x,0);return float3(x.r<=.04045?x.r/12.92:pow((x.r+.055)/1.055,2.4),x.g<=.04045?x.g/12.92:pow((x.g+.055)/1.055,2.4),x.b<=.04045?x.b/12.92:pow((x.b+.055)/1.055,2.4));}
 float3 encode(float3 x){x=max(x,0);return float3(x.r<=.0031308?12.92*x.r:1.055*pow(x.r,1/2.4)-.055,x.g<=.0031308?12.92*x.g:1.055*pow(x.g,1/2.4)-.055,x.b<=.0031308?12.92*x.b:1.055*pow(x.b,1/2.4)-.055);}
-[numthreads(8,8,1)]void Main(uint3 p:SV_DispatchThreadID){
+[numthreads(8,8,1)]void Main(uint3 p:SV_DispatchThreadID,uint3 gt:SV_GroupThreadID){
+ if(Mode==15){
+   if(gt.x==0&&gt.y==0){g_rest_world=0;g_rest_diff=0;}
+   GroupMemoryBarrierWithGroupSync();
+   uint2 sp=min(uint2((float2(gt.xy)+0.5)/8.0*float2(OutputSize)),OutputSize-1);
+   float tr=HasEffects?saturate(Depth.Load(int3(sp,0))):1;
+   if(tr>=0.999){
+     InterlockedAdd(g_rest_world,1);
+     if(any(abs(Before.Load(int3(sp,0)).rgb-After.Load(int3(sp,0)).rgb)>1.5/255))InterlockedAdd(g_rest_diff,1);
+   }
+   GroupMemoryBarrierWithGroupSync();
+   if(gt.x==0&&gt.y==0)OutRestDiffValid[uint2(0,0)]=(g_rest_world>0&&g_rest_diff*2<g_rest_world)?1u:0u;
+   return;
+ }
  if(Mode==0){if(any(p.xy>=RenderSize))return;float d=Depth.Load(int3(DepthOrigin+p.xy,0));float2 uv=(p.xy+.5)/RenderSize;uint2 mp=min(uint2(uv*MotionSize),MotionSize-1);float2 mv=Motion.Load(int3(MotionOrigin+mp,0))*MotionScale*RenderSize/OutputSize;if(MotionJittered)mv-=PrevJitter-Jitter;OutDepth[p.xy]=isfinite(d)?d:0;OutMotion[p.xy]=all(isfinite(mv))?mv:0;return;}
  if(any(p.xy>=OutputSize))return;if(Mode==13){Hudless[p.xy]=Colour.Load(int3(p.xy,0));return;}if(Mode==14){
    float transmittance=HasEffects?saturate(Depth.Load(int3(p.xy,0))):1;
-   bool rest_ui=PreserveEffects && any(abs(Before.Load(int3(p.xy,0)).rgb-After.Load(int3(p.xy,0)).rgb)>1.5/255);
+   bool rest_ok=PreserveEffects && RestDiffValid.Load(int3(0,0,0))!=0;
+   bool rest_ui=rest_ok && any(abs(Before.Load(int3(p.xy,0)).rgb-After.Load(int3(p.xy,0)).rgb)>1.5/255);
    if(transmittance>=0.999&&!rest_ui){UIColor[p.xy]=float4(0,0,0,0);return;}
    float4 fin=Colour.Load(int3(p.xy,0));
    float alpha=rest_ui?(transmittance<0.999?saturate(1-transmittance):1):saturate(1-transmittance);
@@ -160,7 +175,8 @@ float3 encode(float3 x){x=max(x,0);return float3(x.r<=.0031308?12.92*x.r:1.055*p
    return;
  }if(Mode>=3){
    float transmittance=(Mode==7||Mode==8||Mode==11||Mode==12)?1:saturate(Depth.Load(int3(p.xy,0)));
-   bool rest_ui=(Mode==6||Mode==8||Mode>=9) && any(abs(Before.Load(int3(p.xy,0)).rgb-After.Load(int3(p.xy,0)).rgb)>1.5/255);
+   bool rest_ok=(Mode==6||Mode==8||Mode>=9) && RestDiffValid.Load(int3(0,0,0))!=0;
+   bool rest_ui=rest_ok && any(abs(Before.Load(int3(p.xy,0)).rgb-After.Load(int3(p.xy,0)).rgb)>1.5/255);
    if(rest_ui)transmittance=0;
    if(Mode==3||Mode==4||Mode>=9)UICoverage[p.xy]=(Mode==4||Mode==10||Mode==12)?1-transmittance:transmittance;
    if(rest_ui)return;
@@ -227,8 +243,13 @@ struct Presenter::Impl final : Global::Sink {
     unsigned pending_input = 0;
     ComPtr<ID3D11Texture2D> scene, before;
     ComPtr<ID3D11Texture2D> rest_scene, rest_before;
+    struct RestDiffFlag {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        ComPtr<ID3D11UnorderedAccessView> uav;
+    } rest_diff;
     std::uint64_t rest_frame = 0;
-    bool have_rest = false;
+    bool have_rest = false, have_rest_before = false;
     unsigned colour_route = 0, logged_colour_route = ~0u;
     struct Slot {
         ComPtr<ID3D12CommandAllocator> allocator;
@@ -427,7 +448,7 @@ struct Presenter::Impl final : Global::Sink {
         // old presentation resource alive while its SDK shuts down.
         slots = {};
         final = {}; inputs = {}; scene.Reset(); before.Reset();
-        rest_scene.Reset(); rest_before.Reset(); have_rest = false;
+        rest_scene.Reset(); rest_before.Reset(); rest_diff = {}; have_rest = false; have_rest_before = false;
         state.Reset(); compute.Reset(); constants.Reset();
         swapchain.Reset();
         if (!backend->close(error)) {
@@ -439,6 +460,25 @@ struct Presenter::Impl final : Global::Sink {
         device12.Reset();
         return true;
     }
+    bool ensure_rest_diff(std::string &error) {
+        if (rest_diff.tex && rest_diff.srv && rest_diff.uav)
+            return true;
+        rest_diff = {};
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = 1;
+        d.Height = 1;
+        d.MipLevels = 1;
+        d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_R32_UINT;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_DEFAULT;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        return ok(device11->CreateTexture2D(&d, nullptr, &rest_diff.tex), "FG rest diff flag", error) &&
+               ok(device11->CreateShaderResourceView(rest_diff.tex.Get(), nullptr, &rest_diff.srv),
+                  "FG rest diff SRV", error) &&
+               ok(device11->CreateUnorderedAccessView(rest_diff.tex.Get(), nullptr, &rest_diff.uav),
+                  "FG rest diff UAV", error);
+    }
     bool allocate(unsigned w, unsigned h, std::string &error) {
         if (!drain(1000, error))
             return false;
@@ -448,7 +488,7 @@ struct Presenter::Impl final : Global::Sink {
         pending_input = 0;
         scene.Reset();
         before.Reset();
-        rest_scene.Reset(); rest_before.Reset(); have_rest = false;
+        rest_scene.Reset(); rest_before.Reset(); rest_diff = {}; have_rest = false; have_rest_before = false;
         have_before = false;
         valid = false;
         reset = true;
@@ -456,7 +496,8 @@ struct Presenter::Impl final : Global::Sink {
         cohort.invalidate();
         width = w;
         height = h;
-        return shared(final, w, h, format, error) &&
+        return ensure_rest_diff(error) &&
+               shared(final, w, h, format, error) &&
                (provider == FrameGeneration::Off || (shared(inputs[0].hudless, w, h, format, error) &&
                                                      shared(inputs[1].hudless, w, h, format, error))) &&
                (provider != FrameGeneration::XeFG || (shared(inputs[0].ui_color, w, h, format, error) &&
@@ -510,27 +551,30 @@ struct Presenter::Impl final : Global::Sink {
         state_context->SwapDeviceContextState(state.Get(), &prior);
         context11->UpdateSubresource(constants.Get(), 0, nullptr, &values, 0, 0);
         ID3D11Buffer *cb = constants.Get();
-        ID3D11ShaderResourceView *srvs[]{color, d, m, b, a, h};
+        const bool diff_check_pass = mode == 15;
+        ID3D11ShaderResourceView *srvs[]{color, d, m, b, a, h, diff_check_pass ? nullptr : rest_diff.srv.Get()};
         auto &input = inputs[pending_input];
         const bool ui_color_pass = mode == 14;
         ID3D11UnorderedAccessView *uavs[]{
-            (retirement_unknown || ui_color_pass) ? nullptr : input.depth.uav.Get(),
-            (retirement_unknown || ui_color_pass) ? nullptr : input.motion.uav.Get(),
-            (retirement_unknown || ui_color_pass) ? nullptr : input.hudless.uav.Get(),
-            mode >= 3 ? nullptr : final.uav.Get(),
-            mode == 3 || mode == 4 || (mode >= 9 && mode <= 12) ? input.ui_coverage.uav.Get() : nullptr,
-            (!retirement_unknown && ui_color_pass) ? input.ui_color.uav.Get() : nullptr};
+            (retirement_unknown || ui_color_pass || diff_check_pass) ? nullptr : input.depth.uav.Get(),
+            (retirement_unknown || ui_color_pass || diff_check_pass) ? nullptr : input.motion.uav.Get(),
+            (retirement_unknown || ui_color_pass || diff_check_pass) ? nullptr : input.hudless.uav.Get(),
+            (mode >= 3 || diff_check_pass) ? nullptr : final.uav.Get(),
+            (!diff_check_pass && (mode == 3 || mode == 4 || (mode >= 9 && mode <= 12))) ? input.ui_coverage.uav.Get() : nullptr,
+            (!retirement_unknown && ui_color_pass) ? input.ui_color.uav.Get() : nullptr,
+            diff_check_pass ? rest_diff.uav.Get() : nullptr};
         context11->CSSetShader(compute.Get(), nullptr, 0);
         context11->CSSetConstantBuffers(0, 1, &cb);
-        context11->CSSetShaderResources(0, 6, srvs);
-        context11->CSSetUnorderedAccessViews(0, 6, uavs, nullptr);
-        context11->Dispatch(((mode ? width : values.render[0]) + 7) / 8,
-                            ((mode ? height : values.render[1]) + 7) / 8, 1);
+        context11->CSSetShaderResources(0, 7, srvs);
+        context11->CSSetUnorderedAccessViews(0, 7, uavs, nullptr);
+        context11->Dispatch(diff_check_pass ? 1u : ((mode ? width : values.render[0]) + 7) / 8,
+                            diff_check_pass ? 1u : ((mode ? height : values.render[1]) + 7) / 8, 1);
         context11->ClearState();
         state_context->SwapDeviceContextState(prior.Get(), nullptr);
     }
     void capture_frame(const nr::FrameInput &f) override {
         have_rest = false;
+        have_rest_before = false;
         rest_frame = f.frame_id;
         rest::begin(rest_frame);
         std::string error;
@@ -742,14 +786,15 @@ struct Presenter::Impl final : Global::Sink {
             report(error);
     }
     void rest_capture(ID3D11Texture2D *t, std::uint64_t frame) override {
-        if (!valid || !t || !frame || frame != rest_frame || have_rest || !have_before) return;
+        if (!valid || !t || !frame || frame != rest_frame || have_rest) return;
         D3D11_TEXTURE2D_DESC desc{}; t->GetDesc(&desc);
         ComPtr<ID3D11Device> owner; t->GetDevice(&owner);
         owner = d3d11_identity::native_device(owner.Get());
         if (owner.Get() != device11.Get() || desc.Width != width || desc.Height != height ||
             desc.SampleDesc.Count != 1 || desc.ArraySize != 1) return;
         std::string error;
-        have_rest = private_copy(t, rest_scene, width, height, 0, 0, error) &&
+        have_rest = private_copy(t, rest_scene, width, height, 0, 0, error);
+        have_rest_before = have_rest && have_before && before &&
             private_copy(before.Get(), rest_before, width, height, 0, 0, error);
         if (have_rest) update([](Status &s) { ++s.rest_captures; });
         else if (!error.empty()) report(error);
@@ -800,7 +845,7 @@ struct Presenter::Impl final : Global::Sink {
                 // including its native SDR reference, on REST's clean scene.
                 if (!hdr::present(context11.Get(), rest_scene.Get(), inputs[pending_input].hudless.rtv.Get(),
                                   width, height, format == DXGI_FORMAT_R10G10B10A2_UNORM,
-                                  rest_before.Get(), true)) {
+                                  have_rest_before ? rest_before.Get() : nullptr, true)) {
                     error = "FG HUDless HDR composition failed";
                     return false;
                 }
@@ -808,7 +853,7 @@ struct Presenter::Impl final : Global::Sink {
             } else {
                 if (isolated && !settings.hdr.enabled) colour_route = 1;
                 auto c = view(isolated && !settings.hdr.enabled ? rest_scene.Get() : scene.Get());
-                auto b = view(isolated ? rest_before.Get() : before.Get());
+                auto b = view(isolated ? (have_rest_before ? rest_before.Get() : nullptr) : before.Get());
                 auto effect_after = isolated ? view(rest_scene.Get()) : a;
                 const auto &h = settings.hdr;
                 values.output_mode = !h.enabled ? 0u : format == DXGI_FORMAT_R10G10B10A2_UNORM ? 1u : 2u;
@@ -819,7 +864,7 @@ struct Presenter::Impl final : Global::Sink {
                 values.saturation = h.saturation;
                 values.vibrance = h.vibrance;
                 values.black = h.black_nits;
-                values.has_effects = have_before && b && !(isolated && !h.enabled) ? 1u : 0u;
+                values.has_effects = (isolated ? have_rest_before : have_before) && b && !(isolated && !h.enabled) ? 1u : 0u;
                 values.preserve_effects = h.preserve_reshade_highlights ? 1u : 0u;
                 const auto native_linear = values.linear_input;
                 if (isolated && !h.enabled) values.linear_input = 0;
@@ -914,10 +959,16 @@ struct Presenter::Impl final : Global::Sink {
             values.has_effects = 0;
             dispatch(1, c.Get(), nullptr, nullptr);
         }
+        packet.hud_interpolation =
+            provider == FrameGeneration::DlssG ? cfg.dlssg_hud_interpolation
+          : provider == FrameGeneration::XeFG  ? cfg.xefg_hud_interpolation
+          : provider == FrameGeneration::FsrFG ? cfg.fsr_hud_interpolation
+                                               : false;
         packet.ui_coverage = nullptr;
         packet.ui_color = nullptr;
         ComPtr<ID3D11ShaderResourceView> xefg_rest, xefg_mask;
-        if (colour_ready && valid && !retirement_unknown &&
+        const bool run_ui_isolation = !packet.hud_interpolation || provider == FrameGeneration::XeFG;
+        if (run_ui_isolation && colour_ready && valid && !retirement_unknown &&
             (provider == FrameGeneration::FsrFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
             // Even with REST, late scene effects or reconstruction rounding
             // can differ from the finished frame. Enabler's colour-difference
@@ -925,7 +976,15 @@ struct Presenter::Impl final : Global::Sink {
             // Exact native UI coverage proves which pixels are pure world:
             // match those only, retaining clean reconstruction under any UI.
             auto rest = xe_final_sdr ? view(rest_scene.Get()) : nullptr;
-            if (auto mask = hdr::ui::Mask(device11.Get(), width, height)) {
+            auto mask = hdr::ui::Mask(device11.Get(), width, height);
+            if (rest && rest_diff.uav) {
+                // Verify on the GPU that REST/Lightwarden pre-UI and final SDR
+                // agree on pure-world samples. A global post-UI shader/grading shift
+                // would otherwise mark the entire viewport as UI and freeze FG.
+                values.has_effects = mask ? 1u : 0u;
+                dispatch(15, nullptr, mask.Get(), nullptr, rest.Get(), xe_final_sdr.Get());
+            }
+            if (mask) {
                 if (provider == FrameGeneration::XeFG) {
                     // Match pure world pixels exactly, preserving the REST/Lightwarden
                     // scene underneath UI. Nameplates or third-party UI may bypass the
@@ -1034,11 +1093,6 @@ struct Presenter::Impl final : Global::Sink {
         // run fixed integer eOn.
         packet.dynamic = fg::use_native_dynamic_fg(cfg.dynamic, backend->native_dynamic_supported(),
                                                    dyn_min, dyn_max, backend_max);
-        packet.hud_interpolation =
-            provider == FrameGeneration::DlssG ? cfg.dlssg_hud_interpolation
-          : provider == FrameGeneration::XeFG  ? cfg.xefg_hud_interpolation
-          : provider == FrameGeneration::FsrFG ? cfg.fsr_hud_interpolation
-                                               : false;
         packet.max_output_fps = cfg.max_output_fps;
         const unsigned base_target =
             cfg.max_output_fps > 0 ? std::min(cfg.target_fps, unsigned(cfg.max_output_fps)) : cfg.target_fps;
@@ -1127,6 +1181,9 @@ struct Presenter::Impl final : Global::Sink {
         cohort.presented(presenting.frame, enabled);
         valid = false;
         have_before = false;
+        have_rest = false;
+        have_rest_before = false;
+        rest::begin(0);
         colour_ready = false;
         if (!enabled)
             reset = true;
