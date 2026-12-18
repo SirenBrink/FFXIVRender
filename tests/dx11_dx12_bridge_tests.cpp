@@ -327,6 +327,28 @@ bool run(D3D_DRIVER_TYPE driver, const char *name, bool permit_skip) {
         require(bridge.EndFrame(*frame, error), error);
         require(bridge.Drain(5000, error), error);
     }
+    // WaitForD3D12Idle must report Busy while queue12 has unfinished work and
+    // Ready once that work completes, even when spare command slots exist.
+    {
+        QueueGate gate(bridge);
+        require(bridge.TryBegin(frame, error) == BeginResult::Ready, error);
+        require(bridge.Submit(*frame, error), error);
+        require(bridge.EndFrame(*frame, error), error);
+        require(bridge.WaitForD3D12Idle(0, error) == BeginResult::Busy,
+                "WaitForD3D12Idle(0) did not detect in-flight D3D12 work");
+        require(bridge.WaitForD3D12Idle(10, error) == BeginResult::Busy,
+                "WaitForD3D12Idle(10) did not time out while queue12 was gated");
+        std::atomic<HRESULT> released{E_PENDING};
+        std::jthread release_gate([fence = gate.fence, &released] {
+            Sleep(20);
+            released.store(fence->Signal(1), std::memory_order_release);
+        });
+        const auto idle = bridge.WaitForD3D12Idle(1000, error);
+        release_gate.join();
+        check(released.load(std::memory_order_acquire), "Release D3D12 idle gate");
+        require(idle == BeginResult::Ready, "WaitForD3D12Idle did not recover after queue12 drained: " + error);
+        require(bridge.Drain(5000, error), error);
+    }
     require(bridge.Shutdown(5000, error), error);
     context->ClearState();
     std::cout << "PASS: " << name
