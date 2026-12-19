@@ -947,9 +947,19 @@ struct Presenter::Impl final : Global::Sink {
             });
             packet.reset=true; reset=true;
         }
-        if (!wait(slot.done, 1000, error)) {
+        const bool do_not_wait = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+        const unsigned slot_wait_ms = do_not_wait ? 0u : 10000u;
+        if (!wait(slot.done, slot_wait_ms, error)) {
+            const auto completed = consumer ? consumer->GetCompletedValue() : 0;
             report(error);
-            return DXGI_ERROR_WAS_STILL_DRAWING;
+            if (completed == std::numeric_limits<std::uint64_t>::max())
+                return DXGI_ERROR_DEVICE_REMOVED;
+            if (do_not_wait)
+                return DXGI_ERROR_WAS_STILL_DRAWING;
+            // Blocking Present must never return DXGI_ERROR_WAS_STILL_DRAWING:
+            // FFXIV treats any FAILED(hr) from Present as a fatal DirectX error
+            // even when the GPU is only transiently stalled (e.g. startup warmup).
+            return S_OK;
         }
         if (valid && !colour_ready) {
             // Standalone GPU callers may have filled target() directly. The
