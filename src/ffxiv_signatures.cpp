@@ -285,9 +285,12 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
                "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 49 8B F9 "
                "49 8B F0 4C 8B F2 48 8B 98 20 42 00 00 48 85 DB 74 41 48 8B 05 ?? ?? ?? ?? 80 78 54 02",
                "native size query", out);
+    // The renderer field displacement differs between client builds (0x710 on
+    // the 2026-10-20 global build, 0x700 on the 2026.11.05 Traditional Chinese
+    // build); it is wildcarded here and decoded below.
     const auto update = unique(image,
                                "4C 8B DC 57 48 81 EC D0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 "
-                               "60 F3 0F 10 81 10 07 00 00 0F 57 D2",
+                               "60 F3 0F 10 81 ?? ?? 00 00 0F 57 D2",
                                "renderer update", out);
     const auto dispatch = unique(image,
                                  "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 20 48 8D 59 08 48 "
@@ -302,15 +305,24 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
     // controls while withholding the menu scaling policy.
     const auto frontend =
         unique(image, "48 8D 0D ?? ?? ?? ?? 0F 28 F2 48 89 44 24 ??", "GameMain frontend state", out);
-    const auto frontend_state =
+    // TerritoryLoadState is GameMain+0x4100 on the global build and +0x4098 on
+    // the 2026.11.05 Traditional Chinese build, whose loader also orders its
+    // prologue differently; that shape is tried only when the global one is absent.
+    auto frontend_state =
         unique(image, "8B 05 ?? ?? ?? ?? 41 8B E8 83 C0 FE", "GameMain territory state reference", out);
+    if (!frontend_state)
+        frontend_state = unique(image, "8B 05 ?? ?? ?? ?? 4D 8B F9 83 C0 FE",
+                                "GameMain territory state reference (alternate loader)", out);
     if (frontend && frontend_state) {
         const auto instance = relative(image, *frontend, 3, 7);
         const auto load_state = relative(image, *frontend_state, 2, 6);
-        if (instance && image.writable(*instance, 0x4170) && load_state == *instance + 0x4100) {
+        if (instance && load_state && image.writable(*instance, 0x4170) && *load_state >= *instance + 0x4000 &&
+            *load_state + 12 <= *instance + 0x4170) {
             a.game_main = *instance;
+            a.game_main_load_state = *load_state - *instance;
             a.frontend_reference = *frontend;
             a.frontend_state_reference = *frontend_state;
+            out.evidence.push_back("GameMain territory load state decoded at +" + hex(a.game_main_load_state));
         }
     }
     const auto accessor =
@@ -360,12 +372,18 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
         root_calls(image, entries, *update, *dispatch)) {
         auto bytes = image.read(*update, 128);
         const auto device = find_pattern(bytes, "4C 8B 35 ?? ?? ?? ?? 41 0F 29 73 D8");
-        if (device.valid && device.offsets.size() == 1) {
+        // movss xmm0, [rcx+disp32] reads the float that follows the native
+        // render-size words; those words start 0x10 bytes earlier.
+        std::uint32_t field = 0;
+        const bool decoded = load(bytes, 30, field) && field >= 0x10 && field <= 0x2000;
+        if (device.valid && device.offsets.size() == 1 && decoded) {
             const auto global = relative(image, *update + std::uint32_t(device.offsets[0]), 3, 7);
             if (global && image.writable(*global)) {
                 a.renderer_update = *update;
                 a.resize_dispatch = *dispatch;
                 a.device_global = *global;
+                a.renderer_native_sizes = field - 0x10;
+                out.evidence.push_back("renderer native sizes decoded at +" + hex(a.renderer_native_sizes));
             }
         }
     }
@@ -402,8 +420,12 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
     }
     // FFXIVClientStructs Framework virtual slot 4. Resolve the vtable from
     // the constructor and validate the target against this PE's unwind table.
-    const auto framework =
-        unique(image, "48 8D 05 ?? ?? ?? ?? ?? ?? ?? 48 8B F1 49 89 6B", "Framework vtable", out);
+    // The 2026.11.05 Traditional Chinese build orders the constructor prologue
+    // differently; its shape is tried only when the global one is absent.
+    auto framework = unique(image, "48 8D 05 ?? ?? ?? ?? ?? ?? ?? 48 8B F1 49 89 6B", "Framework vtable", out);
+    if (!framework)
+        framework = unique(image, "48 8D 05 ?? ?? ?? ?? 66 C7 41 08 00 00 48 89 01 48 8B F1",
+                           "Framework vtable (alternate constructor)", out);
     if (framework) {
         const auto table = relative(image, *framework, 3, 7);
         if (table) {

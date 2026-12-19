@@ -104,11 +104,10 @@ struct FrontendState {
     std::uint32_t load = 0, next = 0, current = 0;
 };
 bool frontend(State &s, FrontendState &out) {
-    if (!s.addresses.game_main)
+    if (!s.addresses.game_main || s.addresses.game_main_load_state < 2)
         return false;
-    const auto at = s.base + s.addresses.game_main;
-    return read(at + 0x40fe, out.connected) && read(at + 0x4100, out.load) && read(at + 0x4104, out.next) &&
-           read(at + 0x4108, out.current) &&
+    const auto at = s.base + s.addresses.game_main + s.addresses.game_main_load_state;
+    return read(at - 2, out.connected) && read(at, out.load) && read(at + 4, out.next) && read(at + 8, out.current) &&
            // Native AgentLobby's ready transition sets state 4. The public
            // GameMain layout documents only zone states 1/2/3; state 4 is still
            // frontend when disconnected and both territory IDs are zero.
@@ -461,7 +460,8 @@ std::uintptr_t generate(std::uintptr_t opaque, float *x, float *y, unsigned fram
     std::array<unsigned char, 0x7c> bytes{};
     std::array<unsigned short, 3> native{};
     if (!settings(s, config, bytes) || !read(s.base + s.addresses.renderer_global, renderer) ||
-        !read(renderer + 0x700, native) || !native[2])
+        !s.addresses.renderer_native_sizes || !read(renderer + s.addresses.renderer_native_sizes, native) ||
+        !native[2])
         return s.generator(opaque, x, y, frame, phases);
     float scaling = 0, amount = 0;
     std::memcpy(&scaling, bytes.data() + 0x4c, 4);
@@ -689,8 +689,10 @@ bool addresses_equal(const Addresses &a, const Addresses &b) {
     return a.settings_global == b.settings_global && a.renderer_global == b.renderer_global &&
            a.render_manager_global == b.render_manager_global && a.device_global == b.device_global &&
            a.query_size == b.query_size && a.renderer_update == b.renderer_update &&
+           a.renderer_native_sizes == b.renderer_native_sizes &&
            a.resize_dispatch == b.resize_dispatch && a.jitter_getter == b.jitter_getter &&
            a.feature_descriptor_compare == b.feature_descriptor_compare && a.game_main == b.game_main &&
+           a.game_main_load_state == b.game_main_load_state &&
            a.frontend_reference == b.frontend_reference &&
            a.frontend_state_reference == b.frontend_state_reference &&
            a.jitter_packet_return == b.jitter_packet_return && a.halton_generator == b.halton_generator &&
