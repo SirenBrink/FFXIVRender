@@ -521,7 +521,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         ImGui::TextUnformatted("XIVRender");
         ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::TextDisabled("v0.4.91");
+        ImGui::TextDisabled("v0.4.93");
 
         // Right-aligned layout switch + UI Scale, measured from the real font so nothing is cut off.
         // If they don't fit beside the title they move to their own line; if the window is too
@@ -1543,7 +1543,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
 
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.91\n") +
+            std::string details = std::string("XIVRender 0.4.93\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +
