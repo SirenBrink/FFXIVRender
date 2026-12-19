@@ -10,6 +10,7 @@
 #include "xivrender/overlay.hpp"
 #include "xivrender/overlay_layout_switch.hpp"
 #include "xivrender/overlay_nr_status.hpp"
+#include "xivrender/overlay_status.hpp"
 #include "xivrender/overlay_display_peak.hpp"
 #include "xivrender/native_nr.hpp"
 #include "xivrender/hdr.hpp"
@@ -56,28 +57,6 @@ struct Palette {
     static constexpr ImVec4 StatusErr    {0.975f, 0.410f, 0.410f, 1.00f};
     static constexpr ImVec4 StatusIdle   {0.540f, 0.590f, 0.675f, 1.00f};
 };
-
-float auto_ui_scale(reshade::api::effect_runtime *runtime) {
-    float height = ImGui::GetIO().DisplaySize.y;
-    if (runtime) {
-        uint32_t w = 0, h = 0;
-        runtime->get_screenshot_width_and_height(&w, &h);
-        if (h >= 360)
-            height = static_cast<float>(h);
-    }
-    if (height <= 0.0f)
-        return 1.0f;
-    // 1080p -> 1.00x, 1440p -> 1.25x, 2160p (4K) -> 1.75x.
-    if (height < 1080.0f)
-        return std::clamp(0.85f + 0.15f * (height / 1080.0f), 0.85f, 1.0f);
-    return std::clamp(1.0f + (height - 1080.0f) / 1440.0f, 1.0f, 2.0f);
-}
-
-float resolve_ui_scale(const Settings &settings, reshade::api::effect_runtime *runtime) {
-    if (settings.ui_scale >= 0.75f && settings.ui_scale <= 2.0f)
-        return settings.ui_scale;
-    return auto_ui_scale(runtime);
-}
 
 struct StyleScope {
     int vars = 0;
@@ -437,37 +416,7 @@ bool nr_controls(NeuralRenderingSettings &s) {
 }
 
 bool ui_scale_selector(Settings &settings, reshade::api::effect_runtime *runtime, float scale) {
-    struct Option { float value; const char *label; };
-    static constexpr Option options[]{
-        {0.0f, "Auto"}, {0.75f, "75%"}, {0.90f, "90%"}, {1.00f, "100%"},
-        {1.15f, "115%"}, {1.25f, "125%"}, {1.50f, "150%"}, {1.75f, "175%"}, {2.00f, "200%"}
-    };
-    char preview[32]{};
-    if (settings.ui_scale <= 0.0f) {
-        std::snprintf(preview, sizeof(preview), "Auto (%.0f%%)", auto_ui_scale(runtime) * 100.0f);
-    } else {
-        std::snprintf(preview, sizeof(preview), "%.0f%%", settings.ui_scale * 100.0f);
-    }
-    bool changed = false;
-    ImGui::SetNextItemWidth(115.0f * scale);
-    if (ImGui::BeginCombo("UI Scale##xiv_scale", preview)) {
-        for (const auto &opt : options) {
-            const bool selected = (opt.value == 0.0f && settings.ui_scale <= 0.0f) ||
-                                  (opt.value > 0.0f && std::abs(settings.ui_scale - opt.value) < 0.02f);
-            char item[32]{};
-            if (opt.value == 0.0f)
-                std::snprintf(item, sizeof(item), "Auto (%.0f%%)", auto_ui_scale(runtime) * 100.0f);
-            else
-                std::snprintf(item, sizeof(item), "%s", opt.label);
-            if (ImGui::Selectable(item, selected)) {
-                settings.ui_scale = opt.value;
-                changed = true;
-            }
-            if (selected)
-                ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
+    const bool changed = overlay_ui::ui_scale_combo(settings, runtime, "UI Scale##xiv_scale", 115.0f * scale);
     tooltip("Scales XIVRender's text and controls for 1080p, 1440p, or 4K displays. Auto adapts to output height.");
     return changed;
 }
@@ -475,7 +424,8 @@ bool ui_scale_selector(Settings &settings, reshade::api::effect_runtime *runtime
 } // namespace
 
 // Classic layout: the original menu (from 697bc54). Changes: layout switch and measured header, shared page
-// with Modern, steady NR status line with Edit Cache, Peak brightness Reset = display peak.
+// with Modern, steady NR status line with Edit Cache, Peak brightness Reset = display peak, and the status
+// logic shared with Modern (overlay_status.hpp).
 void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
     if (preview::effects::private_call())
         return;
@@ -495,25 +445,13 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         save_message = "Changes applied live. Click Save settings to keep them across restarts.";
     }
 
-    const float scale = resolve_ui_scale(settings, runtime);
+    const float scale = overlay_ui::resolve_ui_scale(settings, runtime);
     StyleScope style(scale);
     const float base_font = style.base_font;
 
     bool changed = false;
 
-    const bool phase_missing = !rest::phase_module();
-    const bool phase_inverted = !phase_missing &&
-        (GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64") ||
-         GetModuleHandleW(L"ReshadeEffectShaderToggler.addon")) &&
-        !rest::bridge_ready();
-    const bool fg_issue = settings.fg.enabled && settings.fg.backend != FrameGeneration::Off &&
-                          (fg_state.failure_category != FailureCategory::None || !fg_state.last_error.empty());
-    const bool nr_issue = settings.nr.enabled &&
-                          (nr_status.failed || nr_status.failure_category != FailureCategory::None);
-    const bool hdr_issue = bool(hdr_health);
-    const bool preview_issue = settings.preview.dlss && preview_health.failed;
-    const bool any_issue = status.conflict || phase_missing || phase_inverted ||
-                           fg_issue || nr_issue || hdr_issue || preview_issue;
+    const auto issues = overlay_ui::find_issues(settings, status, fg_state, nr_status, hdr_health, preview_health);
 
     // --- Header Card: Title, UI Scale Selector, and Live Status Pills ---
     draw_card("##xiv_header", nullptr, base_font, scale, [&](float inner_w) {
@@ -521,7 +459,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         ImGui::TextUnformatted("XIVRender");
         ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::TextDisabled("v0.4.93");
+        ImGui::TextDisabled("v%s", overlay_ui::menu_version);
 
         // Right-aligned layout switch + UI Scale, measured from the real font so nothing is cut off.
         // If they don't fit beside the title they move to their own line; if the window is too
@@ -547,124 +485,40 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         ImGui::Dummy(ImVec2(0.0f, 3.0f * scale));
 
         // Live health pills across the 4 main subsystems
-        std::string dlss_pill = "Waiting";
-        ImVec4 dlss_col = Palette::StatusIdle;
-        if (status.conflict) {
-            dlss_pill = "Conflict";
-            dlss_col = Palette::StatusErr;
-        } else if (status.evaluated_resolution) {
-            dlss_pill = std::to_string(status.render_width) + "x" + std::to_string(status.render_height) +
-                        " -> " + std::to_string(status.output_width) + "x" + std::to_string(status.output_height);
-            dlss_col = Palette::StatusOk;
-        } else if (status.native_dlss_hooks) {
-            dlss_pill = "Ready";
-            dlss_col = Palette::StatusWarn;
-        }
-
-        std::string fg_pill = "Off";
-        ImVec4 fg_col = Palette::StatusIdle;
-        if (fg_issue) {
-            fg_pill = fg_state.retries_exhausted ? "Failed" : "Retrying";
-            fg_col = fg_state.retries_exhausted ? Palette::StatusErr : Palette::StatusWarn;
-        } else if (settings.fg.enabled && settings.fg.backend != FrameGeneration::Off) {
-            if (fg_state.available && fg_state.rate_measured) {
-                char buf[32]{};
-                if (fg_state.native_dynamic && fg_state.observed_ratio >= 1.0)
-                    std::snprintf(buf, sizeof(buf), "%.1fX (%.0f FPS)", double(fg_state.observed_ratio), fg_state.displayed_fps);
-                else
-                    std::snprintf(buf, sizeof(buf), "%uX (%.0f FPS)", fg_state.factor, fg_state.displayed_fps);
-                fg_pill = buf;
-                fg_col = Palette::StatusOk;
-            } else if (fg_state.available) {
-                fg_pill = std::to_string(fg_state.factor) + "X";
-                fg_col = Palette::StatusOk;
-            } else {
-                fg_pill = "Starting";
-                fg_col = Palette::StatusWarn;
-            }
-        }
-
-        std::string nr_pill = "Off";
-        ImVec4 nr_col = Palette::StatusIdle;
-        if (nr_issue) {
-            nr_pill = nr_status.retries_exhausted ? "Failed" : "Retrying";
-            nr_col = nr_status.retries_exhausted ? Palette::StatusErr : Palette::StatusWarn;
-        } else if (settings.nr.enabled) {
-            if (nr_status.paused) {
-                nr_pill = "Paused";
-                nr_col = Palette::StatusWarn;
-            } else if (nr_status.active) {
-                if (nr_status.gpu_timing_valid) {
-                    char buf[48]{};
-                    std::snprintf(buf, sizeof(buf), "%u %s (+%.1f ms)", nr_status.passes,
-                                  nr_status.passes == 1 ? "pass" : "passes", nr_status.effective_ms);
-                    nr_pill = buf;
-                } else {
-                    nr_pill = std::to_string(nr_status.passes) + (nr_status.passes == 1 ? " pass" : " passes");
-                }
-                nr_col = Palette::StatusOk;
-            } else {
-                nr_pill = "Loading";
-                nr_col = Palette::StatusWarn;
-            }
-        }
-
-        std::string hdr_pill = "Off";
-        ImVec4 hdr_col = Palette::StatusIdle;
-        if (hdr_issue) {
-            hdr_pill = "Failed";
-            hdr_col = Palette::StatusErr;
-        } else if (lightwarden::hdr_deferred() || hdr::external_passthrough()) {
-            hdr_pill = lightwarden::present() ? "Lightwarden" : "External HDR";
-            hdr_col = Palette::StatusOk;
-        } else if (hdr::active()) {
-            const auto opt = hdr::options();
-            hdr_pill = opt.output == HdrOutput::ScRgb16Float ? "scRGB" : "HDR10 PQ";
-            hdr_col = Palette::StatusOk;
-        } else if (settings.hdr.enabled) {
-            hdr_pill = "Pending";
-            hdr_col = Palette::StatusWarn;
-        }
-
+        const auto health_color = [](overlay_ui::Health h) {
+            return h == overlay_ui::Health::Ok     ? Palette::StatusOk
+                   : h == overlay_ui::Health::Warn  ? Palette::StatusWarn
+                   : h == overlay_ui::Health::Error ? Palette::StatusErr
+                                                    : Palette::StatusIdle;
+        };
         float pill_row_x = 0.0f;
-        draw_status_pill_wrapped("DLSS", dlss_pill, dlss_col, scale, inner_w, pill_row_x);
-        draw_status_pill_wrapped("FG", fg_pill, fg_col, scale, inner_w, pill_row_x);
-        draw_status_pill_wrapped("NR", nr_pill, nr_col, scale, inner_w, pill_row_x);
-        draw_status_pill_wrapped("HDR", hdr_pill, hdr_col, scale, inner_w, pill_row_x);
-        const double live_real_fps =
-            (fg_state.available && fg_state.rate_measured && fg_state.real_fps > 0.0) ? fg_state.real_fps
-                                                                                      : double(status.real_fps);
-        const bool fg_fps_active =
-            settings.fg.enabled && settings.fg.backend != FrameGeneration::Off &&
-            fg_state.available && fg_state.rate_measured && fg_state.displayed_fps > 0.0;
-        if (live_real_fps > 0.0 || fg_fps_active) {
-            char fbuf[64]{};
-            if (fg_fps_active && live_real_fps > 0.0) {
-                if (fg_state.native_dynamic && fg_state.observed_ratio >= 1.0)
-                    std::snprintf(fbuf, sizeof(fbuf), "Real %.0f | FG %.0f (%.1fX)",
-                                  live_real_fps, double(fg_state.displayed_fps), double(fg_state.observed_ratio));
-                else
-                    std::snprintf(fbuf, sizeof(fbuf), "Real %.0f | FG %.0f (%uX)",
-                                  live_real_fps, double(fg_state.displayed_fps), fg_state.factor);
-            } else if (fg_fps_active) {
-                if (fg_state.native_dynamic && fg_state.observed_ratio >= 1.0)
-                    std::snprintf(fbuf, sizeof(fbuf), "FG %.0f (%.1fX)", double(fg_state.displayed_fps), double(fg_state.observed_ratio));
-                else
-                    std::snprintf(fbuf, sizeof(fbuf), "FG %.0f (%uX)", double(fg_state.displayed_fps), fg_state.factor);
-            } else
-                std::snprintf(fbuf, sizeof(fbuf), "Real %.0f", live_real_fps);
-            draw_status_pill_wrapped("FPS", fbuf, Palette::StatusOk, scale, inner_w, pill_row_x);
+        const auto pill = [&](const char *label, const overlay_ui::StatusItem &item) {
+            draw_status_pill_wrapped(label, item.rate.empty() ? item.value : item.value + " (" + item.rate + ")",
+                                     health_color(item.health), scale, inner_w, pill_row_x);
+        };
+        pill("DLSS", overlay_ui::dlss_item(settings, status));
+        pill("FG", overlay_ui::fg_item(settings, issues, fg_state));
+        pill("NR", overlay_ui::nr_item(settings, issues, nr_status));
+        pill("HDR", overlay_ui::hdr_item(settings, issues));
+        const auto fps = overlay_ui::live_fps(settings, status, fg_state);
+        if (fps.real > 0.0 || fps.fg_active) {
+            char buf[64]{};
+            std::string line;
+            if (fps.real > 0.0) {
+                std::snprintf(buf, sizeof(buf), "Real %.0f", fps.real);
+                line = buf;
+            }
+            if (fps.fg_active) {
+                std::snprintf(buf, sizeof(buf), "%sFG %.0f (%s)", line.empty() ? "" : " | ", fg_state.displayed_fps,
+                              overlay_ui::fg_factor_text(fg_state).c_str());
+                line += buf;
+            }
+            draw_status_pill_wrapped("FPS", line, Palette::StatusOk, scale, inner_w, pill_row_x);
         }
         const auto gpu = gpu_telemetry::sample();
         const auto vguard = vram_guard::stats();
         if (gpu.available) {
-            ImVec4 gpu_col = Palette::StatusOk;
-            if ((gpu.has_temperature && gpu.temperature_c >= 85.0f) ||
-                (gpu.has_vram && gpu.vram_pressure >= 0.96f))
-                gpu_col = Palette::StatusErr;
-            else if ((gpu.has_temperature && gpu.temperature_c >= 75.0f) ||
-                     (gpu.has_vram && gpu.vram_pressure >= 0.85f))
-                gpu_col = Palette::StatusWarn;
+            const ImVec4 gpu_col = health_color(overlay_ui::gpu_health(gpu));
             std::string gpu_pill;
             char buf[80]{};
             if (gpu.has_temperature) {
@@ -744,39 +598,39 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
     }
 
     // --- Prominent Alert Card when any feature needs attention ---
-    if (any_issue) {
+    if (issues.any()) {
         draw_card("##xiv_alert", "Attention needed", base_font, scale, [&](float) {
             if (status.conflict) {
                 const auto d = diagnose_failure(status.message);
                 draw_issue_callout("Startup", d.category, status.message, d.remediation, 0, 0, true);
             }
-            if (phase_missing) {
+            if (issues.phase_missing) {
                 draw_issue_callout("HUD isolation", FailureCategory::MissingOrCorruptFile,
                                    "00_XIVRenderPhase.addon64 is not loaded.",
                                    "Install 00_XIVRenderPhase.addon64 beside XIVRender.addon64 and restart the game.",
                                    0, 0, true);
-            } else if (phase_inverted) {
+            } else if (issues.phase_inverted) {
                 draw_issue_callout("HUD isolation", FailureCategory::ConfigurationConflict,
                                    "ReshadeEffectShaderToggler loaded before 00_XIVRenderPhase.addon64.",
                                    "Ensure 00_XIVRenderPhase.addon64 loads before ReshadeEffectShaderToggler in ReShade.",
                                    0, 0, true);
             }
-            if (fg_issue) {
+            if (issues.fg) {
                 draw_issue_callout("Frame Generation", fg_state.failure_category,
-                                   !fg_state.last_error.empty() ? fg_state.last_error : fg_state.transition,
+                                   overlay_ui::fg_error_text(fg_state),
                                    fg_state.failure_remediation, fg_state.retry_attempts, fg_state.max_retries,
                                    fg_state.retries_exhausted, "Retry FG##top", &fg::retry);
             }
-            if (nr_issue) {
+            if (issues.nr) {
                 draw_issue_callout("Neural Rendering", nr_status.failure_category, nr_status.message,
                                    nr_status.failure_remediation, nr_status.retry_attempts, nr_status.max_retries,
                                    nr_status.retries_exhausted, "Retry NR##top", &native_nr::retry);
             }
-            if (hdr_issue) {
+            if (issues.hdr) {
                 draw_issue_callout("HDR", hdr_health.category, hdr_health.detail, hdr_health.remediation,
                                    0, 0, true, "Retry HDR##top", &hdr::retry);
             }
-            if (preview_issue) {
+            if (issues.preview) {
                 draw_issue_callout("Character Preview", preview_health.category, preview_health.detail,
                                    preview_health.remediation, preview_health.retry_attempts,
                                    preview_health.max_retries, preview_health.retries_exhausted,
@@ -990,11 +844,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                         "Prevents exclusive-fullscreen mode switches that disable XeFG/DLSS-G or break overlays. "
                         "Applies live and on startup.");
 
-                int fg_limit = settings.fg.backend == FrameGeneration::FsrFG  ? (settings.fg.fsr_mfg ? 6 : 2)
-                             : settings.fg.backend == FrameGeneration::XeFG   ? (settings.fg.xefg_unlock ? 6 : 4)
-                                                                              : 6;
-                if (fg_state.available && fg_state.provider == settings.fg.backend && fg_state.maximum >= 2)
-                    fg_limit = std::clamp(int(fg_state.maximum), 2, 6);
+                const int fg_limit = overlay_ui::fg_factor_limit(settings, fg_state);
 
                 int fg_factor = std::clamp(int(settings.fg.factor), 2, fg_limit);
                 if (ImGui::SliderInt("FG multiplier", &fg_factor, 2, fg_limit, "%dX")) {
@@ -1098,7 +948,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 ImGui::TextWrapped("%s", fg_state.message.c_str());
                 if (!fg_state.transition.empty())
                     ImGui::TextWrapped("%s", fg_state.transition.c_str());
-                if (!fg_state.last_error.empty())
+                if (issues.fg_error && !fg_state.last_error.empty())
                     draw_issue_callout("Frame Generation", fg_state.failure_category, fg_state.last_error,
                                        fg_state.failure_remediation, fg_state.retry_attempts, fg_state.max_retries,
                                        fg_state.retries_exhausted, "Retry FG", &fg::retry);
@@ -1162,10 +1012,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                         "depth and clean-scene history.");
 
                 const char *nr_versions[]{"310.9.16 (compatibility)", "310.8.0 (compatibility)"};
-                const bool is_310_8 = settings.nr.runtime_id == "310.8-compat" ||
-                                      settings.nr.runtime_id == "310.8" ||
-                                      settings.nr.runtime_id == "310.8.0";
-                int nr_version = is_310_8 ? 1 : 0;
+                int nr_version = overlay_ui::nr_runtime_is_310_8(settings) ? 1 : 0;
                 if (ImGui::Combo("NR version", &nr_version, nr_versions, IM_ARRAYSIZE(nr_versions))) {
                     settings.nr.runtime_id = nr_version ? "310.8-compat" : "310.9.16-compat";
                     changed = true;
@@ -1299,7 +1146,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                             "and FSR FG. DLSS-G and XeFG require 10-bit HDR10/PQ.");
                 }
                 ImGui::TextWrapped("%s", hdr::status().c_str());
-                if (hdr_issue) {
+                if (issues.hdr) {
                     draw_issue_callout("HDR", hdr_health.category, hdr_health.detail, hdr_health.remediation,
                                        0, 0, true, "Retry HDR", &hdr::retry);
                 }
@@ -1543,27 +1390,8 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
 
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.93\n") +
-                rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
-                                          GetTickCount64()) +
-                "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +
-                "\nPreview: " + preview::status();
-            if (nr_status.gpu_timing_valid) {
-                char buf[96]{};
-                std::snprintf(buf, sizeof(buf), "\nNR render latency: +%.2f ms/frame avg (model %.2f ms GPU, %.2f ms CPU)",
-                              nr_status.effective_ms, nr_status.gpu_ms, nr_status.cpu_ms);
-                details += buf;
-            }
-            if (fg_issue)
-                details += std::string("\nFG diagnosis: [") + failure_category_name(fg_state.failure_category) +
-                           "] " + fg_state.last_error;
-            if (nr_issue)
-                details += std::string("\nNR diagnosis: [") + failure_category_name(nr_status.failure_category) +
-                           "] " + nr_status.message;
-            if (hdr_issue)
-                details += std::string("\nHDR diagnosis: [") + failure_category_name(hdr_health.category) + "] " +
-                           hdr_health.detail;
-            ImGui::SetClipboardText(details.c_str());
+            ImGui::SetClipboardText(overlay_ui::copy_status_text(settings, issues, status, fg_state, nr_status,
+                                                                 hdr_health).c_str());
             save_message = "Rendering status copied to clipboard.";
         }
         tooltip("Copy the current rendering state and any failure diagnosis to the clipboard.");

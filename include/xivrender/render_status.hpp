@@ -3,6 +3,10 @@
 #include "nr_pipeline.hpp"
 
 namespace xivrender::rendering_status {
+// True while the main scene still gets DLSS frames (evaluated_resolution alone stays set forever).
+inline bool dlss_recent(const Status &s, std::uint64_t now) {
+    return s.evaluated_resolution && (now < s.last_evaluation_tick || now - s.last_evaluation_tick <= 2000);
+}
 inline std::string dlss(const Status &s, std::uint64_t now) {
     if (!s.native_dlss_hooks)
         return s.dlss_startup;
