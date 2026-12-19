@@ -560,31 +560,44 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
         report.message = "NR ignored a repeated real-frame identifier";
         return false;
     }
+    if (s.engine.Status().phase == EnginePhase::Creating && !s.engine.Ready()) {
+        report.message = "NR model initialization is completing on the GPU";
+        return false;
+    }
     // Serialize NVSDK_NGX_D3D12_EvaluateFeature against previous D3D12 completion.
     // With 2-3 bridge slots, TryBegin only checks whether the reused slot retired,
     // which otherwise lets frame N+1 evaluate the same stateful nvngx_dlssnr.dll
     // handle while frame N is still executing on queue12 (nvlddmkm 153 / 1100000f).
+    // Wait up to 200 ms per frame so <50 FPS / multi-pass / Keep Faces scenes do
+    // not alternate NR-on and raw frames, while bounding hangs to kStallTeardownMs.
+    constexpr unsigned kFrameWaitMs = 200;
     constexpr ULONGLONG kStallTeardownMs = 5000;
-    const auto idle = s.bridge.WaitForD3D12Idle(20, error);
-    if (idle == interop::BeginResult::Unavailable)
-        return s.fail(error);
-    if (idle == interop::BeginResult::Busy) {
-        ++report.paced;
-        const auto now = GetTickCount64();
-        if (!s.d3d12_stall_since)
-            s.d3d12_stall_since = now;
-        if (now - s.d3d12_stall_since >= kStallTeardownMs) {
-            s.d3d12_stall_since = 0;
-            return s.memory_failure("NR D3D12 evaluation stalled: " + error);
+    if (s.engine.Status().phase == EnginePhase::Ready) {
+        auto idle = s.bridge.WaitForD3D12Idle(0, error);
+        if (idle == interop::BeginResult::Busy) {
+            ++report.paced;
+            idle = s.bridge.WaitForD3D12Idle(kFrameWaitMs, error);
+            if (idle == interop::BeginResult::Busy) {
+                const auto now = GetTickCount64();
+                if (!s.d3d12_stall_since)
+                    s.d3d12_stall_since = now;
+                if (now - s.d3d12_stall_since >= kStallTeardownMs) {
+                    s.d3d12_stall_since = 0;
+                    return s.memory_failure("NR D3D12 evaluation stalled: " + error);
+                }
+                ++report.skipped;
+                report.message = "NR skipped frame while previous D3D12 evaluation finishes";
+                return false;
+            }
         }
-        report.message = "NR skipped frame while previous D3D12 evaluation finishes";
-        return false;
+        if (idle != interop::BeginResult::Ready)
+            return s.fail(error);
     }
     interop::Frame *frame = nullptr;
     auto begin = s.bridge.TryBegin(frame, error);
     if (begin == interop::BeginResult::Busy) {
         ++report.paced;
-        begin = s.bridge.Begin(frame, 20, error);
+        begin = s.bridge.Begin(frame, kFrameWaitMs, error);
         if (begin == interop::BeginResult::Busy) {
             const auto now = GetTickCount64();
             if (!s.d3d12_stall_since)
@@ -593,6 +606,7 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                 s.d3d12_stall_since = 0;
                 return s.memory_failure("NR waiting for command retirement: " + error);
             }
+            ++report.skipped;
             report.message = "NR skipped frame while D3D11 output retires";
             return false;
         }
