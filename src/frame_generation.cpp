@@ -7,6 +7,7 @@
 #include "xivrender/hdr_composition.hpp"
 #include "xivrender/hdr.hpp"
 #include "xivrender/hdr_ui.hpp"
+#include "xivrender/video_hdr.hpp"
 #include "xivrender/fg_backend.hpp"
 #include "xivrender/fg_policy.hpp"
 #include "xivrender/fg_cohort.hpp"
@@ -967,6 +968,11 @@ struct Presenter::Impl final : Global::Sink {
         packet.ui_coverage = nullptr;
         packet.ui_color = nullptr;
         ComPtr<ID3D11ShaderResourceView> xefg_rest, xefg_mask;
+        // A pre-rendered video covers the 3D world, but motion and depth still come
+        // from that hidden world. Treat the whole picture as UI so it isn't warped.
+        const bool video = hdr::active() && hdr::video::in_frame();
+        if (video)
+            packet.hud_interpolation = false;
         const bool run_ui_isolation = !packet.hud_interpolation || provider == FrameGeneration::XeFG;
         if (run_ui_isolation && colour_ready && valid && !retirement_unknown &&
             (provider == FrameGeneration::FsrFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
@@ -976,7 +982,7 @@ struct Presenter::Impl final : Global::Sink {
             // Exact native UI coverage proves which pixels are pure world:
             // match those only, retaining clean reconstruction under any UI.
             auto rest = xe_final_sdr ? view(rest_scene.Get()) : nullptr;
-            auto mask = hdr::ui::Mask(device11.Get(), width, height);
+            auto mask = video ? hdr::ui::Covered(device11.Get()) : hdr::ui::Mask(device11.Get(), width, height);
             if (rest && rest_diff.uav) {
                 // Verify on the GPU that REST/Lightwarden pre-UI and final SDR
                 // agree on pure-world samples. A global post-UI shader/grading shift

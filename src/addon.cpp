@@ -2,6 +2,7 @@
 #include <imgui.h>
 #include <reshade.hpp>
 #include <MinHook.h>
+#include "xivrender/video_hdr.hpp"
 #include "xivrender/app.hpp"
 #include "xivrender/render_status.hpp"
 #include "xivrender/process_modules.hpp"
@@ -341,6 +342,8 @@ void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, c
     if (a.main_chain != chain)
         return;
     fg::diagnostics::Scope phase("reshade.present_callback");
+    if (hdr::video::in_frame() && chain->get_device()->get_api() == reshade::api::device_api::d3d11)
+        hdr::before_overlay(reinterpret_cast<ID3D11Texture2D *>(chain->get_current_back_buffer().handle));
     gpu_telemetry::sample();
     ffxiv::finish_frame();
     // Redetection does not replace installed hooks while the renderer is live.
@@ -442,6 +445,10 @@ void end_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
                  reshade::api::resource_view v, reshade::api::resource_view s) {
     if (!game_effects(r)) return;
     hdr::end_effects();
+    // Effects that run at present time belong to the video's picture; ReShade's menu does not.
+    if (hdr::video::in_frame())
+        hdr::before_overlay(
+            reinterpret_cast<ID3D11Texture2D *>(r->get_device()->get_resource_from_view(v).handle));
     // When Lightwarden replaces REST ("Draw ReShade's effects before the game's UI"),
     // end_effects on the display UNORM target before full-screen UI draws IS the finished HUDless frame.
     // Guard with !hdr::ui_drawn_this_frame(desc.Width, desc.Height) so offscreen portrait draws
@@ -732,6 +739,14 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
             hdr::disable(error.c_str());
             log_message(error);
         }
+    }
+    if (app().native_allowed) {
+        wchar_t game_exe[32768]{};
+        const auto length = GetModuleFileNameW(nullptr, game_exe, DWORD(std::size(game_exe)));
+        std::string error;
+        if (length && length < std::size(game_exe) &&
+            !hdr::video::install(std::filesystem::path(game_exe).parent_path() / L"bink2w64.dll", error))
+            log_message(error);
     }
     reshade::register_event<reshade::addon_event::init_pipeline>(&on_pipeline);
     reshade::register_event<reshade::addon_event::init_command_list>(&on_command_list);
