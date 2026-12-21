@@ -25,6 +25,7 @@
 #include <wrl/client.h>
 #include <windows.h>
 #include <psapi.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -301,6 +302,8 @@ NVSDK_NGX_Result NVSDK_CONV evaluate(ID3D11DeviceContext *context, const NVSDK_N
         const auto s = status_snapshot();
         f.main = f.out_width >= 640 && f.out_height >= 360 && f.out_width == s.display_width &&
                  f.out_height == s.display_height;
+        if (f.main && found != features.end())
+            found->second.main = true; // created before the display size was known
     }
     const auto settings = settings_snapshot();
     if (f.main && f.width && f.height && f.out_width && f.out_height) {
@@ -559,8 +562,17 @@ NVSDK_NGX_Result NVSDK_CONV release(NVSDK_NGX_Handle *handle) {
         return NVSDK_NGX_Result_FAIL_PlatformError;
     }
     const auto result = original_release(handle);
-    if (result == NVSDK_NGX_Result_Success)
-        features.erase(handle);
+    if (result == NVSDK_NGX_Result_Success) {
+        const auto found = features.find(handle);
+        const bool main = found != features.end() && found->second.main;
+        if (found != features.end())
+            features.erase(found);
+        // Evaluation takes its camera under this same mutex, so every camera
+        // still queued belongs to an evaluation of the released feature.
+        if (main && std::none_of(features.begin(), features.end(),
+                                 [](const auto &entry) { return entry.second.main; }))
+            fg::native_source_released();
+    }
     return result;
 }
 HMODULE find_runtime() {

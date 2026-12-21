@@ -589,8 +589,8 @@ struct Presenter::Impl final : Global::Sink {
             std::lock_guard lock(g.mutex);
             // Every queued world evaluation consumes one producer entry,
             // even if its images or camera are rejected.
-            native = g.cameras.take();
             simulation = g.simulation;
+            native = g.cameras.take(simulation);
             variable_resolution = !fixed_dlss_resolution(g.settings.dlss);
             ++g.status.captured_frames;
             g.status.input_status = "Native frame received";
@@ -1380,6 +1380,9 @@ void configure(const Settings &s, const std::filesystem::path &root, bool startu
             g.startup = s.fg;
             g.output = presentation_requested(s.fg);
         }
+        // Evaluations no longer take cameras while output is off.
+        if (!g.output)
+            g.cameras.abandon();
         frame = g.simulation;
     }
     // Detail: factor[7:0], target FPS[23:8], enabled[32], dynamic[33],
@@ -1580,8 +1583,14 @@ void capture(const nr::FrameInput &f) {
     auto &g = global();
     std::lock_guard lock(g.engine_mutex);
     note_timing(TimingPhase::CaptureLock, elapsed_ms(started));
-    if (g.sink)
+    if (g.sink) {
         g.sink->capture_frame(f);
+    } else {
+        // No presenter (startup or provider change): the producer still queued
+        // a camera for this evaluation, so take it anyway.
+        std::lock_guard data(g.mutex);
+        (void)g.cameras.take(g.simulation);
+    }
 }
 void before_effects(ID3D11Texture2D *t) {
     d3d11_work::Guard context_owner;
@@ -1605,6 +1614,18 @@ bool retire_native_source(const void *source, std::string &error) {
     auto &g = global();
     std::lock_guard engine(g.engine_mutex);
     return !g.sink || g.sink->retire_source(source, error);
+}
+void native_source_released() {
+    auto &g = global();
+    std::size_t dropped = 0;
+    std::uint64_t frame = 0;
+    {
+        std::lock_guard lock(g.mutex);
+        dropped = g.cameras.abandon();
+        frame = g.simulation;
+    }
+    if (dropped)
+        diagnostics::event("camera.abandoned", frame, double(dropped));
 }
 namespace {
 bool query_local_budget(IDXGIAdapter3 *adapter, std::uint64_t &free_bytes) {
