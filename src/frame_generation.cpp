@@ -272,6 +272,7 @@ struct Presenter::Impl final : Global::Sink {
     bool recovery_requested = false;
     bool valid = false, reset = true, have_before = false, dead = false, colour_ready = false,
          retirement_unknown = false;
+    bool window_interpolation_allowed = true;
     Packet packet;
     int processed_preset=-1;
     bool preset_pending=false;
@@ -638,6 +639,13 @@ struct Presenter::Impl final : Global::Sink {
             reset = true;
             return;
         }
+        const bool minimized = window && IsIconic(window) != FALSE;
+        if (minimized || !window_interpolation_allowed) {
+            input_reason(minimized ? "FG paused while window is minimized"
+                                   : "DLSS-G paused while unfocused");
+            reset = true;
+            return;
+        }
         if (!native.valid || !native.frame) {
             input_reason(native.issue == CohortIssue::InvalidCamera
                              ? "Native camera validation rejected the queued camera"
@@ -782,7 +790,7 @@ struct Presenter::Impl final : Global::Sink {
         guide_mode_known = true;
     }
     void effects(ID3D11Texture2D *t) override {
-        if (provider == FrameGeneration::Off || !requested())
+        if (provider == FrameGeneration::Off || !requested() || !valid)
             return;
         std::string error;
         have_before = t && private_copy(t, before, width, height, 0, 0, error);
@@ -917,9 +925,14 @@ struct Presenter::Impl final : Global::Sink {
             settings.hdr = committed_output_settings(hdr::display_settings(settings), format);
         }
         const bool quarantined = retirement_unknown;
-        bool enabled = !quarantined && cfg.enabled && cfg.backend == provider &&
+        const bool minimized = window && IsIconic(window) != FALSE;
+        const bool allow_window_fg = allow_interpolation_for_window(provider, focused, minimized);
+        window_interpolation_allowed = allow_window_fg;
+        bool enabled = !quarantined && allow_window_fg && cfg.enabled && cfg.backend == provider &&
                        provider != FrameGeneration::Off && valid && packet.valid &&
                        cohort.ready(packet.frame);
+        if (!allow_window_fg)
+            fractional_target.reset();
         packet.frame =
             quarantined ? 0 : cohort.output_frame(valid && packet.valid ? packet.frame : 0, simulation);
         if (!packet.frame)
@@ -992,7 +1005,7 @@ struct Presenter::Impl final : Global::Sink {
         const bool video = hdr::active() && hdr::video::in_frame();
         if (video)
             packet.hud_interpolation = false;
-        const bool run_ui_isolation = !packet.hud_interpolation || provider == FrameGeneration::XeFG;
+        const bool run_ui_isolation = enabled && (!packet.hud_interpolation || provider == FrameGeneration::XeFG);
         if (run_ui_isolation && colour_ready && valid && !retirement_unknown &&
             (provider == FrameGeneration::FsrFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
             // Even with REST, late scene effects or reconstruction rounding
@@ -1054,7 +1067,7 @@ struct Presenter::Impl final : Global::Sink {
                 colour_route = 4;
             }
         }
-        if (valid && !retirement_unknown && provider == FrameGeneration::XeFG &&
+        if (enabled && valid && !retirement_unknown && provider == FrameGeneration::XeFG &&
             inputs[pending_input].ui_color.image12) {
             // Build explicit premultiplied UI-only RGBA (XEFG_SWAPCHAIN_RES_UI) from the
             // native UI mask + Lightwarden/REST pre-UI difference so opaque UI panels
@@ -1372,6 +1385,8 @@ struct Presenter::Impl final : Global::Sink {
                                       : "FG requested in background; runtime is warming up or skipping "
                                         "interpolation"))
                     : (provider == FrameGeneration::Off ? "Frame generation disabled; ordinary presentation"
+                       : minimized                      ? "FG paused while window is minimized"
+                       : !allow_window_fg               ? "DLSS-G paused in background (NVIDIA driver requires focus)"
                        : !presenting.valid              ? s.input_status
                                                         : "FG waiting for a new native DLSS frame");
         });

@@ -1054,19 +1054,35 @@ int wmain(int argc, wchar_t **argv) {
                     }
                     if (!live && !through_output && frame >= 60 && frame <= 67) {
                         // This direct probe supplies false focus for frames
-                        // 60-65, then returns to true. The SDK may independently
-                        // choose 1X for a hidden window, but the addon must keep
-                        // submitting coherent input without resets/disable.
-                        require(submitted_input.input_status == "Native FG inputs ready",
-                                "Window focus change rejected native FG capture");
-                        require(observed.skipped == previous_status.skipped,
-                                "Window focus change disabled the provider request");
-                        require(observed.history_resets == previous_status.history_resets,
-                                "Window focus change reset coherent native FG history");
-                        if (frame == 67)
-                            std::cout
-                                << "PASS: focus loss/regain retained native FG input and provider requests; "
-                                   "actual background generation remains SDK/OS-dependent\n";
+                        // 60-65, then returns to true. DLSS-G safely pauses
+                        // unfocused (NVIDIA driver forces 1X) and resumes cleanly
+                        // on focus; XeFG/FSR keep submitting coherent input.
+                        if (observed.provider == xivrender::FrameGeneration::DlssG) {
+                            require(observed.failures == 0, "DLSS-G focus transition recorded a failure");
+                            require(observed.provider_changes == previous_status.provider_changes,
+                                    "DLSS-G focus transition restarted the provider");
+                            if (frame <= 65)
+                                require(observed.skipped > previous_status.skipped,
+                                        "DLSS-G did not pause safely while unfocused");
+                            else if (frame == 67)
+                                require(submitted_input.input_status == "Native FG inputs ready" &&
+                                            observed.skipped == previous_status.skipped,
+                                        "DLSS-G did not resume cleanly after regaining focus");
+                            if (frame == 67)
+                                std::cout
+                                    << "PASS: DLSS-G safely paused while unfocused and resumed cleanly on focus regain\n";
+                        } else {
+                            require(submitted_input.input_status == "Native FG inputs ready",
+                                    "Window focus change rejected native FG capture");
+                            require(observed.skipped == previous_status.skipped,
+                                    "Window focus change disabled the provider request");
+                            require(observed.history_resets == previous_status.history_resets,
+                                    "Window focus change reset coherent native FG history");
+                            if (frame == 67)
+                                std::cout
+                                    << "PASS: focus loss/regain retained native FG input and provider requests; "
+                                       "actual background generation remains SDK/OS-dependent\n";
+                        }
                     }
                     if (live && frame == 149) {
                         retained_changes = observed.provider_changes;

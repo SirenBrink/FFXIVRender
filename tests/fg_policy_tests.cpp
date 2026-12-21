@@ -110,6 +110,16 @@ int main() {
         }
     }
     assert(supported_format(FrameGeneration::DlssG, DXGI_FORMAT_R8G8B8A8_UNORM, false));
+    // Alt-tab / minimize policy across all providers and window states:
+    // minimized always pauses; DLSS-G pauses unfocused (NVIDIA forces 1X);
+    // XeFG and FSR FG stay active unfocused when not minimized.
+    for (const auto provider : {FrameGeneration::Off, FrameGeneration::DlssG, FrameGeneration::XeFG, FrameGeneration::FsrFG}) {
+        assert(!allow_interpolation_for_window(provider, false, true));
+        assert(!allow_interpolation_for_window(provider, true, true));
+        assert(allow_interpolation_for_window(provider, true, false) == (provider != FrameGeneration::Off));
+        const bool expected_unfocused = provider == FrameGeneration::XeFG || provider == FrameGeneration::FsrFG;
+        assert(allow_interpolation_for_window(provider, false, false) == expected_unfocused);
+    }
     assert(supported_format(FrameGeneration::XeFG, DXGI_FORMAT_R10G10B10A2_UNORM, true));
     assert(!supported_format(FrameGeneration::XeFG, DXGI_FORMAT_R16G16B16A16_FLOAT, true));
     assert(!supported_format(FrameGeneration::DlssG, DXGI_FORMAT_R16G16B16A16_FLOAT, true));
