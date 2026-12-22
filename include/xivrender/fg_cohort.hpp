@@ -10,8 +10,12 @@ enum class CohortIssue { None, MissingCamera, InvalidCamera, DiscardedCamera };
 
 // The native producer and evaluator have a FIFO relationship. An invalid or
 // discarded camera still occupies one position: deleting it would pair every
-// following image with a different camera. Overflow retains a bounded loss
-// ledger so an evaluator skips that exact number of missing producer entries.
+// following image with a different camera.
+// Cameras whose evaluation is known to be lost are removed by abandon(). As a
+// safety net for any other skipped evaluation, take() drops queued cameras
+// that are more than one simulation frame old: the render thread is never
+// further behind. Overflow therefore needs no loss ledger: a ledger would
+// make every later evaluation skip while production keeps the queue full.
 template <class Camera, unsigned Capacity = 8> class CameraCohorts {
     static_assert(Capacity > 0);
 
@@ -29,18 +33,18 @@ template <class Camera, unsigned Capacity = 8> class CameraCohorts {
     void push(std::uint64_t frame, const Camera &camera, bool valid) {
         if (entries_.size() >= Capacity) {
             entries_.pop_front();
-            ++lost_;
             ++counters.overflows;
             ++epoch_;
         }
         entries_.push_back(
             {frame, epoch_, camera, valid, valid ? CohortIssue::None : CohortIssue::InvalidCamera});
     }
-    Entry take() {
-        if (lost_) {
-            --lost_;
-            ++counters.missing;
-            return {0, epoch_, {}, false, CohortIssue::DiscardedCamera};
+    Entry take(std::uint64_t simulation) {
+        // Always keep the newest camera: if the timing assumption ever fails,
+        // frames still get a camera instead of none.
+        while (entries_.size() > 1 && entries_.front().frame + 1 < simulation) {
+            entries_.pop_front();
+            ++counters.overflows;
         }
         if (entries_.empty()) {
             ++counters.missing;
@@ -55,12 +59,21 @@ template <class Camera, unsigned Capacity = 8> class CameraCohorts {
             ++counters.invalid;
         return entry;
     }
+    // The evaluations of all queued cameras are known to be lost (their DLSS
+    // feature was released, or output stopped). Nothing will take these, so
+    // remove them instead of leaving tombstones.
+    std::size_t abandon() {
+        const auto count = entries_.size();
+        if (count) {
+            entries_.clear();
+            ++epoch_;
+        }
+        return count;
+    }
     void clear() {
         ++epoch_;
         // Keep each producer position as a tombstone until its evaluator
-        // consumes it. Moving entries to loss debt would fill the queue again
-        // during continuous production and prevent ordinary focus/provider
-        // transitions from catching up.
+        // consumes it or take() drops it as outdated.
         for (auto &entry : entries_) {
             entry.valid = false;
             entry.issue = CohortIssue::DiscardedCamera;
@@ -70,7 +83,7 @@ template <class Camera, unsigned Capacity = 8> class CameraCohorts {
 
   private:
     std::deque<Entry> entries_;
-    std::uint64_t epoch_ = 1, lost_ = 0;
+    std::uint64_t epoch_ = 1;
 };
 
 class FrameCohort {

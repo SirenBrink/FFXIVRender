@@ -13,40 +13,38 @@ void camera_positions_are_consumed_once() {
     queue.push(10, {10}, true);
     queue.push(11, {11}, false);
     queue.push(12, {12}, true);
-    assert(queue.take().camera.image == 10);
-    const auto invalid = queue.take();
+    assert(queue.take(10).camera.image == 10);
+    const auto invalid = queue.take(11);
     assert(invalid.frame == 11 && invalid.camera.image == 11 && !invalid.valid &&
            invalid.issue == CohortIssue::InvalidCamera);
-    const auto after = queue.take();
+    const auto after = queue.take(12);
     assert(after.frame == 12 && after.camera.image == 12 && after.valid);
-    const auto absent = queue.take();
+    const auto absent = queue.take(13);
     assert(!absent.frame && !absent.valid && absent.issue == CohortIssue::MissingCamera);
     assert(queue.counters.invalid == 1 && queue.counters.missing == 1);
 
-    // An evaluator whose camera overflowed must consume a missing position,
-    // not the next image's camera. Memory remains bounded by Capacity.
+    // Cameras without an evaluator are dropped once they are outdated; the
+    // image being evaluated still gets its own camera. Memory stays bounded.
     queue.push(20, {20}, true);
     queue.push(21, {21}, true);
     queue.push(22, {22}, true);
     queue.push(23, {23}, true);
     queue.push(24, {24}, true);
-    assert(queue.take().issue == CohortIssue::DiscardedCamera); // Image 20.
-    assert(queue.take().issue == CohortIssue::DiscardedCamera); // Image 21.
-    for (unsigned image = 22; image <= 24; ++image) {
-        const auto entry = queue.take();
+    for (unsigned image = 23; image <= 24; ++image) {
+        const auto entry = queue.take(image + 1);
         assert(entry.valid && entry.frame == image && entry.camera.image == image);
     }
-    assert(queue.counters.overflows == 2);
+    assert(queue.counters.overflows == 3);
 
     // Focus/provider retirement may discard produced packets that the native
     // rendering thread has not evaluated yet. Preserve their positions too.
     queue.push(30, {30}, true);
     queue.push(31, {31}, true);
     queue.clear();
+    assert(queue.take(31).issue == CohortIssue::DiscardedCamera);
     queue.push(32, {32}, true);
-    assert(queue.take().issue == CohortIssue::DiscardedCamera);
-    assert(queue.take().issue == CohortIssue::DiscardedCamera);
-    const auto fresh = queue.take();
+    assert(queue.take(32).issue == CohortIssue::DiscardedCamera);
+    const auto fresh = queue.take(33);
     assert(fresh.frame == 32 && fresh.camera.image == 32 && fresh.valid);
 }
 void native_history_requires_a_matching_present() {
@@ -124,12 +122,26 @@ void continuous_production_recovers_after_transitions() {
     queue.clear();
     for (unsigned frame = 3; frame < 20; ++frame) {
         queue.push(frame, {frame}, true);
-        const auto entry = queue.take();
-        if (frame < 5)
-            assert(!entry.valid && entry.issue == CohortIssue::DiscardedCamera);
-        else
-            assert(entry.valid && entry.frame == frame - 2 && entry.camera.image == frame - 2);
+        const auto entry = queue.take(frame + 1);
+        assert(entry.valid && entry.frame == frame && entry.camera.image == frame);
     }
+    // A long run of cameras without evaluators must not block later frames.
+    for (unsigned frame = 20; frame < 60; ++frame)
+        queue.push(frame, {frame}, true);
+    for (unsigned frame = 60; frame < 80; ++frame) {
+        queue.push(frame, {frame}, true);
+        assert(queue.take(frame + 1).frame == frame);
+    }
+    // The DLSS feature was released with evaluations still queued. They never
+    // arrive, so the next image must get its own camera, not a leftover.
+    queue.push(80, {80}, true);
+    queue.push(81, {81}, true);
+    const auto overflows = queue.counters.overflows;
+    assert(queue.abandon() == 2 && queue.abandon() == 0);
+    queue.push(82, {82}, true);
+    const auto next = queue.take(82);
+    assert(next.valid && next.frame == 82 && next.camera.image == 82);
+    assert(queue.counters.overflows == overflows);
     FrameCohort frames;
     int feature = 0;
     const FrameCohort::Source source{&feature, 1920, 1080};

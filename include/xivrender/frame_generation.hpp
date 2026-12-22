@@ -73,6 +73,9 @@ void report_failure(const std::string &) noexcept;
 // destroy NGX state. Acquire before the D3D11 context lease.
 std::unique_lock<std::recursive_mutex> lock_native_source();
 bool retire_native_source(const void *, std::string &);
+// The game's main DLSS feature is gone. NGX rejects evaluations still queued for
+// it before they reach our hook, so their cameras would never be taken.
+void native_source_released();
 
 class Presenter {
   public:
