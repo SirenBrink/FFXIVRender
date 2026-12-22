@@ -13,6 +13,7 @@
 #include "xivrender/overlay.hpp"
 #include "xivrender/overlay_layout_switch.hpp"
 #include "xivrender/overlay_nr_status.hpp"
+#include "xivrender/overlay_status.hpp"
 #include "xivrender/overlay_display_peak.hpp"
 #include "xivrender/native_nr.hpp"
 #include "xivrender/hdr.hpp"
@@ -158,6 +159,18 @@ int inter_file_size() {
     }();
     return size;
 }
+// Whether ReShade is set up to load the bundled Inter file through its editor font slot.
+bool inter_requested(reshade::api::effect_runtime *runtime) {
+    char value[1024]{};
+    size_t size = sizeof(value) - 1;
+    if (!reshade::get_config_value(runtime, "STYLE", "EditorFont", value, &size) || !value[0])
+        return false;
+    return _stricmp(value, to_utf8(inter_path().wstring()).c_str()) == 0;
+}
+void request_inter(reshade::api::effect_runtime *runtime) {
+    if (inter_file_size() > 0)
+        reshade::set_config_value(runtime, "STYLE", "EditorFont", to_utf8(inter_path().wstring()).c_str());
+}
 // Names of the fonts in ReShade's atlas, for the Menu font card when Inter is missing.
 std::string atlas_font_names() {
     std::string out;
@@ -202,28 +215,6 @@ ImFont *find_inter_font() {
 // ---------------------------------------------------------------------------
 // Scale + style
 // ---------------------------------------------------------------------------
-float auto_ui_scale(reshade::api::effect_runtime *runtime) {
-    float height = ImGui::GetIO().DisplaySize.y;
-    if (runtime) {
-        uint32_t w = 0, h = 0;
-        runtime->get_screenshot_width_and_height(&w, &h);
-        if (h >= 360)
-            height = static_cast<float>(h);
-    }
-    if (height <= 0.0f)
-        return 1.0f;
-    // 1080p -> 1.00x, 1440p -> 1.25x, 2160p (4K) -> 1.75x.
-    if (height < 1080.0f)
-        return std::clamp(0.85f + 0.15f * (height / 1080.0f), 0.85f, 1.0f);
-    return std::clamp(1.0f + (height - 1080.0f) / 1440.0f, 1.0f, 2.0f);
-}
-
-float resolve_ui_scale(const Settings &settings, reshade::api::effect_runtime *runtime) {
-    if (settings.ui_scale >= 0.75f && settings.ui_scale <= 2.0f)
-        return settings.ui_scale;
-    return auto_ui_scale(runtime);
-}
-
 float reshade_font_scale() {
     const auto &st = ImGui::GetStyle();
     const float scale = st.FontScaleMain * st.FontScaleDpi;
@@ -507,6 +498,8 @@ void live_text(const char *id, const std::string &text, ImVec4 col, float font_s
     auto &r = reserved[key];
     if (std::abs(r.x - w) > 0.5f)
         r = ImVec2(w, 0.0f);
+    // One group, so a tooltip() after this covers the text and not the empty space kept below it.
+    ImGui::BeginGroup();
     const float start = ImGui::GetCursorPosY();
     const float h = tab_wrapped(col, text);
     ImGui::PopFont();
@@ -515,6 +508,7 @@ void live_text(const char *id, const std::string &text, ImVec4 col, float font_s
         ImGui::SetCursorPosY(start + r.y);
         ImGui::Dummy(ImVec2(0.0f, 0.0f));
     }
+    ImGui::EndGroup();
 }
 
 void section_label(const char *text) {
@@ -714,18 +708,31 @@ void badge(const std::string &text, ImVec4 bg, ImVec4 fg, ImVec4 border) {
     push_font(g.font * 0.88f);
     const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
     ImVec2 p = ImGui::GetCursorScreenPos();
-    const ImVec2 sz(ts.x + 20.0f * s, ts.y + 8.0f * s);
-    const float pad = ImGui::GetStyle().WindowPadding.x;
-    const float right = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - pad;
-    if (p.x + sz.x > right && p.x > ImGui::GetWindowPos().x + pad + 1.0f) {
+    ImVec2 sz(ts.x + 20.0f * s, ts.y + 8.0f * s);
+    const float radius = sz.y * 0.5f;
+    const float right = content_right();
+    if (p.x + sz.x > right && p.x > ImGui::GetWindowPos().x + ImGui::GetStyle().WindowPadding.x + 1.0f) {
         ImGui::NewLine();
         p = ImGui::GetCursorScreenPos();
     }
     auto *dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), u32(bg), sz.y * 0.5f);
+    const ImVec2 text_pos(p.x + 10.0f * s, p.y + 4.0f * s);
+    // Text wider than the whole line gets a taller badge with wrapped text.
+    const bool wraps = p.x + sz.x > right;
+    std::vector<std::pair<const char *, const char *>> lines;
+    if (wraps) {
+        const float room = std::max(1.0f, right - p.x);
+        lines = tab_wrap(text.c_str(), std::max(1.0f, room - 20.0f * s));
+        sz = ImVec2(room, ts.y * float(lines.size()) + 8.0f * s);
+    }
+    dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), u32(bg), radius);
     if (border.w > 0)
-        dl->AddRect(p, ImVec2(p.x + sz.x, p.y + sz.y), u32(border), sz.y * 0.5f, 0, 1.0f);
-    dl->AddText(ImVec2(p.x + 10.0f * s, p.y + 4.0f * s), u32(fg), text.c_str());
+        dl->AddRect(p, ImVec2(p.x + sz.x, p.y + sz.y), u32(border), radius, 0, 1.0f);
+    if (wraps)
+        for (size_t i = 0; i < lines.size(); ++i)
+            tab_draw(dl, ImVec2(text_pos.x, text_pos.y + ts.y * float(i)), u32(fg), lines[i].first, lines[i].second);
+    else
+        dl->AddText(text_pos, u32(fg), text.c_str());
     ImGui::PopFont();
     ImGui::Dummy(sz);
 }
@@ -809,6 +816,9 @@ bool value_field(const char *display, double &val, double lo, double hi, int dec
         ImGui::PopStyleVar();
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             e.id = 0;
+            // Esc cancels; without this the rounded number shown in the field would be applied.
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                return false;
             char *end = nullptr;
             const double d = std::strtod(e.buf, &end);
             if (end != e.buf) {
@@ -1118,6 +1128,32 @@ void stat_box_grid(const std::vector<std::pair<const char *, std::string>> &item
     }
 }
 
+float button_width(const char *label) {
+    return ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2;
+}
+// Places the next item on the current line if `width` still fits there, otherwise on the next line.
+void same_line_if_fits(float width) {
+    ImGui::SameLine();
+    if (ImGui::GetContentRegionAvail().x < width - 1.0f) // tolerance for rounded positions
+        ImGui::NewLine();
+}
+// Profile slot dropdown with room for its two buttons behind it. When that would squeeze the dropdown,
+// it gets the whole line and the buttons go below.
+void slot_combo(const char *id, int *slot, const char *load, const char *save) {
+    const char *slots[]{"Profile 1", "Profile 2", "Profile 3", "Profile 4",
+                        "Profile 5", "Profile 6", "Profile 7", "Profile 8"};
+    const float room = ImGui::GetContentRegionAvail().x - button_width(load) - button_width(save) -
+                       ImGui::GetStyle().ItemSpacing.x * 2;
+    const float least = button_width(slots[0]) + ImGui::GetFrameHeight();
+    ImGui::SetNextItemWidth(room >= least ? room : -FLT_MIN);
+    ImGui::Combo(id, slot, slots, IM_ARRAYSIZE(slots));
+}
+
+// Status tile dots follow the accent while healthy; warnings and errors keep their fixed colors.
+ImVec4 health_dot(overlay_ui::Health h) {
+    return h == overlay_ui::Health::Warn ? C::Warn : h == overlay_ui::Health::Error ? C::Err : g.t.accent;
+}
+
 // Status line with a leading dot.
 void status_line(const std::string &text, bool ok) {
     const float s = g.s;
@@ -1313,6 +1349,8 @@ bool nr_shortcut(Settings &s, reshade::api::effect_runtime *rt) {
             for (const auto &key : keys)
                 if (ImGui::Selectable(key.name.c_str(), key.code == s.nr_toggle_key)) {
                     s.nr_toggle_key = key.code;
+                    if (!key.code)
+                        s.nr_toggle_modifiers = 0; // same as Backspace while binding
                     key_capture() = {};
                     changed = true;
                 }
@@ -1393,9 +1431,9 @@ std::string key_name(unsigned code, unsigned mods) {
     else if (code == VK_DIVIDE) k = "Numpad /";
     else {
         // Other keys (e.g. ; ' [ ] on the user's keyboard layout): ask Windows for the name.
-        char buf[64]{};
-        const LONG sc = LONG(MapVirtualKeyA(code, MAPVK_VK_TO_VSC)) << 16;
-        k = sc && GetKeyNameTextA(sc, buf, sizeof(buf)) > 0 ? std::string(buf) : "Key " + std::to_string(code);
+        wchar_t buf[64]{};
+        const LONG sc = LONG(MapVirtualKeyW(code, MAPVK_VK_TO_VSC)) << 16;
+        k = sc && GetKeyNameTextW(sc, buf, int(std::size(buf))) > 0 ? to_utf8(buf) : "Key " + std::to_string(code);
     }
     return std::string(mods & 1 ? "Ctrl+" : "") + (mods & 2 ? "Shift+" : "") + (mods & 4 ? "Alt+" : "") + k;
 }
@@ -1403,42 +1441,13 @@ std::string key_name(unsigned code, unsigned mods) {
 // Width of the UI scale combo: its longest entry plus padding and the arrow button.
 float ui_scale_width(reshade::api::effect_runtime *runtime) {
     char longest[32]{};
-    std::snprintf(longest, sizeof(longest), "Auto (%.0f%%)", double(auto_ui_scale(runtime) * 100.0f));
+    std::snprintf(longest, sizeof(longest), "Auto (%.0f%%)", double(overlay_ui::auto_ui_scale(runtime) * 100.0f));
     const float text = std::max(ImGui::CalcTextSize(longest).x, ImGui::CalcTextSize("200%").x);
     return text + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetFrameHeight() + 4.0f * g.s;
 }
 
 bool ui_scale_selector(Settings &settings, reshade::api::effect_runtime *runtime) {
-    struct Option { float value; const char *label; };
-    static constexpr Option options[]{
-        {0.0f, "Auto"}, {0.75f, "75%"}, {0.90f, "90%"}, {1.00f, "100%"},
-        {1.15f, "115%"}, {1.25f, "125%"}, {1.50f, "150%"}, {1.75f, "175%"}, {2.00f, "200%"}
-    };
-    char preview[32]{};
-    if (settings.ui_scale <= 0.0f)
-        std::snprintf(preview, sizeof(preview), "Auto (%.0f%%)", double(auto_ui_scale(runtime) * 100.0f));
-    else
-        std::snprintf(preview, sizeof(preview), "%.0f%%", double(settings.ui_scale * 100.0f));
-    bool changed = false;
-    ImGui::SetNextItemWidth(ui_scale_width(runtime));
-    if (ImGui::BeginCombo("##xiv_scale", preview)) {
-        for (const auto &opt : options) {
-            const bool selected = (opt.value == 0.0f && settings.ui_scale <= 0.0f) ||
-                                  (opt.value > 0.0f && std::abs(settings.ui_scale - opt.value) < 0.02f);
-            char item[32]{};
-            if (opt.value == 0.0f)
-                std::snprintf(item, sizeof(item), "Auto (%.0f%%)", double(auto_ui_scale(runtime) * 100.0f));
-            else
-                std::snprintf(item, sizeof(item), "%s", opt.label);
-            if (ImGui::Selectable(item, selected)) {
-                settings.ui_scale = opt.value;
-                changed = true;
-            }
-            if (selected)
-                ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
+    const bool changed = overlay_ui::ui_scale_combo(settings, runtime, "##xiv_scale", ui_scale_width(runtime));
     tooltip("Scales XIVRender's text and controls for 1080p, 1440p, or 4K displays. Auto adapts to output height.");
     return changed;
 }
@@ -1524,6 +1533,13 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
 
     static std::string save_message;
     static bool has_unsaved_changes = false;
+    // save_message holds the result of the last action; the reminder stays until the settings are saved.
+    const auto footer_message = [&] {
+        if (!has_unsaved_changes)
+            return save_message;
+        return save_message + (save_message.empty() ? "" : " ") +
+               "Changes applied live. Click Save settings to keep them across restarts.";
+    };
     static int section = DlssPreviews;
     // Keep the same page when switching from Classic; Appearance (Modern only) isn't shared.
     if (overlay_ui::layout_switched_to(1) && overlay_ui::shared_tab() >= 0 && overlay_ui::shared_tab() < Appearance)
@@ -1533,29 +1549,17 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     if (overlay_ui::layout_switch_pending()) {
         overlay_ui::layout_switch_pending() = false;
         has_unsaved_changes = true;
-        save_message = "Changes applied live. Click Save settings to keep them across restarts.";
+        save_message.clear();
     }
 
     g.t = make_theme(settings.ui_accent);
     ImFont *menu_font = settings.ui_font == 1 ? find_inter_font() : nullptr;
-    StyleScope style(resolve_ui_scale(settings, runtime), menu_font);
+    StyleScope style(overlay_ui::resolve_ui_scale(settings, runtime), menu_font);
     const float s = g.s;
 
     bool changed = false;
 
-    const bool phase_missing = !rest::phase_module();
-    const bool phase_inverted = !phase_missing &&
-        (GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64") ||
-         GetModuleHandleW(L"ReshadeEffectShaderToggler.addon")) &&
-        !rest::bridge_ready();
-    const bool fg_issue = settings.fg.enabled && settings.fg.backend != FrameGeneration::Off &&
-                          (fg_state.failure_category != FailureCategory::None || !fg_state.last_error.empty());
-    const bool nr_issue = settings.nr.enabled &&
-                          (nr_status.failed || nr_status.failure_category != FailureCategory::None);
-    const bool hdr_issue = bool(hdr_health);
-    const bool preview_issue = settings.preview.dlss && preview_health.failed;
-    const bool any_issue = status.conflict || phase_missing || phase_inverted ||
-                           fg_issue || nr_issue || hdr_issue || preview_issue;
+    const auto issues = overlay_ui::find_issues(settings, status, fg_state, nr_status, hdr_health, preview_health);
 
     // Root area fills the add-on tab with the dark background.
     ImGui::PushStyleColor(ImGuiCol_ChildBg, C::Bg);
@@ -1608,7 +1612,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         ImGui::PopFont();
         ImGui::SameLine();
         ImGui::SetCursorPosY(title_y + g.font * 0.3f);
-        ImGui::TextDisabled("v0.4.93");
+        ImGui::TextDisabled("v%s", overlay_ui::menu_version);
         ImGui::EndGroup();
         const float title_end = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
         const float switch_w = overlay_ui::layout_switch_width(s);
@@ -1640,111 +1644,6 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
 
     // --- Status tiles ---------------------------------------------------------
     {
-        std::string dlss_v = "Waiting", dlss_sub = "Waiting for DLSS";
-        bool dlss_on = false;
-        ImVec4 dlss_dot = g.t.accent;
-        const char *quality_names[] = {"Native / DLAA", "Ultra Quality", "Quality", "Balanced",
-                                       "Performance",   "Ultra Performance", "Game / native DRS"};
-        if (status.conflict) {
-            dlss_v = "Conflict";
-            dlss_sub = "See Attention needed";
-            dlss_dot = C::Err;
-            dlss_on = true;
-        } else if (status.evaluated_resolution) {
-            dlss_v = std::to_string(status.render_width) + "x" + std::to_string(status.render_height) + " -> " +
-                     std::to_string(status.output_width) + "x" + std::to_string(status.output_height);
-            dlss_sub = quality_names[std::clamp(int(settings.dlss.quality), 0, 6)];
-            dlss_on = true;
-        } else if (status.native_dlss_hooks) {
-            dlss_v = "Ready";
-            dlss_dot = C::Warn;
-            dlss_on = true;
-        }
-
-        std::string fg_v = "Off", fg_sub = "Frame generation off";
-        bool fg_on = false;
-        ImVec4 fg_dot = g.t.accent;
-        if (fg_issue) {
-            fg_v = fg_state.retries_exhausted ? "Failed" : "Retrying";
-            fg_dot = fg_state.retries_exhausted ? C::Err : C::Warn;
-            fg_on = true;
-        } else if (settings.fg.enabled && settings.fg.backend != FrameGeneration::Off) {
-            fg_on = true;
-            if (fg_state.available && fg_state.rate_measured) {
-                char buf[48]{};
-                if (fg_state.native_dynamic && fg_state.observed_ratio >= 1.0)
-                    std::snprintf(buf, sizeof(buf), "%.1fX  %.0f FPS", double(fg_state.observed_ratio), double(fg_state.displayed_fps));
-                else
-                    std::snprintf(buf, sizeof(buf), "%uX  %.0f FPS", fg_state.factor, double(fg_state.displayed_fps));
-                fg_v = buf;
-                std::snprintf(buf, sizeof(buf), "Real %.0f FPS", double(fg_state.real_fps));
-                fg_sub = buf;
-                if (!fg_state.latency_name.empty())
-                    fg_sub += "  -  " + fg_state.latency_name;
-            } else if (fg_state.available) {
-                fg_v = std::to_string(fg_state.factor) + "X";
-                fg_sub = "Measuring output rate";
-            } else {
-                fg_v = "Starting";
-                fg_dot = C::Warn;
-                fg_sub = "Waiting for presentation";
-            }
-        }
-
-        std::string nr_v = "Off";
-        bool nr_on = false;
-        ImVec4 nr_dot = g.t.accent;
-        if (nr_issue) {
-            nr_v = nr_status.retries_exhausted ? "Failed" : "Retrying";
-            nr_dot = nr_status.retries_exhausted ? C::Err : C::Warn;
-            nr_on = true;
-        } else if (settings.nr.enabled) {
-            nr_on = true;
-            if (nr_status.paused) {
-                nr_v = "Paused";
-                nr_dot = C::Warn;
-            } else if (nr_status.active) {
-                if (nr_status.gpu_timing_valid) {
-                    char buf[48]{};
-                    std::snprintf(buf, sizeof(buf), "%u %s (+%.1f ms)", nr_status.passes,
-                                  nr_status.passes == 1 ? "pass" : "passes", nr_status.effective_ms);
-                    nr_v = buf;
-                } else {
-                    nr_v = std::to_string(nr_status.passes) + (nr_status.passes == 1 ? " pass" : " passes");
-                }
-            } else {
-                nr_v = "Loading";
-                nr_dot = C::Warn;
-            }
-        }
-        const std::string nr_sub = "Toggle key " + key_name(settings.nr_toggle_key, settings.nr_toggle_modifiers);
-
-        std::string hdr_v = "Off", hdr_sub = "Scene HDR off";
-        bool hdr_on = false;
-        ImVec4 hdr_dot = g.t.accent;
-        if (hdr_issue) {
-            hdr_v = "Failed";
-            hdr_dot = C::Err;
-            hdr_on = true;
-        } else if (lightwarden::hdr_deferred() || hdr::external_passthrough()) {
-            hdr_v = lightwarden::present() ? "Lightwarden" : "External HDR";
-            hdr_sub = "Passthrough active";
-            hdr_dot = C::Ok;
-            hdr_on = true;
-        } else if (hdr::active()) {
-            const auto opt = hdr::options();
-            hdr_v = opt.output == HdrOutput::ScRgb16Float ? "scRGB" : "HDR10 PQ";
-            char buf[48]{};
-            std::snprintf(buf, sizeof(buf), "%.0f nits peak  -  %.0f paper white", double(opt.peak_nits),
-                          double(opt.paper_white_nits));
-            hdr_sub = buf;
-            hdr_on = true;
-        } else if (settings.hdr.enabled) {
-            hdr_v = "Pending";
-            hdr_dot = C::Warn;
-            hdr_on = true;
-        }
-
         struct TileSpec {
             const char *label;
             std::string value;
@@ -1752,12 +1651,17 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
             ImVec4 dot;
             bool on;
         };
-        const TileSpec tiles[4]{
-            {"DLSS", dlss_v, dlss_sub, dlss_dot, dlss_on},
-            {"FRAME GEN", fg_v, fg_sub, fg_dot, fg_on},
-            {"NEURAL RENDERING", nr_v, nr_sub, nr_dot, nr_on},
-            {"HDR", hdr_v, hdr_sub, hdr_dot, hdr_on},
+        const auto tile = [&](const char *label, const overlay_ui::StatusItem &item) {
+            return TileSpec{label, item.rate.empty() ? item.value : item.value + "  " + item.rate, item.detail,
+                            health_dot(item.health), item.health != overlay_ui::Health::Idle};
         };
+        TileSpec tiles[4]{
+            tile("DLSS", overlay_ui::dlss_item(settings, status)),
+            tile("FRAME GEN", overlay_ui::fg_item(settings, issues, fg_state)),
+            tile("NEURAL RENDERING", overlay_ui::nr_item(settings, issues, nr_status)),
+            tile("HDR", overlay_ui::hdr_item(settings, issues)),
+        };
+        tiles[2].sub = "Toggle key " + key_name(settings.nr_toggle_key, settings.nr_toggle_modifiers);
         const float w = ImGui::GetContentRegionAvail().x;
         const float gp = 10.0f * s;
         float needed_tile_w = 0.0f;
@@ -1788,34 +1692,21 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
 
         const auto gpu = gpu_telemetry::sample();
         const auto vguard = vram_guard::stats();
-        const double live_real_fps =
-            (fg_state.available && fg_state.rate_measured && fg_state.real_fps > 0.0) ? fg_state.real_fps
-                                                                                      : double(status.real_fps);
-        const bool fg_fps_active =
-            settings.fg.enabled && settings.fg.backend != FrameGeneration::Off &&
-            fg_state.available && fg_state.rate_measured && fg_state.displayed_fps > 0.0;
-        const bool show_telemetry_bar = gpu.available || live_real_fps > 0.0 || fg_fps_active;
+        const auto fps = overlay_ui::live_fps(settings, status, fg_state);
+        const bool show_telemetry_bar = gpu.available || fps.real > 0.0 || fps.fg_active;
         if (show_telemetry_bar) {
-            ImVec4 gpu_dot = g.t.accent;
-            if ((gpu.has_temperature && gpu.temperature_c >= 85.0f) ||
-                (gpu.has_vram && gpu.vram_pressure >= 0.96f))
-                gpu_dot = C::Err;
-            else if ((gpu.has_temperature && gpu.temperature_c >= 75.0f) ||
-                     (gpu.has_vram && gpu.vram_pressure >= 0.85f))
-                gpu_dot = C::Warn;
+            const ImVec4 gpu_dot = health_dot(overlay_ui::gpu_health(gpu));
             std::string fps_line;
             std::string hw_line;
             char buf[80]{};
-            if (live_real_fps > 0.0) {
-                std::snprintf(buf, sizeof(buf), "Real %.0f FPS", live_real_fps);
+            if (fps.real > 0.0) {
+                std::snprintf(buf, sizeof(buf), "Real %.0f FPS", fps.real);
                 fps_line += buf;
             }
-            if (fg_fps_active) {
+            if (fps.fg_active) {
                 if (!fps_line.empty()) fps_line += "  |  ";
-                if (fg_state.native_dynamic && fg_state.observed_ratio >= 1.0)
-                    std::snprintf(buf, sizeof(buf), "FG %.0f FPS (%.1fX)", double(fg_state.displayed_fps), double(fg_state.observed_ratio));
-                else
-                    std::snprintf(buf, sizeof(buf), "FG %.0f FPS (%uX)", double(fg_state.displayed_fps), fg_state.factor);
+                std::snprintf(buf, sizeof(buf), "FG %.0f FPS (%s)", fg_state.displayed_fps,
+                              overlay_ui::fg_factor_text(fg_state).c_str());
                 fps_line += buf;
             }
             if (gpu.has_temperature) {
@@ -1933,38 +1824,39 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     }
 
     // --- Attention card ------------------------------------------------------
-    if (any_issue) {
-        const bool severe = status.conflict || phase_missing || (fg_issue && fg_state.retries_exhausted) ||
-                            (nr_issue && nr_status.retries_exhausted) || hdr_issue;
+    if (issues.any()) {
+        const bool severe = status.conflict || issues.phase_missing || (issues.fg && fg_state.retries_exhausted) ||
+                            (issues.nr && nr_status.retries_exhausted) || issues.hdr || issues.phase_inverted ||
+                            (issues.preview && preview_health.retries_exhausted);
         card("##xiv_alert", "Attention needed", [&] {
             if (status.conflict) {
                 const auto d = diagnose_failure(status.message);
                 draw_issue_callout("Startup", d.category, status.message, d.remediation, 0, 0, true);
             }
-            if (phase_missing) {
+            if (issues.phase_missing) {
                 draw_issue_callout("HUD isolation", FailureCategory::MissingOrCorruptFile,
                                    "00_XIVRenderPhase.addon64 is not loaded.",
                                    "Install 00_XIVRenderPhase.addon64 beside XIVRender.addon64 and restart the game.",
                                    0, 0, true);
-            } else if (phase_inverted) {
+            } else if (issues.phase_inverted) {
                 draw_issue_callout("HUD isolation", FailureCategory::ConfigurationConflict,
                                    "ReshadeEffectShaderToggler loaded before 00_XIVRenderPhase.addon64.",
                                    "Ensure 00_XIVRenderPhase.addon64 loads before ReshadeEffectShaderToggler in ReShade.",
                                    0, 0, true);
             }
-            if (fg_issue)
+            if (issues.fg)
                 draw_issue_callout("Frame Generation", fg_state.failure_category,
-                                   !fg_state.last_error.empty() ? fg_state.last_error : fg_state.transition,
+                                   overlay_ui::fg_error_text(fg_state),
                                    fg_state.failure_remediation, fg_state.retry_attempts, fg_state.max_retries,
                                    fg_state.retries_exhausted, "Retry FG##top", &fg::retry);
-            if (nr_issue)
+            if (issues.nr)
                 draw_issue_callout("Neural Rendering", nr_status.failure_category, nr_status.message,
                                    nr_status.failure_remediation, nr_status.retry_attempts, nr_status.max_retries,
                                    nr_status.retries_exhausted, "Retry NR##top", &native_nr::retry);
-            if (hdr_issue)
+            if (issues.hdr)
                 draw_issue_callout("HDR", hdr_health.category, hdr_health.detail, hdr_health.remediation,
                                    0, 0, true, "Retry HDR##top", &hdr::retry);
-            if (preview_issue)
+            if (issues.preview)
                 draw_issue_callout("Character Preview", preview_health.category, preview_health.detail,
                                    preview_health.remediation, preview_health.retry_attempts,
                                    preview_health.max_retries, preview_health.retries_exhausted,
@@ -1975,18 +1867,26 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     }
 
     // --- Body: sidebar + content ----------------------------------------------
-    // Footer height: one row of buttons, plus extra lines when the message has
+    // Footer height: the rows of buttons, plus extra lines when the message has
     // to wrap below them (estimated from the measured text).
-    float footer_h = ImGui::GetFrameHeight() + 12.0f * s + ImGui::GetStyle().ItemSpacing.y * 3.0f + 2.0f;
-    if (!save_message.empty()) {
-        const auto &st = ImGui::GetStyle();
-        float buttons = st.ItemSpacing.x * 2 + 16.0f * s;
-        for (const char *b : {"Save settings", "Check runtime files", "Copy rendering status"})
-            buttons += ImGui::CalcTextSize(b).x + st.FramePadding.x * 2;
-        const float avail = ImGui::GetContentRegionAvail().x;
-        const float msg = ImGui::CalcTextSize(save_message.c_str()).x;
-        if (buttons + msg > avail)
-            footer_h += ImGui::GetTextLineHeightWithSpacing() * std::ceil(msg / std::max(1.0f, avail));
+    const auto &footer_style = ImGui::GetStyle();
+    const float footer_w = ImGui::GetContentRegionAvail().x;
+    int footer_rows = 1;
+    float footer_x = 0.0f; // end of the last button
+    for (const char *b : {"Save settings", "Check runtime files", "Copy rendering status"}) {
+        const float bw = button_width(b);
+        if (footer_x > 0.0f && footer_x + footer_style.ItemSpacing.x + bw > footer_w) {
+            ++footer_rows;
+            footer_x = 0.0f;
+        }
+        footer_x += (footer_x > 0.0f ? footer_style.ItemSpacing.x : 0.0f) + bw;
+    }
+    float footer_h = ImGui::GetFrameHeight() * float(footer_rows) +
+                     footer_style.ItemSpacing.y * float(footer_rows + 2) + 12.0f * s + 2.0f;
+    if (const std::string message = footer_message(); !message.empty()) {
+        if (footer_x + 16.0f * s + tab_width(message.c_str()) > footer_w)
+            footer_h += ImGui::GetFontSize() * float(tab_wrap(message.c_str(), std::max(1.0f, footer_w)).size()) +
+                        footer_style.ItemSpacing.y;
     }
     // The body is never shorter than the sidebar, so every page stays reachable.
     const float nav_row_h = std::max(36.0f * s, g.font + 18.0f * s);
@@ -2048,7 +1948,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
             if (!status.evaluations)
                 colored_wrapped(C::WarnText, "Enable DLSS in FFXIV's graphics settings to use these controls.");
             const std::string state = rendering_status::dlss(status, GetTickCount64());
-            if (status.evaluated_resolution) badge_on(state); else badge_off(state);
+            if (rendering_status::dlss_recent(status, GetTickCount64())) badge_on(state); else badge_off(state);
             if (!status.dlss_frame.empty()) {
                 ImGui::SameLine();
                 badge_soft(status.dlss_frame);
@@ -2057,22 +1957,29 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                 live_text("##dlss_message", status.message, C::Muted);
             gap(2);
             if (status.evaluated_resolution) {
-                if (ImGui::BeginTable("##dlss_res", 4, ImGuiTableFlags_SizingStretchSame)) {
-                    auto cell = [](const char *k, const std::string &v) {
-                        ImGui::TableNextColumn();
-                        section_label(k);
-                        ImGui::TextUnformatted(v.c_str());
-                    };
+                std::string bias = "-";
+                if (settings.dlss.automatic_mip_bias && status.render_width && status.display_width) {
                     char buf[48]{};
-                    cell("Input", std::to_string(status.render_width) + " x " + std::to_string(status.render_height));
-                    cell("Output", std::to_string(status.output_width) + " x " + std::to_string(status.output_height));
-                    if (settings.dlss.automatic_mip_bias && status.render_width && status.display_width) {
-                        std::snprintf(buf, sizeof(buf), "%.5f", double(status.mip_bias));
-                        cell("Texture bias", buf);
-                    } else {
-                        cell("Texture bias", "-");
+                    std::snprintf(buf, sizeof(buf), "%.5f", double(status.mip_bias));
+                    bias = buf;
+                }
+                const std::pair<const char *, std::string> cells[]{
+                    {"Input", std::to_string(status.render_width) + " x " + std::to_string(status.render_height)},
+                    {"Output", std::to_string(status.output_width) + " x " + std::to_string(status.output_height)},
+                    {"Texture bias", bias},
+                    {"Jitter phases", status.jitter_phases ? std::to_string(status.jitter_phases) : "-"}};
+                float cell_w = 0.0f;
+                for (const auto &[label, value] : cells)
+                    cell_w = std::max({cell_w, ImGui::CalcTextSize(label).x, ImGui::CalcTextSize(value.c_str()).x});
+                cell_w += ImGui::GetStyle().CellPadding.x * 2 + 2.0f;
+                const float room = ImGui::GetContentRegionAvail().x;
+                const int columns = room >= cell_w * 4 ? 4 : room >= cell_w * 2 ? 2 : 1;
+                if (ImGui::BeginTable("##dlss_res", columns, ImGuiTableFlags_SizingStretchSame)) {
+                    for (const auto &[label, value] : cells) {
+                        ImGui::TableNextColumn();
+                        section_label(label);
+                        ImGui::TextUnformatted(value.c_str());
                     }
-                    cell("Jitter phases", status.jitter_phases ? std::to_string(status.jitter_phases) : "-");
                     ImGui::EndTable();
                 }
                 muted("Measured from last successful DLSS frame");
@@ -2242,11 +2149,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                                       "Borderless). Prevents exclusive-fullscreen mode switches that disable XeFG/DLSS-G "
                                       "or break overlays. Applies live and on startup.");
 
-                    int fg_limit = settings.fg.backend == FrameGeneration::FsrFG ? (settings.fg.fsr_mfg ? 6 : 2)
-                                 : settings.fg.backend == FrameGeneration::XeFG  ? (settings.fg.xefg_unlock ? 6 : 4)
-                                                                                 : 6;
-                    if (fg_state.available && fg_state.provider == settings.fg.backend && fg_state.maximum >= 2)
-                        fg_limit = std::clamp(int(fg_state.maximum), 2, 6);
+                    const int fg_limit = overlay_ui::fg_factor_limit(settings, fg_state);
                     if (settings.fg.backend != FrameGeneration::Off) {
                         section_label("FG multiplier");
                         tooltip("Choosing a multiplier switches to manual control. Enable Dynamic frame generation to "
@@ -2375,7 +2278,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
             if (fg_state.available) badge_on(fg_state.message); else badge_off(fg_state.message);
             if (!fg_state.transition.empty())
                 muted(fg_state.transition.c_str());
-            if (!fg_state.last_error.empty())
+            if (issues.fg_error && !fg_state.last_error.empty())
                 draw_issue_callout("Frame Generation", fg_state.failure_category, fg_state.last_error,
                                    fg_state.failure_remediation, fg_state.retry_attempts, fg_state.max_retries,
                                    fg_state.retries_exhausted, "Retry FG", &fg::retry);
@@ -2443,10 +2346,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                                         "Stabilizes PreSR residual edits (and Post-SR when the filter above is enabled) "
                                         "using motion, depth and clean-scene history.");
                     section_label("NR version");
-                    const bool is_310_8 = settings.nr.runtime_id == "310.8-compat" ||
-                                          settings.nr.runtime_id == "310.8" ||
-                                          settings.nr.runtime_id == "310.8.0";
-                    int nr_version = is_310_8 ? 1 : 0;
+                    int nr_version = overlay_ui::nr_runtime_is_310_8(settings) ? 1 : 0;
                     const char *vtip = "Changes live. The previous model retires safely before the selected version loads.";
                     if (segmented("##nrver", {{"310.9.16", "compatibility", true, vtip}, {"310.8.0", "compatibility", true, vtip}},
                                   nr_version)) {
@@ -2649,14 +2549,9 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         card("##xiv_nr_prof", "Saved NR profiles", [&] {
             static int nr_slot = 0;
             static std::string nr_slot_msg;
-            const char *slots[]{"Profile 1", "Profile 2", "Profile 3", "Profile 4",
-                                "Profile 5", "Profile 6", "Profile 7", "Profile 8"};
             section_label("Profile slot");
-            const float bw1 = ImGui::CalcTextSize("Load NR profile").x + ImGui::GetStyle().FramePadding.x * 2;
-            const float bw2 = ImGui::CalcTextSize("Save NR profile").x + ImGui::GetStyle().FramePadding.x * 2;
-            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - bw1 - bw2 - ImGui::GetStyle().ItemSpacing.x * 2);
-            ImGui::Combo("##nrslot", &nr_slot, slots, IM_ARRAYSIZE(slots));
-            ImGui::SameLine();
+            slot_combo("##nrslot", &nr_slot, "Load NR profile", "Save NR profile");
+            same_line_if_fits(button_width("Load NR profile"));
             if (button_primary("Load NR profile")) {
                 std::string error;
                 if (load_nr_slot(unsigned(nr_slot + 1), settings.nr, error)) {
@@ -2667,7 +2562,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                 }
             }
             tooltip("Loads NR tuning and performance choices. Keeps runtime, enabled state and focus behavior.");
-            ImGui::SameLine();
+            same_line_if_fits(button_width("Save NR profile"));
             if (button_outline("Save NR profile")) {
                 std::string error;
                 nr_slot_msg = save_nr_slot(unsigned(nr_slot + 1), settings.nr, error) ? "NR profile saved." : error;
@@ -2713,7 +2608,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                         }
                     }
                     live_text("##hdr_status", hdr::status(), C::Muted, 0.86f);
-                    if (hdr_issue)
+                    if (issues.hdr)
                         draw_issue_callout("HDR", hdr_health.category, hdr_health.detail, hdr_health.remediation,
                                            0, 0, true, "Retry HDR", &hdr::retry);
                     if (lightwarden::hdr_deferred() || hdr::external_passthrough())
@@ -2804,14 +2699,9 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
 
         card("##xiv_profiles", "Whole-settings profiles", [&] {
             static int full_slot = 0;
-            const char *slots[]{"Profile 1", "Profile 2", "Profile 3", "Profile 4",
-                                "Profile 5", "Profile 6", "Profile 7", "Profile 8"};
             section_label("Slot");
-            const float bw1 = ImGui::CalcTextSize("Load profile").x + ImGui::GetStyle().FramePadding.x * 2;
-            const float bw2 = ImGui::CalcTextSize("Save profile").x + ImGui::GetStyle().FramePadding.x * 2;
-            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - bw1 - bw2 - ImGui::GetStyle().ItemSpacing.x * 2);
-            ImGui::Combo("##fullslot", &full_slot, slots, IM_ARRAYSIZE(slots));
-            ImGui::SameLine();
+            slot_combo("##fullslot", &full_slot, "Load profile", "Save profile");
+            same_line_if_fits(button_width("Load profile"));
             if (button_primary("Load profile")) {
                 std::string error;
                 if (load_full_slot(unsigned(full_slot + 1), settings, error))
@@ -2821,7 +2711,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
             }
             tooltip("Applies every XIVRender setting, including the NR shortcut. Save settings to use this profile at "
                     "startup.");
-            ImGui::SameLine();
+            same_line_if_fits(button_width("Save profile"));
             if (button_outline("Save profile")) {
                 std::string error;
                 save_message = save_full_slot(unsigned(full_slot + 1), settings, error) ? "Settings profile saved." : error;
@@ -2835,7 +2725,13 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     // =========================================================================
     case Diagnostics: {
         card("##xiv_diag", "Runtime & pipeline diagnostics", [&] {
-            badge_on("State: " + status.phase);
+            const std::string state = "State: " + status.phase;
+            if (status.conflict)
+                badge(state, C::ErrBg, C::ErrText, C::ErrBorder);
+            else if (status.native_dlss_hooks)
+                badge_on(state);
+            else
+                badge_off(state);
             ImGui::SameLine();
             if (status.native_dlss_hooks) badge_soft("DLSS hooks: Ready"); else badge_off("DLSS hooks: Not active");
             ImGui::SameLine();
@@ -3039,20 +2935,23 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                     if (segmented("##menufont", {{"ReShade default", "", true, ftip}, {"Inter", "", true, ftip}},
                                   font_choice)) {
                         settings.ui_font = unsigned(font_choice);
-                        if (font_choice == 1) {
-                            const auto path = inter_path();
-                            if (std::filesystem::exists(path))
-                                reshade::set_config_value(runtime, "STYLE", "EditorFont", to_utf8(path.wstring()).c_str());
-                        }
+                        if (font_choice == 1)
+                            request_inter(runtime);
                         changed = true;
                     }
                     if (settings.ui_font == 1) {
-                        if (!std::filesystem::exists(inter_path()))
+                        if (inter_file_size() <= 0)
                             colored_wrapped(C::ErrText, "Inter-Regular.ttf is missing from XIVRender\\fonts. Reinstall "
                                                         "XIVRender's files.");
                         else if (menu_font)
                             status_line("Using Inter.", true);
-                        else {
+                        else if (!inter_requested(runtime)) {
+                            // The choice can come from a settings profile or a copied XIVRender.ini.
+                            colored_wrapped(C::WarnText, "ReShade isn't set up to load Inter yet.");
+                            if (button_primary("Set up Inter"))
+                                request_inter(runtime);
+                            tooltip("Sets ReShade's editor font to Inter. Restart the game afterwards.");
+                        } else {
                             colored_wrapped(C::WarnText, "Restart the game to load Inter. ReShade loads fonts at startup.");
                             muted(("ReShade has loaded: " + atlas_font_names()).c_str());
                         }
@@ -3095,7 +2994,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     if (changed) {
         request_settings(settings);
         has_unsaved_changes = true;
-        save_message = "Changes applied live. Click Save settings to keep them across restarts.";
+        save_message.clear();
     }
 
     // --- Footer ------------------------------------------------------------------
@@ -3115,45 +3014,28 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                 save_message = "Could not save settings: " + error;
             }
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Check runtime files"))
+        same_line_if_fits(button_width("Check runtime files"));
+        if (ImGui::Button("Check runtime files")) {
             request_rescan();
+            save_message = "Checking runtime files. The result is on the Diagnostics page.";
+        }
         tooltip("Read file versions and availability without reloading libraries.");
-        ImGui::SameLine();
+        same_line_if_fits(button_width("Copy rendering status"));
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.93\n") +
-                rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
-                                          GetTickCount64()) +
-                "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +
-                "\nPreview: " + preview::status();
-            if (nr_status.gpu_timing_valid) {
-                char buf[96]{};
-                std::snprintf(buf, sizeof(buf), "\nNR render latency: +%.2f ms/frame avg (model %.2f ms GPU, %.2f ms CPU)",
-                              nr_status.effective_ms, nr_status.gpu_ms, nr_status.cpu_ms);
-                details += buf;
-            }
-            if (fg_issue)
-                details += std::string("\nFG diagnosis: [") + failure_category_name(fg_state.failure_category) +
-                           "] " + fg_state.last_error;
-            if (nr_issue)
-                details += std::string("\nNR diagnosis: [") + failure_category_name(nr_status.failure_category) +
-                           "] " + nr_status.message;
-            if (hdr_issue)
-                details += std::string("\nHDR diagnosis: [") + failure_category_name(hdr_health.category) + "] " +
-                           hdr_health.detail;
-            ImGui::SetClipboardText(details.c_str());
+            ImGui::SetClipboardText(overlay_ui::copy_status_text(settings, issues, status, fg_state, nr_status,
+                                                                 hdr_health).c_str());
             save_message = "Rendering status copied to clipboard.";
         }
         tooltip("Copy the current rendering state and any failure diagnosis to the clipboard.");
-        if (!save_message.empty()) {
+        if (const std::string message = footer_message(); !message.empty()) {
             // Beside the buttons when it fits, otherwise wrapped on its own line.
             const float room = content_right() - ImGui::GetItemRectMax().x - 16.0f * s;
-            if (ImGui::CalcTextSize(save_message.c_str()).x <= room) {
+            if (tab_width(message.c_str()) <= room) {
                 ImGui::SameLine(0.0f, 16.0f * s);
                 // colored_wrapped draws at the cursor, so move it down to the buttons' text line.
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + ImGui::GetStyle().FramePadding.y);
             }
-            colored_wrapped(has_unsaved_changes ? C::WarnText : C::Muted, save_message);
+            colored_wrapped(has_unsaved_changes ? C::WarnText : C::Muted, message);
         }
     }
 
