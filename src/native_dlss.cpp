@@ -22,6 +22,8 @@
 #include "xivrender/utf8_path.hpp"
 #include <MinHook.h>
 #include <nvsdk_ngx.h>
+#include <d3d11_1.h>
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <windows.h>
 #include <psapi.h>
@@ -31,6 +33,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <cmath>
+#include <cstring>
 #include <vector>
 #include <filesystem>
 #include <fstream>
@@ -85,6 +88,265 @@ struct Feature {
 // successful ReleaseFeature, including addon teardown before game teardown.
 // No COM destruction under the loader lock if the game exits with live handles.
 auto &features = *new std::unordered_map<const NVSDK_NGX_Handle *, Feature>;
+
+struct DlssDeringer {
+    struct FormatInfo {
+        DXGI_FORMAT srv = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT scratch_tex = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT scratch_uav = DXGI_FORMAT_UNKNOWN;
+        bool is_srgb = false;
+    };
+    struct Params {
+        std::uint32_t in_x, in_y, in_w, in_h;
+        std::uint32_t out_x, out_y, out_w, out_h;
+        std::uint32_t out_srgb, pad0, pad1, pad2;
+    };
+    static FormatInfo map_format(DXGI_FORMAT fmt) {
+        switch (fmt) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, false};
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+            return {DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT, false};
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+            return {DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, false};
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, false};
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, false};
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, true};
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            return {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, false};
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            return {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, true};
+        default:
+            return {};
+        }
+    }
+    static ComPtr<ID3DBlob> compile_shader() {
+        static std::once_flag once;
+        static ComPtr<ID3DBlob> cached;
+        std::call_once(once, [] {
+            static constexpr char kSource[] = R"(
+Texture2D<float4> InputColor : register(t0);
+Texture2D<float4> DlssOutput : register(t1);
+RWTexture2D<float4> ScratchOut : register(u0);
+cbuffer Params : register(b0) {
+    uint InBaseX, InBaseY, InWidth, InHeight;
+    uint OutBaseX, OutBaseY, OutWidth, OutHeight;
+    uint OutputIsSrgb, Pad0, Pad1, Pad2;
+};
+float3 linear_to_srgb(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
+    return (c <= 0.0031308) ? lo : hi;
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= OutWidth || id.y >= OutHeight) return;
+    float4 cur = DlssOutput.Load(int3(int(OutBaseX + id.x), int(OutBaseY + id.y), 0));
+    float2 uv = (float2(id.xy) + 0.5) / float2(OutWidth, OutHeight);
+    int2 max_in = int2(int(InWidth) - 1, int(InHeight) - 1);
+    int2 center = clamp(int2(floor(uv * float2(InWidth, InHeight))), int2(0, 0), max_in);
+    float3 lo = float3(3.4e38, 3.4e38, 3.4e38);
+    float3 hi = float3(-3.4e38, -3.4e38, -3.4e38);
+    float3 fallback = float3(0.0, 0.0, 0.0);
+    bool has_valid = false;
+    bool has_center = false;
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy) {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx) {
+            int2 p = clamp(center + int2(dx, dy), int2(0, 0), max_in);
+            float3 s = InputColor.Load(int3(int(InBaseX) + p.x, int(InBaseY) + p.y, 0)).rgb;
+            if (!any(isnan(s) || isinf(s))) {
+                lo = min(lo, s);
+                hi = max(hi, s);
+                if (!has_valid || (dx == 0 && dy == 0 && !has_center)) {
+                    fallback = s;
+                    if (dx == 0 && dy == 0) has_center = true;
+                }
+                has_valid = true;
+            }
+        }
+    }
+    if (has_valid) {
+        if (any(isnan(cur.rgb) || isinf(cur.rgb)))
+            cur.rgb = fallback;
+        else
+            cur.rgb = clamp(cur.rgb, lo, hi);
+    }
+    if (OutputIsSrgb != 0)
+        cur.rgb = linear_to_srgb(cur.rgb);
+    ScratchOut[id.xy] = cur;
+}
+)";
+            ComPtr<ID3DBlob> blob, err;
+            if (SUCCEEDED(D3DCompile(kSource, sizeof(kSource) - 1, "xivrender_dlss_deringer", nullptr, nullptr,
+                                     "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, 0,
+                                     &blob, &err)))
+                cached = std::move(blob);
+            else if (err)
+                log_message(std::string("Post-DLSS anti-ringing shader compile failed: ") +
+                            static_cast<const char *>(err->GetBufferPointer()));
+        });
+        return cached;
+    }
+
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3DDeviceContextState> state;
+    ComPtr<ID3D11ComputeShader> shader;
+    ComPtr<ID3D11Buffer> constants;
+    ComPtr<ID3D11Texture2D> scratch;
+    ComPtr<ID3D11UnorderedAccessView> scratch_uav;
+    DXGI_FORMAT scratch_format = DXGI_FORMAT_UNKNOWN;
+    unsigned scratch_w = 0, scratch_h = 0;
+
+    void reset() {
+        scratch_uav.Reset();
+        scratch.Reset();
+        scratch_format = DXGI_FORMAT_UNKNOWN;
+        scratch_w = scratch_h = 0;
+        constants.Reset();
+        shader.Reset();
+        state.Reset();
+        device.Reset();
+    }
+
+    bool ensure_device(ID3D11Device *dev) {
+        if (!dev) return false;
+        if (device.Get() == dev && shader && constants && state) return true;
+        reset();
+        const auto blob = compile_shader();
+        if (!blob) return false;
+        ComPtr<ID3D11Device1> dev1;
+        if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dev1)))) return false;
+        const D3D_FEATURE_LEVEL fl = dev->GetFeatureLevel();
+        ComPtr<ID3DDeviceContextState> s;
+        if (FAILED(dev1->CreateDeviceContextState(0, &fl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device), nullptr, &s)))
+            return false;
+        ComPtr<ID3D11ComputeShader> cs;
+        if (FAILED(dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs)))
+            return false;
+        D3D11_BUFFER_DESC cb{};
+        cb.ByteWidth = sizeof(Params);
+        cb.Usage = D3D11_USAGE_DYNAMIC;
+        cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        ComPtr<ID3D11Buffer> buf;
+        if (FAILED(dev->CreateBuffer(&cb, nullptr, &buf))) return false;
+        device = dev;
+        state = std::move(s);
+        shader = std::move(cs);
+        constants = std::move(buf);
+        return true;
+    }
+
+    bool ensure_scratch(unsigned w, unsigned h, const FormatInfo &fmt) {
+        if (scratch && scratch_uav && scratch_w == w && scratch_h == h && scratch_format == fmt.scratch_tex)
+            return true;
+        scratch_uav.Reset();
+        scratch.Reset();
+        scratch_format = DXGI_FORMAT_UNKNOWN;
+        scratch_w = scratch_h = 0;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fmt.scratch_tex;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        ComPtr<ID3D11Texture2D> tex;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &tex))) return false;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uavd{};
+        uavd.Format = fmt.scratch_uav;
+        uavd.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11UnorderedAccessView> uav;
+        if (FAILED(device->CreateUnorderedAccessView(tex.Get(), &uavd, &uav))) return false;
+        scratch = std::move(tex);
+        scratch_uav = std::move(uav);
+        scratch_format = fmt.scratch_tex;
+        scratch_w = w;
+        scratch_h = h;
+        return true;
+    }
+
+    void apply(ID3D11DeviceContext *ctx, ID3D11Texture2D *in_tex, unsigned in_x, unsigned in_y, unsigned in_w,
+               unsigned in_h, ID3D11Texture2D *out_tex, unsigned out_x, unsigned out_y, unsigned out_w,
+               unsigned out_h) {
+        if (!ctx || !in_tex || !out_tex || !in_w || !in_h || !out_w || !out_h || in_tex == out_tex) return;
+        D3D11_TEXTURE2D_DESC in_desc{}, out_desc{};
+        in_tex->GetDesc(&in_desc);
+        out_tex->GetDesc(&out_desc);
+        if (in_desc.SampleDesc.Count != 1 || out_desc.SampleDesc.Count != 1) return;
+        if (!(in_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) || !(out_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE))
+            return;
+        if (in_x + in_w > in_desc.Width || in_y + in_h > in_desc.Height || out_x + out_w > out_desc.Width ||
+            out_y + out_h > out_desc.Height)
+            return;
+        const auto in_fmt = map_format(in_desc.Format);
+        const auto out_fmt = map_format(out_desc.Format);
+        if (in_fmt.srv == DXGI_FORMAT_UNKNOWN || out_fmt.srv == DXGI_FORMAT_UNKNOWN ||
+            in_fmt.is_srgb != out_fmt.is_srgb)
+            return;
+        ComPtr<ID3D11Device> dev;
+        ctx->GetDevice(&dev);
+        if (!ensure_device(dev.Get()) || !ensure_scratch(out_w, out_h, out_fmt)) return;
+        ComPtr<ID3D11DeviceContext1> ctx1;
+        if (FAILED(ctx->QueryInterface(IID_PPV_ARGS(&ctx1)))) return;
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC in_srvd{};
+        in_srvd.Format = in_fmt.srv;
+        in_srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        in_srvd.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11ShaderResourceView> in_srv;
+        if (FAILED(dev->CreateShaderResourceView(in_tex, &in_srvd, &in_srv))) return;
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC out_srvd{};
+        out_srvd.Format = out_fmt.srv;
+        out_srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        out_srvd.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11ShaderResourceView> out_srv;
+        if (FAILED(dev->CreateShaderResourceView(out_tex, &out_srvd, &out_srv))) return;
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+        const Params params{in_x, in_y, in_w, in_h, out_x, out_y, out_w, out_h, out_fmt.is_srgb ? 1u : 0u, 0, 0, 0};
+        std::memcpy(mapped.pData, &params, sizeof(params));
+        ctx->Unmap(constants.Get(), 0);
+
+        ComPtr<ID3DDeviceContextState> prev;
+        ctx1->SwapDeviceContextState(state.Get(), &prev);
+        ID3D11ShaderResourceView *srvs[2] = {in_srv.Get(), out_srv.Get()};
+        ID3D11UnorderedAccessView *uavs[1] = {scratch_uav.Get()};
+        ID3D11Buffer *cbs[1] = {constants.Get()};
+        ctx->CSSetShader(shader.Get(), nullptr, 0);
+        ctx->CSSetConstantBuffers(0, 1, cbs);
+        ctx->CSSetShaderResources(0, 2, srvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        ctx->Dispatch((out_w + 7) / 8, (out_h + 7) / 8, 1);
+        ID3D11ShaderResourceView *null_srvs[2] = {};
+        ID3D11UnorderedAccessView *null_uavs[1] = {};
+        ID3D11Buffer *null_cbs[1] = {};
+        ctx->CSSetShaderResources(0, 2, null_srvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
+        ctx->CSSetConstantBuffers(0, 1, null_cbs);
+        ctx->CSSetShader(nullptr, nullptr, 0);
+        ctx1->SwapDeviceContextState(prev.Get(), nullptr);
+
+        const D3D11_BOX box{0, 0, 0, out_w, out_h, 1};
+        ctx->CopySubresourceRegion(out_tex, 0, out_x, out_y, 0, scratch.Get(), 0, &box);
+    }
+};
+DlssDeringer deringer;
 unsigned value(const NVSDK_NGX_Parameter *p, const char *name, unsigned fallback = 0) {
     unsigned v = fallback;
     return p && p->Get(name, &v) == NVSDK_NGX_Result_Success ? v : fallback;
@@ -434,6 +696,23 @@ NVSDK_NGX_Result NVSDK_CONV evaluate(ID3D11DeviceContext *context, const NVSDK_N
         fg::capture({});
     if(result==NVSDK_NGX_Result_Success && f.main && context->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE)
         depth::observe_resolution(f.width,f.height,f.out_width,f.out_height,!fixed_dlss_resolution(settings.dlss));
+    if (result == NVSDK_NGX_Result_Success && f.main && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+        const auto texture = [&](const char *key) {
+            ID3D11Resource *raw = nullptr;
+            ComPtr<ID3D11Texture2D> image;
+            if (p->Get(key, &raw) == NVSDK_NGX_Result_Success && raw)
+                raw->QueryInterface(IID_PPV_ARGS(&image));
+            return image;
+        };
+        auto in_tex = hdr_feature ? hdr_input.color : texture(NVSDK_NGX_Parameter_Color);
+        auto out_tex = hdr_feature ? hdr_input.output : texture(NVSDK_NGX_Parameter_Output);
+        const unsigned in_x = hdr_feature ? 0 : value(p, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
+        const unsigned in_y = hdr_feature ? 0 : value(p, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
+        const unsigned out_x = hdr_feature ? 0 : value(p, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);
+        const unsigned out_y = hdr_feature ? 0 : value(p, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
+        deringer.apply(context, in_tex.Get(), in_x, in_y, f.width, f.height, out_tex.Get(), out_x, out_y, f.out_width,
+                       f.out_height);
+    }
     if (result == NVSDK_NGX_Result_Success && hdr_feature)
         hdr::begin_nr(context);
     if (result == NVSDK_NGX_Result_Success && f.main && f.flags_known &&
@@ -907,6 +1186,7 @@ void shutdown() {
         native_nr::shutdown();
     }
     mip::detach();
+    deringer.reset();
     depth::reset();
     // Both addon code and original runtime remain pinned for process teardown.
 }
