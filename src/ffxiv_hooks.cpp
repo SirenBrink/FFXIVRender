@@ -7,6 +7,7 @@
 #include "xivrender/pointer_lease.hpp"
 #include "xivrender/native_dlss.hpp"
 #include "xivrender/hdr.hpp"
+#include "xivrender/lightwarden_compat.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -241,7 +242,7 @@ void process_request(State &s, std::uintptr_t renderer) {
         return;
     const auto request = s.requests.load(std::memory_order_acquire);
     const auto refresh = s.forced_refresh.load(std::memory_order_acquire);
-    const bool requested_hdr = hdr::active();
+    const bool requested_hdr = hdr::active() || lightwarden::hdr_deferred() || hdr::external_passthrough();
     const bool hdr_changed = requested_hdr != s.previous_hdr;
     if (request == s.handled && refresh == s.handled_refresh && !hdr_changed)
         return;
