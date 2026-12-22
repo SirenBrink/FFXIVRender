@@ -719,14 +719,24 @@ class Streamline final : public Backend {
             have_options = true;
         }
         running = enabled;
+        const auto cap_us = std::isfinite(p.max_output_fps) && p.max_output_fps > 0
+                                ? unsigned(std::ceil(1000000.0 / std::clamp(p.max_output_fps, 30.f, 1000.f))) : 0u;
         if (!enabled) {
             have_previous = false;
+            if (reflex_on && cap_us != reflex_limit_us) {
+                sl::ReflexOptions r{};
+                r.mode = sl::ReflexMode::eLowLatency;
+                r.frameLimitUs = cap_us;
+                r.useMarkersToOptimize = false;
+                if (reflex(r) == sl::Result::eOk) {
+                    reflex_limit_us = cap_us;
+                    diagnostics::event("dlssg.reflex_limit", p.frame, cap_us, p.max_output_fps);
+                }
+            }
             return true;
         }
         // Give the output cap to the driver that schedules DLSS-G's frames.
         // Reflex interprets this as the displayed-frame limit, including MFG.
-        const auto cap_us = std::isfinite(p.max_output_fps) && p.max_output_fps > 0
-                                ? unsigned(std::ceil(1000000.0 / std::clamp(p.max_output_fps, 30.f, 1000.f))) : 0u;
         if (!reflex_on || cap_us != reflex_limit_us) {
             sl::ReflexOptions r{};
             r.mode = sl::ReflexMode::eLowLatency;
@@ -838,7 +848,7 @@ class Streamline final : public Backend {
     }
     HRESULT present(IDXGISwapChain4 *chain, unsigned interval, unsigned flags) override {
         const HRESULT result = chain->Present(interval, flags);
-        last_present_succeeded = result == S_OK;
+        last_present_succeeded = result == S_OK || result == DXGI_STATUS_OCCLUDED;
         return result;
     }
     bool after_present(ID3D12CommandQueue *q, std::string &error) override {
@@ -881,8 +891,9 @@ class Streamline final : public Backend {
                     " without a retirement fence for tagged inputs";
             return false;
         }
+        const bool had_input_tags = pending_input_tags;
         pending_input_tags = false;
-        if (s.status != sl::DLSSGStatus::eOk) {
+        if (s.status != sl::DLSSGStatus::eOk && (running || had_input_tags)) {
             // The state query succeeded and any supplied input fence was
             // queued above. These bits describe interpolation availability.
             error = "DLSS-G status bits=" + std::to_string(unsigned(s.status));

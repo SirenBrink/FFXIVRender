@@ -36,6 +36,18 @@ inline bool presentation_requested(const FrameGenerationSettings &settings) {
     return (settings.enabled && settings.backend != FrameGeneration::Off) ||
            latency_provider(settings) != FrameGeneration::Off;
 }
+// NVIDIA DLSS-G refuses to interpolate unfocused windows (0/2797 background
+// samples) while keeping eBlockPresentingClientQueue and shared-resource tags
+// active if left in eOn. Suspending DLSS-G with eRetainResourcesWhenOff when
+// unfocused—and any provider when minimized—avoids wasted D3D11/D3D12 work and
+// cross-device fence contention while keeping XeFG/FSR active unfocused.
+inline bool allow_interpolation_for_window(FrameGeneration provider, bool focused, bool minimized) {
+    if (provider == FrameGeneration::Off || minimized)
+        return false;
+    if (provider == FrameGeneration::DlssG && !focused)
+        return false;
+    return true;
+}
 inline unsigned maximum_factor(FrameGeneration backend, unsigned runtime_max, bool unlock, bool fsr_mfg = false) {
     if (backend == FrameGeneration::Off)
         return 1;

@@ -509,11 +509,13 @@ class Output final : public IDXGISwapChain4 {
             context_owner.lock.unlock();
             lock.unlock();
         };
+        const auto is_focused = [&] {
+            const auto fg = GetForegroundWindow();
+            return fg && (fg == logical.OutputWindow || IsChild(logical.OutputWindow, fg) ||
+                          GetWindow(fg, GW_OWNER) == logical.OutputWindow);
+        };
         const auto hr = generator
-                            ? generator->present(sync, flags,
-                                                 GetForegroundWindow() == logical.OutputWindow ||
-                                                     IsChild(logical.OutputWindow, GetForegroundWindow()),
-                                                 release_render_context)
+                            ? generator->present(sync, flags, is_focused(), release_render_context)
                             : chain->Present(sync, flags);
         if (!sealed && !(flags & DXGI_PRESENT_TEST) && SUCCEEDED(hr))
             finish_frame();
@@ -541,11 +543,13 @@ class Output final : public IDXGISwapChain4 {
             context_owner.lock.unlock();
             lock.unlock();
         };
+        const auto is_focused = [&] {
+            const auto fg = GetForegroundWindow();
+            return fg && (fg == logical.OutputWindow || IsChild(logical.OutputWindow, fg) ||
+                          GetWindow(fg, GW_OWNER) == logical.OutputWindow);
+        };
         const auto hr = generator
-                            ? generator->present(sync, flags,
-                                                 GetForegroundWindow() == logical.OutputWindow ||
-                                                     IsChild(logical.OutputWindow, GetForegroundWindow()),
-                                                 release_render_context)
+                            ? generator->present(sync, flags, is_focused(), release_render_context)
                             : chain->Present1(sync, flags, &full);
         if (!sealed && !(flags & DXGI_PRESENT_TEST) && SUCCEEDED(hr))
             finish_frame();
@@ -588,9 +592,10 @@ class Output final : public IDXGISwapChain4 {
             return DXGI_ERROR_INVALID_CALL;
         if (generator) {
             std::string error;
-            if (!generator->drain(1000, error)) {
+            if (!generator->drain(10000, error)) {
                 fg::report(error);
-                return DXGI_ERROR_WAS_STILL_DRAWING;
+                return FAILED(device->GetDeviceRemovedReason()) ? DXGI_ERROR_DEVICE_REMOVED
+                                                                : DXGI_ERROR_WAS_STILL_DRAWING;
             }
         }
         auto next = logical;
@@ -719,9 +724,10 @@ class Output final : public IDXGISwapChain4 {
         }
         if (generator) {
             std::string error;
-            if (!generator->drain(1000, error)) {
+            if (!generator->drain(10000, error)) {
                 fg::report(error);
-                return DXGI_ERROR_WAS_STILL_DRAWING;
+                return FAILED(device->GetDeviceRemovedReason()) ? DXGI_ERROR_DEVICE_REMOVED
+                                                                : DXGI_ERROR_WAS_STILL_DRAWING;
             }
         }
         const auto hr = chain->SetFullscreenState(a, b);
