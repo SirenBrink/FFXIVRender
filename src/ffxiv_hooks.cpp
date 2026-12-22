@@ -7,6 +7,7 @@
 #include "xivrender/pointer_lease.hpp"
 #include "xivrender/native_dlss.hpp"
 #include "xivrender/hdr.hpp"
+#include "xivrender/lightwarden_compat.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -454,7 +455,7 @@ std::uintptr_t generate(std::uintptr_t opaque, float *x, float *y, unsigned fram
     const auto dlss = settings_snapshot().dlss;
     if (!s.active.load(std::memory_order_acquire) ||
         reinterpret_cast<std::uintptr_t>(_ReturnAddress()) != s.base + s.addresses.halton_camera_return ||
-        !x || !y || !fixed_dlss_resolution(dlss) || dlss.native_jitter)
+        !x || !y || !fixed_dlss_resolution(dlss) || dlss.native_jitter || lightwarden::present())
         return s.generator(opaque, x, y, frame, phases);
     std::uintptr_t config = 0, renderer = 0, device = 0;
     std::array<unsigned char, 0x7c> bytes{};
@@ -642,7 +643,7 @@ void *process_jitter_packet(State &s, std::uintptr_t camera, void *result, std::
         fg::camera(c);
     }
     // Native camera observation also serves FG/latency with vanilla DLSS DRS.
-    // Only the optional DLSS controls own raster-jitter replacement below.
+    // Only the optional DLSS controls own raster-jitter alignment below.
     if (!fixed_dlss_resolution(settings_snapshot().dlss))
         return result;
     std::array<float, 4> values{};
