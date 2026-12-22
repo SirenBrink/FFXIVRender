@@ -240,7 +240,7 @@ struct Presenter::Impl final : Global::Sink {
         std::uint64_t done = 0;
         bool in_present = false;
     };
-    std::array<InputSet, 2> inputs;
+    std::array<InputSet, 3> inputs;
     unsigned pending_input = 0;
     ComPtr<ID3D11Texture2D> scene, before;
     ComPtr<ID3D11Texture2D> rest_scene, rest_before;
@@ -497,12 +497,15 @@ struct Presenter::Impl final : Global::Sink {
         cohort.invalidate();
         width = w;
         height = h;
-        return ensure_rest_diff(error) &&
-               shared(final, w, h, format, error) &&
-               (provider == FrameGeneration::Off || (shared(inputs[0].hudless, w, h, format, error) &&
-                                                     shared(inputs[1].hudless, w, h, format, error))) &&
-               (provider != FrameGeneration::XeFG || (shared(inputs[0].ui_color, w, h, format, error) &&
-                                                      shared(inputs[1].ui_color, w, h, format, error)));
+        if (!ensure_rest_diff(error) || !shared(final, w, h, format, error))
+            return false;
+        for (auto &set : inputs) {
+            if (provider != FrameGeneration::Off && !shared(set.hudless, w, h, format, error))
+                return false;
+            if (provider == FrameGeneration::XeFG && !shared(set.ui_color, w, h, format, error))
+                return false;
+        }
+        return true;
     }
     bool private_copy(ID3D11Texture2D *src, ComPtr<ID3D11Texture2D> &out, unsigned w, unsigned h, unsigned x,
                       unsigned y, std::string &error) {
@@ -820,8 +823,14 @@ struct Presenter::Impl final : Global::Sink {
         }
         values.output[0] = width;
         values.output[1] = height;
+        const bool hud_interp =
+            provider == FrameGeneration::DlssG ? settings.fg.dlssg_hud_interpolation
+          : provider == FrameGeneration::XeFG  ? settings.fg.xefg_hud_interpolation
+          : provider == FrameGeneration::FsrFG ? settings.fg.fsr_hud_interpolation
+                                               : false;
+        const bool need_hudless = !hud_interp || provider == FrameGeneration::XeFG;
         if (external_hdr) {
-            if (valid) {
+            if (valid && need_hudless) {
                 const bool isolated = have_rest;
                 auto src = isolated ? view(rest_scene.Get()) : a;
                 if (src) {
@@ -830,14 +839,14 @@ struct Presenter::Impl final : Global::Sink {
                 }
             }
             dispatch(2, nullptr, nullptr, nullptr, nullptr, a.Get());
-            if (valid && have_rest &&
+            if (valid && need_hudless && have_rest &&
                 (provider == FrameGeneration::XeFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::FsrFG))
                 xe_final_sdr = a;
             colour_ready = true;
             return true;
         }
         settings.hdr = committed_output_settings(hdr::display_settings(settings), format);
-        if (valid) {
+        if (valid && need_hudless) {
             const bool isolated = have_rest;
             if (isolated && settings.hdr.enabled && !retirement_unknown && (provider == FrameGeneration::FsrFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
                 // Colour-difference HUD detection treats mismatched scene
@@ -875,7 +884,7 @@ struct Presenter::Impl final : Global::Sink {
         }
         if (!settings.hdr.enabled)
             dispatch(2, nullptr, nullptr, nullptr, nullptr, a.Get());
-        if (valid && have_rest &&
+        if (valid && need_hudless && have_rest &&
             (provider == FrameGeneration::XeFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::FsrFG))
             xe_final_sdr = a;
         colour_ready = true;
@@ -1230,7 +1239,9 @@ struct Presenter::Impl final : Global::Sink {
         const bool vrr_windowed = SUCCEEDED(swapchain->GetDesc(&actual_chain)) &&
             (actual_chain.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) &&
             SUCCEEDED(swapchain->GetFullscreenState(&exclusive, nullptr)) && !exclusive;
+        const bool vsync_conflict = enabled && interval > 0 && vrr_windowed && !cfg.vrr_presentation;
         if(cfg.vrr_presentation&&vrr_windowed)interval=0;
+        update([&](Status &s) { s.vsync_pacing_conflict = vsync_conflict; });
         const auto forwarded_flags = presentation_flags(provider, interval, flags, vrr_windowed);
         const auto completed_at_entry = consumer->GetCompletedValue();
         const bool copy_ready_at_entry =

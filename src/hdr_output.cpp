@@ -490,7 +490,7 @@ class Output final : public IDXGISwapChain4 {
         auto presentation =
             generator ? generator->lock_presentation() : std::unique_lock<std::recursive_mutex>{};
         d3d11_work::Guard context_owner;
-        std::lock_guard lock(output_mutex);
+        std::unique_lock lock(output_mutex);
         if (!chain)
             return DXGI_ERROR_DEVICE_REMOVED;
         const auto ready = before(flags);
@@ -501,11 +501,13 @@ class Output final : public IDXGISwapChain4 {
         bool sealed = false;
         const auto release_render_context = [&] {
             // Seal only this composed frame while its metadata is still ours.
-            // The native render worker may start the next HDR frame as soon
-            // as the provider enters its presentation/pacing wait.
+            // Release both context_owner and output_mutex before the provider's
+            // pacing wait so frame N+1 can call GetBuffer(0)/GetDesc() without
+            // stalling behind the FG burst (presentation lock still guards ResizeBuffers).
             finish_frame();
             sealed = true;
             context_owner.lock.unlock();
+            lock.unlock();
         };
         const auto hr = generator
                             ? generator->present(sync, flags,
@@ -523,7 +525,7 @@ class Output final : public IDXGISwapChain4 {
         auto presentation =
             generator ? generator->lock_presentation() : std::unique_lock<std::recursive_mutex>{};
         d3d11_work::Guard context_owner;
-        std::lock_guard lock(output_mutex);
+        std::unique_lock lock(output_mutex);
         if (!chain)
             return DXGI_ERROR_DEVICE_REMOVED;
         const auto ready = before(flags);
@@ -537,6 +539,7 @@ class Output final : public IDXGISwapChain4 {
             finish_frame();
             sealed = true;
             context_owner.lock.unlock();
+            lock.unlock();
         };
         const auto hr = generator
                             ? generator->present(sync, flags,

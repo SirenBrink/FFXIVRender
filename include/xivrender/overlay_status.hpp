@@ -115,8 +115,10 @@ inline const std::string &fg_error_text(const fg::Status &s) {
 struct Issues {
     bool conflict = false, permissions = false, phase_missing = false, phase_inverted = false;
     bool fg_error = false; // reported even when frame generation is switched off
-    bool fg = false, nr = false, hdr = false, preview = false;
-    bool any() const { return conflict || permissions || phase_missing || phase_inverted || fg || nr || hdr || preview; }
+    bool fg = false, fg_vsync = false, nr = false, hdr = false, preview = false;
+    bool any() const {
+        return conflict || permissions || phase_missing || phase_inverted || fg || fg_vsync || nr || hdr || preview;
+    }
 };
 
 inline Issues find_issues(const Settings &settings, const Status &status, const fg::Status &fg_state,
@@ -132,6 +134,7 @@ inline Issues find_issues(const Settings &settings, const Status &status, const 
         !rest::bridge_ready();
     i.fg_error = fg_has_error(fg_state);
     i.fg = fg_wanted(settings) && i.fg_error;
+    i.fg_vsync = fg_wanted(settings) && fg_state.vsync_pacing_conflict;
     i.nr = settings.nr.enabled && (nr_status.failed || nr_status.failure_category != FailureCategory::None);
     i.hdr = bool(hdr_health);
     i.preview = settings.preview.dlss && preview_health.failed;
@@ -292,6 +295,8 @@ inline std::string copy_status_text(const Settings &settings, const Issues &issu
                                             : status.folder_permission_error);
     if (issues.fg)
         diagnosis("FG", fg_state.failure_category, fg_error_text(fg_state));
+    if (issues.fg_vsync)
+        details += "\nFG pacing: In-game VSync/FPS cap active (interval > 0) while VRR presentation is off";
     if (issues.nr)
         diagnosis("NR", nr_status.failure_category, nr_status.message);
     if (issues.hdr)

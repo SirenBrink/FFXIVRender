@@ -388,7 +388,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.4.94";
+        p.engineVersion = "XIVRender-0.4.95";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -1379,6 +1379,7 @@ class Fsr final : public Backend {
     unsigned last_count = 1;
     bool configuration_active = false;
     bool ui_mode_known = false, last_hud_interpolation = false;
+    bool async_workloads = true;
     ffxConfigureDescFrameGeneration last_configuration{};
     // Context creation descriptor chains remain alive until destruction, per SDK.
     ffxCreateBackendDX12Desc device_desc{};
@@ -1521,7 +1522,8 @@ class Fsr final : public Backend {
         model_desc.header = {FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, &api_version.header};
         model_desc.displaySize = model_desc.maxRenderSize = {output_desc.Width, output_desc.Height};
         model_desc.backBufferFormat = ffxApiGetSurfaceFormatDX12(fmt);
-        model_desc.flags = 0;
+        model_desc.flags = FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
+        async_workloads = true;
         if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM || fmt == DXGI_FORMAT_R16G16B16A16_FLOAT)
             model_desc.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
         // Enumerate implementations. Classic FG is available on NVIDIA as well
@@ -1614,7 +1616,7 @@ class Fsr final : public Backend {
         c.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
         c.swapChain = chain.Get();
         c.frameGenerationEnabled = active;
-        c.allowAsyncWorkloads = false;
+        c.allowAsyncWorkloads = async_workloads;
         c.frameGenerationCallback = generate;
         c.frameGenerationCallbackUserContext = this;
         c.frameID = frame;
@@ -1623,9 +1625,18 @@ class Fsr final : public Backend {
                                              : ffxApiGetResourceDX12(p.hudless, FFX_API_RESOURCE_STATE_COMMON);
         last_configuration = c;
         if (configure_context(&model, &c.header) != FFX_API_RETURN_OK) {
+            if (async_workloads) {
+                async_workloads = false;
+                c.allowAsyncWorkloads = false;
+                last_configuration = c;
+                diagnostics::event("fsr.async_fallback", frame);
+                if (configure_context(&model, &c.header) == FFX_API_RETURN_OK)
+                    goto configured_ok;
+            }
             error = "FSR frame configuration failed";
             return false;
         }
+    configured_ok:
         if (!active)
             return true;
         ffxDispatchDescFrameGenerationPrepareV2 d{};

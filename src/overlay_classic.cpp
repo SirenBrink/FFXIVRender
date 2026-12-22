@@ -631,6 +631,13 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                                    fg_state.failure_remediation, fg_state.retry_attempts, fg_state.max_retries,
                                    fg_state.retries_exhausted, "Retry FG##top", &fg::retry);
             }
+            if (issues.fg_vsync) {
+                draw_issue_callout(
+                    "Frame Pacing", FailureCategory::ConfigurationConflict,
+                    "FFXIV is presenting with VSync enabled while Frame Generation is active, which can make camera panning choppy.",
+                    "Enable 'VRR presentation' in the Frame Gen tab (or set FFXIV's in-game Frame Rate Limit to None) for smooth pacing.",
+                    0, 0, false);
+            }
             if (issues.nr) {
                 draw_issue_callout("Neural Rendering", nr_status.failure_category, nr_status.message,
                                    nr_status.failure_remediation, nr_status.retry_attempts, nr_status.max_retries,
