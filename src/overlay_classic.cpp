@@ -1,3 +1,4 @@
+#include "xivrender/video_hdr.hpp"
 #include "xivrender/output_limit.hpp"
 #define ImTextureID ImU64
 #include <imgui.h>
@@ -1220,6 +1221,22 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 tooltip("Offers the extended scene range to NR through a bounded reversible proxy. Applies live and "
                         "resets NR history.");
                 ImGui::TextDisabled("HDR DLSS uses the native model with linear scene input and separate history.");
+            });
+
+            draw_card("##xiv_hdr_video", "Pre-rendered videos", base_font, scale, [&](float) {
+                changed |= ImGui::Checkbox("Video AutoHDR", &settings.hdr.video_boost);
+                tooltip("Turns the game's pre-rendered videos into HDR with the PumboAutoHDR curve. Menus and gameplay are "
+                        "not changed.");
+                const float video_max = std::max(301.f, hdr::display_settings(settings).peak_nits);
+                float video_peak = std::min(settings.hdr.video_peak_nits, video_max);
+                if (ImGui::SliderFloat("Video peak brightness", &video_peak, 300, video_max, "%.0f nits",
+                                       ImGuiSliderFlags_AlwaysClamp)) {
+                    settings.hdr.video_peak_nits = video_peak;
+                    changed = true;
+                }
+                tooltip("Brightness of the brightest parts of a video, up to your HDR peak brightness.");
+                ImGui::TextWrapped("%s", !settings.hdr.video_boost ? "Off"
+                                         : !hdr::active() ? "Needs HDR output" : hdr::video::status().c_str());
             });
 
             draw_card("##xiv_hdr_ss", "HDR screenshots", base_font, scale, [&](float) {

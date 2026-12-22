@@ -31,3 +31,29 @@ Ada MFG gate handling adapts the GPL SirenBrink OptiScaler fork's MfgUnlock impl
 # NVIDIA NVAPI headers
 
 The process-local SR settings filter uses NVIDIA's MIT-licensed NVAPI declarations from `external/nvapi`. Their notices remain in the headers and `external/nvapi/License.txt`; runtime packages include `XIVRender/licenses/NVAPI-LICENSE.txt`. No NVAPI library or driver binary is redistributed by this addition. The implementation reads driver settings and filters six SR override values in process; it does not save or edit driver profiles.
+
+# PumboAutoHDR
+
+Video AutoHDR in `src/hdr.cpp` adapts the "By max channel" method and its default curve from the PumboAutoHDR ReShade shader (`Shaders/Pumbo/AdvancedAutoHDR.fx`) by Filippo Tarpini (Pumbo), revision 915ae162c7dc134a1835355507e2bf0a3fc2bd4e: https://github.com/Filoppi/PumboAutoHDR .
+
+> MIT License
+>
+> Copyright (c) 2023 Filippo Tarpini
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.

@@ -127,6 +127,8 @@ struct HdrSettings {
     float contrast = 1.0f;
     float bloom_radius = 1.0f;
     float vignette_strength = 1.0f;
+    bool video_boost = true;
+    float video_peak_nits = 600.0f;
     bool renodx_grade = true;
     bool preserve_reshade_highlights = true;
     bool screenshot_enabled = true;

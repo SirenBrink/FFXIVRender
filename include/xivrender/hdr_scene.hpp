@@ -86,6 +86,7 @@ struct Graph {
     std::unordered_map<ID3D11Resource *, Alias> aliases;
     std::vector<Operation> operations;
     std::vector<std::shared_ptr<ui::Slot>> masks;
+    bool video = false; // draws the pre-rendered video
 };
 struct WriterWatch {
     ID3D11Resource *address = nullptr; // Comparison only. Watching never retains a texture.

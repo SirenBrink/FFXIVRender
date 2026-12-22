@@ -132,6 +132,8 @@ void check_settings(const std::filesystem::path &folder) {
     changed.hdr.ui_white_nits = 120;
     changed.hdr.bloom_radius = 0.35f;
     changed.hdr.vignette_strength = 0.25f;
+    changed.hdr.video_boost = false;
+    changed.hdr.video_peak_nits = 1500;
     changed.hdr.black_nits = .005f;
     changed.hdr.saturation = 1.13f;
     changed.hdr.vibrance = .28f;

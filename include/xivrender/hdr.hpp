@@ -50,6 +50,9 @@ bool ui_drawn_this_frame(unsigned width, unsigned height);
 void register_backbuffer(ID3D11Texture2D *);
 void begin_effects(ID3D11Texture2D *, bool before_ui = false);
 void end_effects();
+// While a video is on screen: keep the picture as it is before ReShade draws its
+// menu and overlays, so those are not brightened with the video.
+void before_overlay(ID3D11Texture2D *);
 void finish_frame();
 void shutdown();
 struct DlssInput {

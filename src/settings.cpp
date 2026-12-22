@@ -185,6 +185,8 @@ const std::vector<Field> &fields() {
             FIELD("hdr", "contrast", hdr.contrast),
             FIELD("hdr", "bloom_radius", hdr.bloom_radius),
             FIELD("hdr", "vignette_strength", hdr.vignette_strength),
+            FIELD("hdr", "video_boost", hdr.video_boost),
+            FIELD("hdr", "video_peak_nits", hdr.video_peak_nits),
             FIELD("hdr", "renodx_grade", hdr.renodx_grade),
             FIELD("hdr", "preserve_reshade_highlights", hdr.preserve_reshade_highlights),
             FIELD("hdr", "screenshot_enabled", hdr.screenshot_enabled),
@@ -354,6 +356,7 @@ std::vector<std::string> normalize_settings(Settings &settings) {
     range(settings.hdr.contrast, .1f, 2.0f, defaults.hdr.contrast, "hdr.contrast");
     range(settings.hdr.bloom_radius, 0.0f, 1.0f, defaults.hdr.bloom_radius, "hdr.bloom_radius");
     range(settings.hdr.vignette_strength, 0.0f, 1.0f, defaults.hdr.vignette_strength, "hdr.vignette_strength");
+    range(settings.hdr.video_peak_nits, 300.0f, 10000.0f, defaults.hdr.video_peak_nits, "hdr.video_peak_nits");
     enumeration(settings.hdr.screenshot_profile, 1, defaults.hdr.screenshot_profile,
                 "hdr.screenshot_profile");
     range(settings.hdr.screenshot_key, 1u, 255u, defaults.hdr.screenshot_key, "hdr.screenshot_key");
@@ -420,10 +423,11 @@ LoadResult load_settings(const std::filesystem::path &path, bool require_complet
                 break;
             }
     }
-    // The menu appearance keys are optional, so profiles saved before they existed still load;
+    // The menu appearance and video keys are optional, so profiles saved before they existed still load;
     // with a base, missing ones keep the current values.
     const auto optional_key = [](const auto &f) {
-        return (f.section == "general" && (f.key == "ui_accent" || f.key == "ui_font" || f.key == "ui_layout"));
+        return (f.section == "general" && (f.key == "ui_accent" || f.key == "ui_font" || f.key == "ui_layout")) ||
+               (f.section == "hdr" && f.key.starts_with("video_"));
     };
     bool missing = false;
     for (size_t i = 0; i < seen.size(); ++i)

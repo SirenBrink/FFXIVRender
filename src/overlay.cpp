@@ -1,6 +1,7 @@
 // XIVRender overlay - Modern layout (black + accent design).
 // Same settings, status lines and behavior as the Classic menu (overlay_classic.cpp);
 // only the layout and look differ. Addition: Appearance tab (menu accent color and font).
+#include "xivrender/video_hdr.hpp"
 #include "xivrender/output_limit.hpp"
 #define ImTextureID ImU64
 #include <imgui.h>
@@ -2621,6 +2622,24 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                     else if (hdr::display_settings(settings).enabled != hdr::active())
                         colored_wrapped(C::WarnText, "Output change is pending. If it cannot be applied, the previous "
                                                      "output is retained.");
+                });
+                card("##xiv_hdr_video", "Pre-rendered videos", [&] {
+                    changed |= toggle("Video AutoHDR", &settings.hdr.video_boost,
+                                      "Turns the game's pre-rendered videos into HDR with the PumboAutoHDR curve. Menus "
+                                      "and gameplay are not changed.");
+                    static const float d_video_peak = 600;
+                    // Goes up to the HDR peak in use. A saved value above that stays until it is edited.
+                    const float video_max = std::max(301.f, hdr::display_settings(settings).peak_nits);
+                    float video_peak = std::min(settings.hdr.video_peak_nits, video_max);
+                    if (slider_f("Video peak brightness", &video_peak, 300, video_max, "%.0f nits",
+                                 "Brightness of the brightest parts of a video, up to your HDR peak brightness.",
+                                 &d_video_peak)) {
+                        settings.hdr.video_peak_nits = video_peak;
+                        changed = true;
+                    }
+                    live_text("##video_status", !settings.hdr.video_boost ? std::string("Off")
+                                                : !hdr::active() ? std::string("Needs HDR output")
+                                                                 : hdr::video::status(), C::Muted, 0.86f);
                 });
                 card("##xiv_hdr_ss", "HDR screenshots", [&] {
                     changed |= toggle("HDR copy of ReShade screenshots", &settings.hdr.screenshot_enabled,

@@ -5,6 +5,7 @@
 #include "xivrender/fg_policy.hpp"
 #include "xivrender/d3d11_identity.hpp"
 #include "xivrender/hdr_scene.hpp"
+#include "xivrender/video_hdr.hpp"
 #include "xivrender/app.hpp"
 #include <MinHook.h>
 #include <d3dcompiler.h>
@@ -330,7 +331,16 @@ template <class F> void route(ID3D11DeviceContext *c, F &&original) {
     Entry guard;
     auto wrapped = [&] { draw_with_post_effects(c, original); };
     if (!active() && !fg_ui.load(std::memory_order_relaxed)) { preview::draw(c, wrapped); return; }
-    ui::DrawWithPreview(c, wrapped, record ? &record->graph.masks : nullptr);
+    if (active() && video::watching() && video::bound(c)) {
+        // The video is the picture, not UI, even though a UI shader may draw it.
+        ui::Uncover(c, record ? &record->graph.masks : nullptr);
+        if (record)
+            record->graph.video = true;
+        else
+            video::drawn();
+        preview::draw(c, wrapped);
+    } else
+        ui::DrawWithPreview(c, wrapped, record ? &record->graph.masks : nullptr);
     if (active()) scene::AfterDraw(c, wrapped, record ? &record->graph : nullptr);
 }
 void STDMETHODCALLTYPE on_draw(ID3D11DeviceContext *c, UINT a, UINT b) {
@@ -436,10 +446,11 @@ void STDMETHODCALLTYPE on_execute(ID3D11DeviceContext *c, ID3D11CommandList *com
     // Publish only after the real command list was queued. Recorded but never
     // executed work must never masquerade as the current scene HDR input.
     if (active()) scene::Publish(data->graph);
+    if (data->graph.video) video::drawn();
 }
 constexpr char hdr_source[] = XIVRENDER_HDR_COMPOSITION_HLSL XIVRENDER_HDR_OUTPUT_HLSL R"(
-cbuffer Settings:register(b0){ uint Width;uint Height;uint Mode;uint HasScene;uint2 Origin;uint HasMask;uint HasEffects;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint Pq;uint Grade;float UiPaper;uint3 Pad; };
-Texture2D<float4> Source:register(t0);Texture2D<float4> Scene:register(t1);Texture2D<float4> Reference:register(t2);Texture2D<float4> Mask:register(t3);Texture2D<float4> Effects:register(t4);
+cbuffer Settings:register(b0){ uint Width;uint Height;uint Mode;uint HasScene;uint2 Origin;uint HasMask;uint HasEffects;float Paper;float Peak;float Contrast;float Saturation;float Vibrance;float Black;uint Pq;uint Grade;float UiPaper;float VideoPeak;uint Video;uint Padding; };
+Texture2D<float4> Source:register(t0);Texture2D<float4> Scene:register(t1);Texture2D<float4> Reference:register(t2);Texture2D<float4> Mask:register(t3);Texture2D<float4> Effects:register(t4);Texture2D<float4> BeforeOverlay:register(t5);
 RWTexture2D<float4> Target:register(u0);
 float3 Decode(float3 v){return sign(v)*pow(abs(v),2.2);}
 float3 encode(float3 v){return pow(max(v,0),1/2.2);}
@@ -458,14 +469,22 @@ float4 Pixel(float4 position:SV_Position):SV_Target{
  float3 rgb=Decode(saturate(s))*Paper;
  if(HasScene){float3 h=Scene.Load(int3(p,0)).rgb,r=Decode(saturate(Reference.Load(int3(p,0)).rgb));float trans=HasMask?saturate(Mask.Load(int3(p,0)).r):1;uint useEffects=HasEffects&1u;uint uiGuard=(HasEffects>>1)&3u;float3 before=(useEffects || uiGuard==2)?Decode(saturate(Effects.Load(int3(p,0)).rgb)):0;
  rgb=hdr_compose(rgb/Paper,h,r,trans,before,useEffects,Paper,Peak,Grade,uiGuard,UiPaper);}
+ if(Video){float world=HasMask?saturate(Mask.Load(int3(p,0)).r):1;rgb*=lerp(UiPaper>0?UiPaper/Paper:1,1,world);
+ if(VideoPeak>Paper){float3 v=Decode(saturate(s));
+ if(Video&2){float3 d=abs(s-BeforeOverlay.Load(int3(p,0)).rgb);world*=1-smoothstep(1.5/255,.05,max(d.r,max(d.g,d.b)));}
+ // PumboAutoHDR shader, "By max channel" with its default power 2.5 (Filippo Tarpini, MIT, see
+ // THIRD_PARTY_NOTICES.md): a smooth rise by the brightest channel. All channels get the same boost, so colors stay as they are in the video.
+ float lift=pow(max(v.r,max(v.g,v.b)),1.5);
+ rgb*=1+(VideoPeak/Paper-1)*lift*world;}}
  return float4(hdr_output(rgb,Paper,Peak,Contrast,Saturation,Vibrance,Black,Pq),1);
 })";
 struct Constants {
     unsigned w, h, mode, has_scene, origin[2], has_mask, has_effects;
     float paper, peak, contrast, saturation, vibrance, black;
     unsigned pq, grade;
-    float ui_paper;
-    unsigned pad[3];
+    float ui_paper, video_peak; // video_peak: 0 = no boost
+    unsigned video; // bit 0: a video is on screen, bit 1: its picture before ReShade's overlay is known
+    unsigned padding;
 };
 static_assert(sizeof(Constants) == 80);
 struct Image {
@@ -482,7 +501,8 @@ struct Core {
     ComPtr<ID3D11VertexShader> vertex;
     ComPtr<ID3D11PixelShader> pixel;
     ComPtr<ID3D11Buffer> constants;
-    Image input, sr_output, scene, reference, effects;
+    Image input, sr_output, scene, reference, effects, before_overlay;
+    bool before_overlay_valid = false;
     bool ready = false, scene_valid = false, effects_valid = false, effects_before_ui = false, history_claimed = false;
     bool input_matched = false, scene_matched = false;
     unsigned scene_w = 0, scene_h = 0;
@@ -1009,6 +1029,23 @@ void begin_effects(ID3D11Texture2D *t, bool before_ui) {
 void end_effects() {
     ui::SetPaused(false);
 }
+void before_overlay(ID3D11Texture2D *t) {
+    if (!t || !active() || !video::in_frame())
+        return;
+    auto &s = core();
+    std::lock_guard lock(s.mutex);
+    s.before_overlay_valid = false;
+    if (!s.context)
+        return;
+    D3D11_TEXTURE2D_DESC d{};
+    t->GetDesc(&d);
+    if (d.SampleDesc.Count != 1 ||
+        !allocate(s, s.before_overlay, d.Width, d.Height, scene::Typed(d.Format), false))
+        return;
+    Entry guard;
+    s.context->CopySubresourceRegion(s.before_overlay.texture.Get(), 0, 0, 0, 0, t, 0, nullptr);
+    s.before_overlay_valid = true;
+}
 bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTargetView *target, unsigned w,
              unsigned h, bool pq, ID3D11Texture2D *effects_before, bool hudless) {
     if (!source || !target)
@@ -1025,6 +1062,18 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
     auto b = constants(w, h);
     b.pq = pq ? 1u : 0u;
     b.has_scene = s.scene_valid && s.scene_w == w && s.scene_h == h;
+    if (video::in_frame()) {
+        const auto cfg = options();
+        b.has_scene = 0; // a world hidden behind the video must not add its highlights
+        b.video_peak = cfg.video_boost ? std::min(cfg.video_peak_nits, cfg.peak_nits) : 0;
+        b.video = 1;
+        if (!hudless && s.before_overlay_valid) {
+            D3D11_TEXTURE2D_DESC d{};
+            s.before_overlay.texture->GetDesc(&d);
+            if (d.Width == w && d.Height == h)
+                b.video |= 2;
+        }
+    }
     if (!hudless) presented_scene = b.has_scene && s.scene_matched;
     b.has_mask = mask ? 1u : 0u;
     const bool have_before = effects_before ? bool(effects) : s.effects_valid;
@@ -1042,8 +1091,9 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
     ID3D11Buffer *buf = s.constants.Get();
     ID3D11ShaderResourceView *inputs[]{src.Get(), b.has_scene ? s.scene.srv.Get() : nullptr,
                                        b.has_scene ? s.reference.srv.Get() : nullptr, mask.Get(),
-                                       (use_effects || ui_guard == 2) ? effects.Get() : nullptr};
-    s.context->PSSetShaderResources(0, 5, inputs);
+                                       (use_effects || ui_guard == 2) ? effects.Get() : nullptr,
+                                       (b.video & 2) ? s.before_overlay.srv.Get() : nullptr};
+    s.context->PSSetShaderResources(0, 6, inputs);
     s.context->PSSetConstantBuffers(0, 1, &buf);
     s.context->VSSetShader(s.vertex.Get(), nullptr, 0);
     s.context->PSSetShader(s.pixel.Get(), nullptr, 0);
@@ -1057,11 +1107,15 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
 void finish_frame() {
     scene::EndFrame();
     ui::EndFrame(gpu_telemetry::vram_high_pressure());
+    video::finish_frame();
     auto &s = core();
     std::lock_guard lock(s.mutex);
     s.scene_valid = false;
     s.effects_valid = false;
     s.effects_before_ui = false;
+    s.before_overlay_valid = false;
+    if (s.before_overlay.texture && !video::watching())
+        s.before_overlay = {};
     if (!active()) {
         s.scene = {};
         s.reference = {};
@@ -1072,6 +1126,7 @@ void shutdown() {
     fg_ui = false;
     enabled = false;
     external_passthrough_active = false;
+    video::remove();
     std::lock_guard hooks_lock(hook_mutex);
     for (auto *t : native_hook_targets)
         MH_DisableHook(t);
@@ -1097,6 +1152,8 @@ void shutdown() {
     s.scene = {};
     s.reference = {};
     s.effects = {};
+    s.before_overlay = {};
+    s.before_overlay_valid = false;
     s.compute.Reset();
     s.vertex.Reset();
     s.pixel.Reset();

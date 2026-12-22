@@ -342,6 +342,21 @@ inline void BeforeExecute(ID3D11DeviceContext *context, const std::vector<std::s
             s.current = mask;
     }
 }
+// A pre-rendered video covers the screen: UI drawn before it is hidden, so the
+// mask starts over and only UI drawn on top (subtitles) stays protected.
+inline void Uncover(ID3D11DeviceContext *c, std::vector<std::shared_ptr<Slot>> *recorded_masks) {
+    auto &s = State();
+    std::lock_guard lock(s.mutex);
+    for (auto &slot : s.slots) {
+        if (!slot->rtv || (recorded_masks ? slot->last_used_frame + 1 < s.frame : slot->clear_frame != s.frame))
+            continue;
+        const FLOAT clear[]{1, 1, 1, 1};
+        c->ClearRenderTargetView(slot->rtv.Get(), clear);
+        if (recorded_masks &&
+            std::find(recorded_masks->begin(), recorded_masks->end(), slot) == recorded_masks->end())
+            recorded_masks->push_back(slot);
+    }
+}
 inline bool HasDrawsThisFrame(UINT width, UINT height) {
     auto &s = State();
     std::lock_guard lock(s.mutex);
@@ -353,6 +368,23 @@ inline Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> Mask(ID3D11Device *devic
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
     if (s.current && s.current->width == width && s.current->height == height)
         device->CreateShaderResourceView(s.current->texture.Get(), nullptr, &view);
+    return view;
+}
+// Marks the whole picture as UI, for frame generation while a video is shown:
+// motion and depth belong to the hidden 3D world. Reads outside this single
+// black texel return 0 as well.
+inline Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> Covered(ID3D11Device *device) {
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = d.Height = d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+    d.Format = DXGI_FORMAT_R8_UNORM;
+    d.Usage = D3D11_USAGE_IMMUTABLE;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const std::uint8_t zero = 0;
+    const D3D11_SUBRESOURCE_DATA data{&zero, 1, 0};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (SUCCEEDED(device->CreateTexture2D(&d, &data, &texture)))
+        device->CreateShaderResourceView(texture.Get(), nullptr, &view);
     return view;
 }
 inline void RegisterBackbuffer(ID3D11Texture2D *texture) {
