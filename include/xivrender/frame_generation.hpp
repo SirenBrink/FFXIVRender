@@ -25,7 +25,11 @@ struct Camera {
     float near_plane = 0, far_plane = 0, fov = 0, aspect = 0;
     bool inverted = true, infinite = false, valid = false;
 };
+// Frame generation deliberately paused because of the game window's state.
+enum class WindowPause { None, Background, Minimized };
+
 struct Status {
+    WindowPause window_pause = WindowPause::None;
     bool available = false, active = false, latency = false, native_dynamic = false;
     unsigned factor = 1, maximum = 1;
     bool rate_measured = false, vsync_pacing_conflict = false;

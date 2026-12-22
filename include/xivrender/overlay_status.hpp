@@ -199,6 +199,9 @@ inline StatusItem fg_item(const Settings &settings, const Issues &issues, const 
         return {"Off", "Frame generation off", Health::Idle};
     if (!s.available)
         return {"Starting", "Waiting for presentation", Health::Warn};
+    if (s.window_pause != fg::WindowPause::None) // intended, so not a warning
+        return {"Paused", s.window_pause == fg::WindowPause::Minimized ? "Game minimized" : "Game in background",
+                Health::Idle};
     if (!s.rate_measured)
         return {std::to_string(s.factor) + "X", "Measuring output rate", Health::Ok};
     char real[48]{}, rate[48]{};

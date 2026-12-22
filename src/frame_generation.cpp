@@ -391,6 +391,7 @@ struct Presenter::Impl final : Global::Sink {
         std::lock_guard lock(g.mutex);
         g.backend.reset();
         g.status.active = g.status.latency = g.status.native_dynamic = false;
+        g.status.window_pause = WindowPause::None;
         g.status.factor = 1;
         g.status.latency_name = "Disabled";
         g.status.input_status = "FG inputs quarantined after SDK retirement failure";
@@ -1433,6 +1434,10 @@ struct Presenter::Impl final : Global::Sink {
             s.provider = cfg.enabled && cfg.backend != FrameGeneration::Off ? provider : FrameGeneration::Off;
             s.factor = enabled ? std::clamp(backend->last_presented(), 1u, factor) : 1;
             s.maximum = backend->maximum();
+            s.window_pause = retirement_unknown || provider == FrameGeneration::Off || allow_window_fg
+                                 ? WindowPause::None
+                             : minimized ? WindowPause::Minimized
+                                         : WindowPause::Background;
             s.latency = !retirement_unknown && backend->latency_available();
             s.latency_name =
                 retirement_unknown ? "Unavailable after SDK retirement failure" : backend->latency_name();
@@ -2360,6 +2365,7 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
     update([&](Status &s) {
         s.available = true;
         s.active = false;
+        s.window_pause = WindowPause::None;
         s.latency = impl_->backend->latency_available();
         s.factor = 1;
         s.rate_measured = false;
