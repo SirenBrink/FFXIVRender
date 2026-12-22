@@ -1826,13 +1826,22 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
 
     // --- Attention card ------------------------------------------------------
     if (issues.any()) {
-        const bool severe = status.conflict || issues.phase_missing || (issues.fg && fg_state.retries_exhausted) ||
+        const bool severe = status.conflict || issues.permissions || issues.phase_missing || (issues.fg && fg_state.retries_exhausted) ||
                             (issues.nr && nr_status.retries_exhausted) || issues.hdr || issues.phase_inverted ||
                             (issues.preview && preview_health.retries_exhausted);
         card("##xiv_alert", "Attention needed", [&] {
             if (status.conflict) {
                 const auto d = diagnose_failure(status.message);
                 draw_issue_callout("Startup", d.category, status.message, d.remediation, 0, 0, true);
+            }
+            if (issues.permissions) {
+                draw_issue_callout(
+                    "File Permissions", FailureCategory::ConfigurationConflict,
+                    status.folder_permission_error.empty()
+                        ? "XIVRender cannot write to the game folder (common with Steam installs in Program Files)."
+                        : status.folder_permission_error,
+                    "Grant your Windows user Modify/Write permissions on the FFXIV game folder (or move the game outside Program Files), then click Check runtime files.",
+                    0, 0, true);
             }
             if (issues.phase_missing) {
                 draw_issue_callout("HUD isolation", FailureCategory::MissingOrCorruptFile,

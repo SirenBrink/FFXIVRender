@@ -19,6 +19,8 @@ struct Status {
     std::uint64_t creates = 0, evaluations = 0, failures = 0, real_presents = 0;
     std::uint64_t last_evaluation_tick = 0;
     float real_fps = 0.0f;
+    bool folder_writable = true;
+    std::string folder_permission_error;
 };
 Settings settings_snapshot();
 void request_settings(const Settings &);

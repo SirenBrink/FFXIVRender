@@ -605,6 +605,15 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 const auto d = diagnose_failure(status.message);
                 draw_issue_callout("Startup", d.category, status.message, d.remediation, 0, 0, true);
             }
+            if (issues.permissions) {
+                draw_issue_callout(
+                    "File Permissions", FailureCategory::ConfigurationConflict,
+                    status.folder_permission_error.empty()
+                        ? "XIVRender cannot write to the game folder (common with Steam installs in Program Files)."
+                        : status.folder_permission_error,
+                    "Grant your Windows user Modify/Write permissions on the FFXIV game folder (or move the game outside Program Files), then click Check runtime files.",
+                    0, 0, true);
+            }
             if (issues.phase_missing) {
                 draw_issue_callout("HUD isolation", FailureCategory::MissingOrCorruptFile,
                                    "00_XIVRenderPhase.addon64 is not loaded.",

@@ -388,7 +388,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.4.93";
+        p.engineVersion = "XIVRender-0.4.94";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -763,10 +763,11 @@ class Streamline final : public Backend {
         c.cameraPinholeOffset = {0, 0};
         c.jitterOffset = {p.jitter_x, p.jitter_y};
         c.mvecScale = {1.f / p.render_width, 1.f / p.render_height};
+        const float fwd_sign = p.camera.projection[11] < 0.0f ? -1.0f : 1.0f;
         c.cameraPos = {iv._41, iv._42, iv._43};
         c.cameraRight = {iv._11, iv._12, iv._13};
         c.cameraUp = {iv._21, iv._22, iv._23};
-        c.cameraFwd = {iv._31, iv._32, iv._33};
+        c.cameraFwd = {iv._31 * fwd_sign, iv._32 * fwd_sign, iv._33 * fwd_sign};
         c.cameraNear = p.camera.near_plane;
         c.cameraFar = p.camera.infinite ? std::numeric_limits<float>::infinity() : p.camera.far_plane;
         c.cameraFOV = p.camera.fov;
@@ -1649,8 +1650,10 @@ class Fsr final : public Backend {
         XMFLOAT4X4 inv{};
         XMStoreFloat4x4(&inv, XMMatrixInverse(nullptr, XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4 *>(
                                                            p.camera.view.data()))));
+        const float fwd_sign = p.camera.projection[11] < 0.0f ? -1.0f : 1.0f;
         const float pos[]{inv._41, inv._42, inv._43}, up[]{inv._21, inv._22, inv._23},
-            right[]{inv._11, inv._12, inv._13}, forward[]{inv._31, inv._32, inv._33};
+            right[]{inv._11, inv._12, inv._13},
+            forward[]{inv._31 * fwd_sign, inv._32 * fwd_sign, inv._33 * fwd_sign};
         std::memcpy(d.cameraPosition, pos, 12);
         std::memcpy(d.cameraUp, up, 12);
         std::memcpy(d.cameraRight, right, 12);

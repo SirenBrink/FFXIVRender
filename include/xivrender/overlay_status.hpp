@@ -113,10 +113,10 @@ inline const std::string &fg_error_text(const fg::Status &s) {
 }
 
 struct Issues {
-    bool conflict = false, phase_missing = false, phase_inverted = false;
+    bool conflict = false, permissions = false, phase_missing = false, phase_inverted = false;
     bool fg_error = false; // reported even when frame generation is switched off
     bool fg = false, nr = false, hdr = false, preview = false;
-    bool any() const { return conflict || phase_missing || phase_inverted || fg || nr || hdr || preview; }
+    bool any() const { return conflict || permissions || phase_missing || phase_inverted || fg || nr || hdr || preview; }
 };
 
 inline Issues find_issues(const Settings &settings, const Status &status, const fg::Status &fg_state,
@@ -124,6 +124,7 @@ inline Issues find_issues(const Settings &settings, const Status &status, const 
                           const preview::PreviewStatus &preview_health) {
     Issues i;
     i.conflict = status.conflict;
+    i.permissions = !status.folder_writable;
     i.phase_missing = !rest::phase_module();
     i.phase_inverted = !i.phase_missing &&
         (GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64") ||
@@ -285,6 +286,10 @@ inline std::string copy_status_text(const Settings &settings, const Issues &issu
     const auto diagnosis = [&](const char *name, FailureCategory category, const std::string &text) {
         details += std::string("\n") + name + " diagnosis: [" + failure_category_name(category) + "] " + text;
     };
+    if (issues.permissions)
+        details += "\nPermissions: " + (status.folder_permission_error.empty()
+                                            ? std::string("Game folder is not writable")
+                                            : status.folder_permission_error);
     if (issues.fg)
         diagnosis("FG", fg_state.failure_category, fg_error_text(fg_state));
     if (issues.nr)
