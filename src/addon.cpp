@@ -231,7 +231,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.4.100; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.5.0; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -737,7 +737,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     configure_logging(app().settings.logging);
     vram_guard::set_enabled(app().settings.vram_emergency_mip_cap);
     native_nr::set_root(app().root);
-    log_message("0.4.100: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
+    log_message("0.5.0: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
     check_folder_permissions();
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");
