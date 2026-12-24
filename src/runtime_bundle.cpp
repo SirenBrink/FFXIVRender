@@ -159,8 +159,7 @@ BundleReport ValidateDescriptors(const std::filesystem::path &root, std::vector<
         const bool valid_parent =
             parent == PathKey(report.root) ||
             (module.name == "nvngx_dlssnr.dll" &&
-             (parent == PathKey(report.root / "nr" / "310.9.16-compat") ||
-              parent == PathKey(report.root / "nr" / "310.8-compat")));
+             parent == PathKey(report.root / "nr" / "310.9.16-compat"));
         if (!module.path.is_absolute() || !valid_parent ||
             Lower(utf8_path(module.path.filename())) != module.name) {
             module.exists = false;
@@ -211,8 +210,7 @@ BundleReport InspectBundle(const std::filesystem::path &root) {
     for (const auto *name : names) {
         ModuleDescriptor module{name, selected / name};
         if (std::string_view(name) == "nvngx_dlssnr.dll") {
-            for (const auto &candidate : {selected / "nr" / "310.9.16-compat" / name,
-                                          selected / "nr" / "310.8-compat" / name, selected / name}) {
+            for (const auto &candidate : {selected / "nr" / "310.9.16-compat" / name, selected / name}) {
                 error.clear();
                 if (std::filesystem::is_regular_file(candidate, error) && !error) {
                     module.path = candidate;

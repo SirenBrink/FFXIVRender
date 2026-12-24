@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
         Find(compat, "nvngx_dlssnr.dll").path = root / "nr" / "310.9.16-compat" / "nvngx_dlssnr.dll";
         assert(ValidateDescriptors(root, compat).nr_ready);
         Find(compat, "nvngx_dlssnr.dll").path = root / "nr" / "310.8-compat" / "nvngx_dlssnr.dll";
-        assert(ValidateDescriptors(root, compat).nr_ready);
+        assert(!ValidateDescriptors(root, compat).nr_ready);
         Find(compat, "nvngx_dlssnr.dll").path = root / "nr" / "unverified" / "nvngx_dlssnr.dll";
         assert(!ValidateDescriptors(root, compat).nr_ready);
         const std::filesystem::path unicode_root = L"C:\\XIVRender-\u30c6\u30b9\u30c8-\u0424";

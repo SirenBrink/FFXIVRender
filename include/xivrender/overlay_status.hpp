@@ -266,11 +266,6 @@ inline int fg_factor_limit(const Settings &settings, const fg::Status &s) {
     return 6;
 }
 
-inline bool nr_runtime_is_310_8(const Settings &settings) {
-    const auto &id = settings.nr.runtime_id;
-    return id == "310.8-compat" || id == "310.8" || id == "310.8.0";
-}
-
 // ---------------------------------------------------------------------------
 // "Copy rendering status"
 

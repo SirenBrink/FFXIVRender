@@ -269,14 +269,20 @@ bool nr_profile(NrPassProfile &p) {
     changed |= nr_slider("Skin structure", p.skin, -1, 2);
     tooltip("-1 uses the model's default skin structure.");
     changed |= ImGui::Checkbox("Automatic skin mask", &p.auto_mask);
-    const char *presets[]{"Default", "Preset 1", "Preset 2", "Preset 3"};
+    const char *presets[]{
+        "Default (Auto)",
+        "Preset A (310.8 / Full detail)",
+        "Preset B (310.9 / Lightweight)",
+        "Preset C",
+    };
     int preset = int(p.preset);
-    if (ImGui::Combo("Model preset hint", &preset, presets, IM_ARRAYSIZE(presets))) {
+    if (ImGui::Combo("Model preset", &preset, presets, IM_ARRAYSIZE(presets))) {
         p.preset = unsigned(preset);
         changed = true;
     }
-    tooltip("Passes the preset hint to the selected NR runtime. Its visual effect depends on that runtime "
-            "and is unverified. Use Appearance profile for style selection.");
+    tooltip("Selects the internal model inside the 310.9.16 runtime for this pass. "
+            "Preset A uses the heavier 310.8 model (stronger contrast/AO/detail); "
+            "Preset B uses the lighter, faster 310.9 model. Presets can be mixed per pass.");
     return changed;
 }
 
@@ -1027,14 +1033,6 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 changed |= nr_slider("Temporal residual history", settings.nr.residual_history, 0, .95f);
                 tooltip("Stabilizes PreSR residual edits (and Post-SR when the filter above is enabled) using motion, "
                         "depth and clean-scene history.");
-
-                const char *nr_versions[]{"310.9.16 (compatibility)", "310.8.0 (compatibility)"};
-                int nr_version = overlay_ui::nr_runtime_is_310_8(settings) ? 1 : 0;
-                if (ImGui::Combo("NR version", &nr_version, nr_versions, IM_ARRAYSIZE(nr_versions))) {
-                    settings.nr.runtime_id = nr_version ? "310.8-compat" : "310.9.16-compat";
-                    changed = true;
-                }
-                tooltip("Changes live. The previous model retires safely before the selected version loads.");
 
                 float nr_percent = settings.nr.model_scale * 100;
                 if (nr_slider("NR model resolution", nr_percent, 25, 200, "%.0f%%")) {

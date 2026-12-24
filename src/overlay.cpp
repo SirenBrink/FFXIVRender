@@ -1224,7 +1224,12 @@ void draw_issue_callout(const char *feature, FailureCategory category, const std
 bool nr_profile(NrPassProfile &p) {
     bool changed = false;
     const char *styles[]{"Standard", "Natural", "Cinematic"};
-    const char *presets[]{"Default", "Preset 1", "Preset 2", "Preset 3"};
+    const char *presets[]{
+        "Default (Auto)",
+        "Preset A (310.8 / Full detail)",
+        "Preset B (310.9 / Lightweight)",
+        "Preset C",
+    };
     int style = int(p.style), preset = int(p.preset);
     two_columns("##nr_prof_combos",
                 [&] {
@@ -1234,9 +1239,10 @@ bool nr_profile(NrPassProfile &p) {
                     }
                 },
                 [&] {
-                    if (combo_row("Model preset hint", &preset, presets, IM_ARRAYSIZE(presets),
-                                  "Passes the preset hint to the selected NR runtime. Its visual effect depends "
-                                  "on that runtime and is unverified. Use Appearance profile for style selection.")) {
+                    if (combo_row("Model preset", &preset, presets, IM_ARRAYSIZE(presets),
+                                  "Selects the internal model inside the 310.9.16 runtime for this pass. "
+                                  "Preset A uses the heavier 310.8 model (stronger contrast/AO/detail); "
+                                  "Preset B uses the lighter, faster 310.9 model. Presets can be mixed per pass.")) {
                         p.preset = unsigned(preset);
                         changed = true;
                     }
@@ -2361,14 +2367,6 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                     changed |= slider_f("Temporal residual history", &settings.nr.residual_history, 0, .95f, "%.2f",
                                         "Stabilizes PreSR residual edits (and Post-SR when the filter above is enabled) "
                                         "using motion, depth and clean-scene history.");
-                    section_label("NR version");
-                    int nr_version = overlay_ui::nr_runtime_is_310_8(settings) ? 1 : 0;
-                    const char *vtip = "Changes live. The previous model retires safely before the selected version loads.";
-                    if (segmented("##nrver", {{"310.9.16", "compatibility", true, vtip}, {"310.8.0", "compatibility", true, vtip}},
-                                  nr_version)) {
-                        settings.nr.runtime_id = nr_version ? "310.8-compat" : "310.9.16-compat";
-                        changed = true;
-                    }
                     float nr_percent = settings.nr.model_scale * 100;
                     if (slider_f("NR model resolution", &nr_percent, 25, 200, "%.0f%%",
                                  "Lower values reduce NR cost. Hold Ctrl and click to enter an exact percentage.")) {

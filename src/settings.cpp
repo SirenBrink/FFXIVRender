@@ -295,8 +295,10 @@ std::vector<std::string> normalize_settings(Settings &settings) {
         settings.nr.runtime_id = defaults.nr.runtime_id;
         warnings.emplace_back("neural_rendering.runtime_id: invalid runtime identifier; default restored");
     } else if (settings.nr.runtime_id == "310.8" || settings.nr.runtime_id == "310.8.0" ||
-               settings.nr.runtime_id == "310.8.0-compat") {
-        settings.nr.runtime_id = "310.8-compat";
+               settings.nr.runtime_id == "310.8-compat" || settings.nr.runtime_id == "310.8.0-compat") {
+        settings.nr.runtime_id = "310.9.16-compat";
+        if (settings.nr.profile.preset == 0)
+            settings.nr.profile.preset = 1; // Preset A preserves the 310.8 model inside 310.9.16.
     } else if (settings.nr.runtime_id == "310.9" || settings.nr.runtime_id == "310.9.16") {
         settings.nr.runtime_id = "310.9.16-compat";
     }

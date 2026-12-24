@@ -520,11 +520,9 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
         {
             std::error_code ec;
             if (!std::filesystem::is_regular_file(nr_dll, ec)) {
-                const bool want_310_8 = cfg.runtime_id.starts_with("310.8");
                 const wchar_t *fallbacks[] = {
-                    want_310_8 ? L"310.8-compat" : L"310.9.16-compat",
-                    want_310_8 ? L"310.8.0" : L"310.9.16",
-                    want_310_8 ? L"310.8" : L"310.9.16-compat",
+                    L"310.9.16-compat",
+                    L"310.9.16",
                 };
                 for (const wchar_t *dir : fallbacks) {
                     const auto candidate = runtime / L"nr" / dir / L"nvngx_dlssnr.dll";

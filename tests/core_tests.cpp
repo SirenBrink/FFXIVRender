@@ -91,7 +91,12 @@ void check_settings(const std::filesystem::path &folder) {
     check(!normalize_settings(invalid_runtime).empty(), "Runtime traversal was accepted");
     check(invalid_runtime.nr.runtime_id == Settings{}.nr.runtime_id,
           "Invalid runtime id did not restore default");
-    changed.nr.runtime_id = "310.8-compat";
+    Settings legacy_310_8;
+    legacy_310_8.nr.runtime_id = "310.8-compat";
+    normalize_settings(legacy_310_8);
+    check(legacy_310_8.nr.runtime_id == "310.9.16-compat" && legacy_310_8.nr.profile.preset == 1,
+          "Legacy 310.8 runtime did not migrate to 310.9.16 Preset A");
+    changed.nr.runtime_id = "310.9.16-compat";
     changed.nr.enabled = true;
     changed.nr.passes = 3;
     changed.nr.profile = {3, 2, .7f, .8f, .9f, .3f, false};
