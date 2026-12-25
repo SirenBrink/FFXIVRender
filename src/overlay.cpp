@@ -2333,8 +2333,22 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
     case NeuralRendering: {
         ImGui::BeginDisabled(status.conflict);
         card("##xiv_nr_core", "Neural Rendering core", [&] {
-            changed |= toggle("Enable Neural Rendering", &settings.nr.enabled,
-                              "Runs NR over the game scene after native DLSS, before HUD and ReShade effects.");
+            two_columns("##nr_core_header",
+                [&] {
+                    changed |= toggle("Enable Neural Rendering", &settings.nr.enabled,
+                                      "Runs NR over the game scene after native DLSS, before HUD and ReShade effects.");
+                },
+                [&] {
+                    section_label("Live view");
+                    int vm = std::clamp(int(settings.nr.view_mode), 0, 3);
+                    const char *vmtip = "Live diagnostic view (resets to NR on launch; instant, no model reset).";
+                    if (segmented("##nrview", {{"NR", "", true, vmtip}, {"Raw", "", true, vmtip},
+                                               {"Motion", "", true, vmtip}, {"Depth", "", true, vmtip}},
+                                  vm)) {
+                        settings.nr.view_mode = static_cast<NrViewMode>(vm);
+                        changed = true;
+                    }
+                });
             two_columns("##nr_core_cols",
                 [&] {
                     changed |= nr_shortcut(settings, runtime);
@@ -2367,6 +2381,29 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                     changed |= slider_f("Temporal residual history", &settings.nr.residual_history, 0, .95f, "%.2f",
                                         "Stabilizes PreSR residual edits (and Post-SR when the filter above is enabled) "
                                         "using motion, depth and clean-scene history.");
+                    const char *match_names[]{"Off", "Subtle", "Balanced", "Strong"};
+                    int match_mode = std::clamp(int(settings.nr.match_game_tones), 0, 3);
+                    if (combo_row("Match game tones", &match_mode, match_names, IM_ARRAYSIZE(match_names),
+                                  "Preserves the game's global scene exposure while keeping NR's local lighting "
+                                  "and micro-detail.")) {
+                        settings.nr.match_game_tones = static_cast<NrMatchTones>(match_mode);
+                        changed = true;
+                    }
+                    changed |= slider_f("RCAS sharpening", &settings.nr.rcas_sharpening, 0.0f, 1.0f,
+                                        settings.nr.rcas_sharpening <= 0.001f ? "Off" : "%.2f",
+                                        "Contrast-adaptive sharpening applied right after NR in the same pipeline "
+                                        "with anti-ringing clamping.");
+                    section_label("VRAM buffering");
+                    int vram_mode = std::clamp(int(settings.nr.vram_buffering), 0, 2);
+                    const char *vram_tip = "Full uses double-buffered transfer surfaces for maximum throughput. "
+                                           "Reduced halves transfer VRAM (single-buffered). Minimal also disables "
+                                           "Post-SR temporal history to save extra VRAM on 8-10 GB cards.";
+                    if (segmented("##nrvram", {{"Full", "", true, vram_tip}, {"Reduced", "", true, vram_tip},
+                                               {"Minimal", "", true, vram_tip}},
+                                  vram_mode)) {
+                        settings.nr.vram_buffering = static_cast<NrVramBuffering>(vram_mode);
+                        changed = true;
+                    }
                     float nr_percent = settings.nr.model_scale * 100;
                     if (slider_f("NR model resolution", &nr_percent, 25, 200, "%.0f%%",
                                  "Lower values reduce NR cost. Hold Ctrl and click to enter an exact percentage.")) {
@@ -2644,30 +2681,104 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
             muted("Tuning applies while dragging. Changing pass count or resolution reloads NR after settling.");
         });
 
-        card("##xiv_nr_prof", "Saved NR profiles", [&] {
-            static int nr_slot = 0;
-            static std::string nr_slot_msg;
-            section_label("Profile slot");
-            slot_combo("##nrslot", &nr_slot, "Load NR profile", "Save NR profile");
-            same_line_if_fits(button_width("Load NR profile"));
-            if (button_primary("Load NR profile")) {
+        card("##xiv_nr_prof", "NR Presets", [&] {
+            static std::vector<std::string> presets;
+            static bool presets_loaded = false;
+            static int preset_index = 0;
+            static char preset_name[65]{};
+            static std::string preset_msg;
+            auto refresh = [&] {
+                presets = list_nr_presets();
+                if (presets.empty())
+                    preset_index = 0;
+                else
+                    preset_index = std::clamp(preset_index, 0, int(presets.size()) - 1);
+                presets_loaded = true;
+            };
+            if (!presets_loaded)
+                refresh();
+            const std::string selected =
+                (preset_index >= 0 && preset_index < int(presets.size())) ? presets[size_t(preset_index)] : "";
+            const bool selected_builtin = is_builtin_nr_preset(selected);
+            section_label("Active preset");
+            ImGui::SetNextItemWidth(std::min(320.0f * g.s, ImGui::GetContentRegionAvail().x));
+            if (ImGui::BeginCombo("##nrpreset_combo", selected.empty() ? "(none)" : selected.c_str())) {
+                for (int i = 0; i < int(presets.size()); ++i) {
+                    const bool is_sel = (i == preset_index);
+                    if (ImGui::Selectable(presets[size_t(i)].c_str(), is_sel)) {
+                        preset_index = i;
+                        std::string error;
+                        if (load_nr_preset(presets[size_t(i)], settings.nr, error)) {
+                            changed = true;
+                            preset_msg = "Loaded \"" + presets[size_t(i)] + "\".";
+                        } else {
+                            preset_msg = error;
+                        }
+                    }
+                    if (is_sel)
+                        ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+            same_line_if_fits(button_width("Load"));
+            if (button_primary("Load") && !selected.empty()) {
                 std::string error;
-                if (load_nr_slot(unsigned(nr_slot + 1), settings.nr, error)) {
+                if (load_nr_preset(selected, settings.nr, error)) {
                     changed = true;
-                    nr_slot_msg = "NR profile loaded.";
+                    preset_msg = "Loaded \"" + selected + "\".";
                 } else {
-                    nr_slot_msg = error;
+                    preset_msg = error;
                 }
             }
-            tooltip("Loads NR tuning and performance choices. Keeps runtime, enabled state and focus behavior.");
-            same_line_if_fits(button_width("Save NR profile"));
-            if (button_outline("Save NR profile")) {
+            same_line_if_fits(button_width("Delete"));
+            ImGui::BeginDisabled(selected.empty() || selected_builtin);
+            if (button_outline("Delete")) {
                 std::string error;
-                nr_slot_msg = save_nr_slot(unsigned(nr_slot + 1), settings.nr, error) ? "NR profile saved." : error;
+                if (delete_nr_preset(selected, error)) {
+                    preset_msg = "Deleted \"" + selected + "\".";
+                    refresh();
+                } else {
+                    preset_msg = error;
+                }
             }
-            if (!nr_slot_msg.empty())
-                colored_wrapped(g.t.accent_text, nr_slot_msg);
-            muted("Loads NR tuning and performance choices. Keeps runtime, enabled state and focus behavior.");
+            ImGui::EndDisabled();
+            same_line_if_fits(button_width("Restore defaults"));
+            if (button_outline("Restore defaults")) {
+                const auto keep_rt = settings.nr.runtime_id;
+                const auto keep_en = settings.nr.enabled;
+                const auto keep_p = settings.nr.pause_on_focus_loss;
+                const auto keep_v = settings.nr.view_mode;
+                settings.nr = {};
+                settings.nr.runtime_id = keep_rt;
+                settings.nr.enabled = keep_en;
+                settings.nr.pause_on_focus_loss = keep_p;
+                settings.nr.view_mode = keep_v;
+                changed = true;
+                preset_msg = "NR settings restored to defaults.";
+            }
+            gap(4);
+            section_label("Save current as named preset");
+            ImGui::SetNextItemWidth(std::min(260.0f * g.s, ImGui::GetContentRegionAvail().x));
+            ImGui::InputTextWithHint("##nr_preset_name", "New preset name...", preset_name, sizeof(preset_name));
+            same_line_if_fits(button_width("Save preset"));
+            if (button_outline("Save preset")) {
+                std::string error;
+                const std::string name(preset_name);
+                if (save_nr_preset(name, settings.nr, error)) {
+                    refresh();
+                    for (int i = 0; i < int(presets.size()); ++i)
+                        if (presets[size_t(i)] == name) { preset_index = i; break; }
+                    preset_msg = "Saved \"" + name + "\".";
+                } else {
+                    preset_msg = error;
+                }
+            }
+            same_line_if_fits(button_width("Refresh"));
+            if (button_outline("Refresh"))
+                refresh();
+            if (!preset_msg.empty())
+                colored_wrapped(g.t.accent_text, preset_msg);
+            muted("Built-in presets are read-only. User presets (including legacy NR-1..NR-8) live in XIVRender/profiles/.");
         });
         ImGui::EndDisabled();
         break;

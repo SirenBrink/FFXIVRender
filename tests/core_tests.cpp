@@ -114,6 +114,9 @@ void check_settings(const std::filesystem::path &folder) {
     changed.nr.skin_colour_strength = .4f;
     changed.nr.environment_detail = .7f;
     changed.nr.environment_colour = .8f;
+    changed.nr.rcas_sharpening = 0.35f;
+    changed.nr.match_game_tones = NrMatchTones::Balanced;
+    changed.nr.vram_buffering = NrVramBuffering::Reduced;
     changed.nr.fine_tune.enabled = true;
     changed.nr.fine_tune.edit_strength = 1.15f;
     changed.nr.fine_tune.brightening = 0.85f;

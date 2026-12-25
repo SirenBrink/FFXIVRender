@@ -1,6 +1,7 @@
 #pragma once
 #include "settings.hpp"
 #include <string>
+#include <vector>
 #include <cstdint>
 #include <functional>
 namespace xivrender {
@@ -34,4 +35,9 @@ bool save_requested_settings(std::string &error);
 void request_rescan();
 bool save_nr_slot(unsigned, const NeuralRenderingSettings &, std::string &error);
 bool load_nr_slot(unsigned, NeuralRenderingSettings &, std::string &error);
+std::vector<std::string> list_nr_presets();
+bool is_builtin_nr_preset(const std::string &name);
+bool save_nr_preset(const std::string &name, const NeuralRenderingSettings &, std::string &error);
+bool load_nr_preset(const std::string &name, NeuralRenderingSettings &, std::string &error);
+bool delete_nr_preset(const std::string &name, std::string &error);
 } // namespace xivrender

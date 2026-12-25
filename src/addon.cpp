@@ -30,6 +30,7 @@
 #include "xivrender/depth.hpp"
 #include "xivrender/mip_bias.hpp"
 #include "xivrender/trace.hpp"
+#include "xivrender/utf8_path.hpp"
 #include <windows.h>
 #include <psapi.h>
 #include <wrl/client.h>
@@ -38,6 +39,9 @@
 #include <vector>
 #include <atomic>
 #include <filesystem>
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <bcrypt.h>
 namespace xivrender {
 namespace {
@@ -231,7 +235,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.5.2; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.5.3; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -611,6 +615,163 @@ bool load_nr_slot(unsigned slot, NeuralRenderingSettings &nr, std::string &error
     return load_nr_profile(app().root / L"XIVRender/profiles" / ("NR-" + std::to_string(slot) + ".ini"), nr,
                            error);
 }
+namespace {
+constexpr std::array<const char *, 4> kBuiltinNrPresets{
+    "Built-in: Balanced 1-Pass",
+    "Built-in: Crisp 2-Pass (A + B)",
+    "Built-in: Natural Subtle",
+    "Built-in: Performance (Pre-SR)",
+};
+bool valid_preset_name(const std::string &name) {
+    if (name.empty() || name.size() > 64)
+        return false;
+    if (name.front() == ' ' || name.back() == ' ' || name.back() == '.')
+        return false;
+    if (name == "." || name == "..")
+        return false;
+    for (unsigned char c : name) {
+        if (c < 0x20 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' ||
+            c == '>' || c == '|')
+            return false;
+    }
+    return true;
+}
+bool apply_builtin_nr_preset(const std::string &name, NeuralRenderingSettings &nr) {
+    const auto keep_runtime = nr.runtime_id;
+    const auto keep_enabled = nr.enabled;
+    const auto keep_pause = nr.pause_on_focus_loss;
+    const auto keep_view = nr.view_mode;
+    NeuralRenderingSettings p{};
+    p.runtime_id = keep_runtime;
+    p.enabled = keep_enabled;
+    p.pause_on_focus_loss = keep_pause;
+    p.view_mode = keep_view;
+    if (name == kBuiltinNrPresets[0]) {
+        p.passes = 1;
+        p.profile.preset = 2; // Preset B (310.9 lightweight)
+        p.profile.style = 0;  // Standard
+        p.profile.intensity = 1.0f;
+        p.profile.structure = 1.0f;
+        p.profile.tone = 1.0f;
+        nr = p;
+        return true;
+    }
+    if (name == kBuiltinNrPresets[1]) {
+        p.passes = 2;
+        p.feedback = 0.35f;
+        p.profile.preset = 1; // Pass 1: Preset A (310.8 full detail)
+        p.profile.style = 0;
+        p.profile.intensity = 1.0f;
+        p.profile.structure = 1.0f;
+        p.profile.tone = 1.0f;
+        p.later_passes[0].inherit = false;
+        p.later_passes[0].profile = p.profile;
+        p.later_passes[0].profile.preset = 2; // Pass 2: Preset B (310.9 lightweight)
+        p.later_passes[0].profile.tone = 0.0f;
+        p.rcas_sharpening = 0.15f;
+        p.fine_tune.enabled = true;
+        p.fine_tune.color_change = 0.85f;
+        p.fine_tune.hue_shift = 0.65f;
+        p.fine_tune.large_scale_tone = 0.65f;
+        p.fine_tune.halo_removal = 0.25f;
+        nr = p;
+        return true;
+    }
+    if (name == kBuiltinNrPresets[2]) {
+        p.passes = 1;
+        p.profile.preset = 2;
+        p.profile.style = 1; // Natural
+        p.profile.intensity = 0.85f;
+        p.match_game_tones = NrMatchTones::Balanced;
+        p.fine_tune.enabled = true;
+        p.fine_tune.color_change = 0.65f;
+        p.fine_tune.hue_shift = 0.45f;
+        p.fine_tune.large_scale_tone = 0.50f;
+        nr = p;
+        return true;
+    }
+    if (name == kBuiltinNrPresets[3]) {
+        p.passes = 1;
+        p.profile.preset = 2;
+        p.generate_before_sr_apply_after = true;
+        p.model_scale = 0.75f;
+        p.vram_buffering = NrVramBuffering::Reduced;
+        nr = p;
+        return true;
+    }
+    return false;
+}
+} // namespace
+bool is_builtin_nr_preset(const std::string &name) {
+    return std::find(kBuiltinNrPresets.begin(), kBuiltinNrPresets.end(), name) != kBuiltinNrPresets.end();
+}
+std::vector<std::string> list_nr_presets() {
+    std::vector<std::string> out(kBuiltinNrPresets.begin(), kBuiltinNrPresets.end());
+    std::vector<std::string> user;
+    std::error_code ec;
+    const auto dir = app().root / L"XIVRender/profiles";
+    if (std::filesystem::is_directory(dir, ec) && !ec) {
+        for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec || !entry.is_regular_file(ec)) continue;
+            const auto path = entry.path();
+            auto ext = utf8_path(path.extension());
+            for (auto &c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ext != ".ini") continue;
+            const auto stem = utf8_path(path.stem());
+            if (stem.starts_with("Settings-")) continue;
+            if (!valid_preset_name(stem) || is_builtin_nr_preset(stem)) continue;
+            user.push_back(stem);
+        }
+    }
+    std::sort(user.begin(), user.end(), [](const std::string &a, const std::string &b) {
+        return _stricmp(a.c_str(), b.c_str()) < 0;
+    });
+    out.insert(out.end(), user.begin(), user.end());
+    return out;
+}
+bool save_nr_preset(const std::string &name, const NeuralRenderingSettings &nr, std::string &error) {
+    if (is_builtin_nr_preset(name)) {
+        error = "Built-in presets are read-only; enter a new name to save a copy";
+        return false;
+    }
+    if (!valid_preset_name(name)) {
+        error = "Invalid preset name (avoid / \\ : * ? \" < > |)";
+        return false;
+    }
+    return save_nr_profile(app().root / L"XIVRender/profiles" / (name + ".ini"), nr, error);
+}
+bool load_nr_preset(const std::string &name, NeuralRenderingSettings &nr, std::string &error) {
+    if (apply_builtin_nr_preset(name, nr)) {
+        error.clear();
+        return true;
+    }
+    if (!valid_preset_name(name)) {
+        error = "Invalid preset name";
+        return false;
+    }
+    const auto keep_view = nr.view_mode;
+    const bool ok = load_nr_profile(app().root / L"XIVRender/profiles" / (name + ".ini"), nr, error);
+    if (ok)
+        nr.view_mode = keep_view;
+    return ok;
+}
+bool delete_nr_preset(const std::string &name, std::string &error) {
+    if (is_builtin_nr_preset(name)) {
+        error = "Built-in presets cannot be deleted";
+        return false;
+    }
+    if (!valid_preset_name(name)) {
+        error = "Invalid preset name";
+        return false;
+    }
+    std::error_code ec;
+    const auto path = app().root / L"XIVRender/profiles" / (name + ".ini");
+    if (!std::filesystem::remove(path, ec) || ec) {
+        error = ec ? ec.message() : "Preset file was not found";
+        return false;
+    }
+    return true;
+}
 bool save_full_slot(unsigned slot, const Settings &settings, std::string &error) {
     if (slot < 1 || slot > 8) { error = "Invalid settings profile slot"; return false; }
     return save_settings(app().root / L"XIVRender/profiles" / ("Settings-" + std::to_string(slot) + ".ini"), settings, error);
@@ -737,7 +898,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     configure_logging(app().settings.logging);
     vram_guard::set_enabled(app().settings.vram_emergency_mip_cap);
     native_nr::set_root(app().root);
-    log_message("0.5.2: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
+    log_message("0.5.3: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
     check_folder_permissions();
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");

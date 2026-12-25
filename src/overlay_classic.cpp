@@ -1067,6 +1067,36 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 tooltip("Stabilizes PreSR residual edits (and Post-SR when the filter above is enabled) using motion, "
                         "depth and clean-scene history.");
 
+                const char *view_modes[]{"NR", "Raw", "Motion", "Depth"};
+                int vm = std::clamp(int(settings.nr.view_mode), 0, 3);
+                if (ImGui::Combo("Live view##nr", &vm, view_modes, IM_ARRAYSIZE(view_modes))) {
+                    settings.nr.view_mode = static_cast<NrViewMode>(vm);
+                    changed = true;
+                }
+                tooltip("Live diagnostic view (resets to NR on launch; instant, no model reset).");
+
+                const char *match_names[]{"Off", "Subtle", "Balanced", "Strong"};
+                int match_mode = std::clamp(int(settings.nr.match_game_tones), 0, 3);
+                if (ImGui::Combo("Match game tones", &match_mode, match_names, IM_ARRAYSIZE(match_names))) {
+                    settings.nr.match_game_tones = static_cast<NrMatchTones>(match_mode);
+                    changed = true;
+                }
+                tooltip("Preserves the game's global scene exposure while keeping NR's local lighting and micro-detail.");
+
+                if (nr_slider("RCAS sharpening", settings.nr.rcas_sharpening, 0.0f, 1.0f,
+                              settings.nr.rcas_sharpening <= 0.001f ? "Off" : "%.2f"))
+                    changed = true;
+                tooltip("Contrast-adaptive sharpening applied right after NR with anti-ringing clamping.");
+
+                const char *vram_names[]{"Full (double-buffered)", "Reduced (single-buffered)",
+                                         "Minimal (single-buffered, no Post-SR history)"};
+                int vram_mode = std::clamp(int(settings.nr.vram_buffering), 0, 2);
+                if (ImGui::Combo("VRAM buffering", &vram_mode, vram_names, IM_ARRAYSIZE(vram_names))) {
+                    settings.nr.vram_buffering = static_cast<NrVramBuffering>(vram_mode);
+                    changed = true;
+                }
+                tooltip("Reduces D3D11/D3D12 transfer and history VRAM usage on 8-10 GB GPUs.");
+
                 float nr_percent = settings.nr.model_scale * 100;
                 if (nr_slider("NR model resolution", nr_percent, 25, 200, "%.0f%%")) {
                     settings.nr.model_scale = nr_percent / 100;
@@ -1131,29 +1161,98 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 }
             });
 
-            draw_card("##xiv_nr_prof", "Saved NR profiles", base_font, scale, [&](float) {
-                static int nr_slot = 0;
-                static std::string nr_slot_msg;
-                const char *slots[]{"Profile 1", "Profile 2", "Profile 3", "Profile 4",
-                                    "Profile 5", "Profile 6", "Profile 7", "Profile 8"};
-                ImGui::Combo("Profile slot##nr", &nr_slot, slots, IM_ARRAYSIZE(slots));
-                if (ImGui::Button("Save NR profile")) {
-                    std::string error;
-                    nr_slot_msg = save_nr_slot(unsigned(nr_slot + 1), settings.nr, error) ? "NR profile saved." : error;
+            draw_card("##xiv_nr_prof", "NR Presets", base_font, scale, [&](float) {
+                static std::vector<std::string> presets;
+                static bool presets_loaded = false;
+                static int preset_index = 0;
+                static char preset_name[65]{};
+                static std::string preset_msg;
+                auto refresh = [&] {
+                    presets = list_nr_presets();
+                    if (presets.empty())
+                        preset_index = 0;
+                    else
+                        preset_index = std::clamp(preset_index, 0, int(presets.size()) - 1);
+                    presets_loaded = true;
+                };
+                if (!presets_loaded)
+                    refresh();
+                const std::string selected =
+                    (preset_index >= 0 && preset_index < int(presets.size())) ? presets[size_t(preset_index)] : "";
+                const bool selected_builtin = is_builtin_nr_preset(selected);
+                if (ImGui::BeginCombo("Preset##nr", selected.empty() ? "(none)" : selected.c_str())) {
+                    for (int i = 0; i < int(presets.size()); ++i) {
+                        const bool is_sel = (i == preset_index);
+                        if (ImGui::Selectable(presets[size_t(i)].c_str(), is_sel)) {
+                            preset_index = i;
+                            std::string error;
+                            if (load_nr_preset(presets[size_t(i)], settings.nr, error)) {
+                                changed = true;
+                                preset_msg = "Loaded \"" + presets[size_t(i)] + "\".";
+                            } else {
+                                preset_msg = error;
+                            }
+                        }
+                        if (is_sel)
+                            ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
                 }
-                ImGui::SameLine();
-                if (ImGui::Button("Load NR profile")) {
+                if (ImGui::Button("Load preset") && !selected.empty()) {
                     std::string error;
-                    if (load_nr_slot(unsigned(nr_slot + 1), settings.nr, error)) {
+                    if (load_nr_preset(selected, settings.nr, error)) {
                         changed = true;
-                        nr_slot_msg = "NR profile loaded.";
+                        preset_msg = "Loaded \"" + selected + "\".";
                     } else {
-                        nr_slot_msg = error;
+                        preset_msg = error;
                     }
                 }
-                tooltip("Loads NR tuning and performance choices. Keeps runtime, enabled state and focus behavior.");
-                if (!nr_slot_msg.empty())
-                    ImGui::TextDisabled("%s", nr_slot_msg.c_str());
+                ImGui::SameLine();
+                ImGui::BeginDisabled(selected.empty() || selected_builtin);
+                if (ImGui::Button("Delete preset")) {
+                    std::string error;
+                    if (delete_nr_preset(selected, error)) {
+                        preset_msg = "Deleted \"" + selected + "\".";
+                        refresh();
+                    } else {
+                        preset_msg = error;
+                    }
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::Button("Restore defaults")) {
+                    const auto keep_rt = settings.nr.runtime_id;
+                    const auto keep_en = settings.nr.enabled;
+                    const auto keep_p = settings.nr.pause_on_focus_loss;
+                    const auto keep_v = settings.nr.view_mode;
+                    settings.nr = {};
+                    settings.nr.runtime_id = keep_rt;
+                    settings.nr.enabled = keep_en;
+                    settings.nr.pause_on_focus_loss = keep_p;
+                    settings.nr.view_mode = keep_v;
+                    changed = true;
+                    preset_msg = "NR settings restored to defaults.";
+                }
+                ImGui::InputTextWithHint("Save as##nr_preset_name", "New preset name...", preset_name,
+                                         sizeof(preset_name));
+                if (ImGui::Button("Save preset")) {
+                    std::string error;
+                    const std::string name(preset_name);
+                    if (save_nr_preset(name, settings.nr, error)) {
+                        refresh();
+                        for (int i = 0; i < int(presets.size()); ++i)
+                            if (presets[size_t(i)] == name) { preset_index = i; break; }
+                        preset_msg = "Saved \"" + name + "\".";
+                    } else {
+                        preset_msg = error;
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Refresh list"))
+                    refresh();
+                if (!preset_msg.empty())
+                    ImGui::TextDisabled("%s", preset_msg.c_str());
+                ImGui::TextDisabled("Built-in presets are read-only. User presets (including NR-1..NR-8) live in XIVRender/profiles/.");
             });
 
             ImGui::EndDisabled();

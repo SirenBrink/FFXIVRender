@@ -20,6 +20,7 @@ struct Key {
     unsigned passes = 1;
     std::array<unsigned, 8> styles{}, presets{};
     bool linear_hdr = false, hdr_input = false, color_jittered = false, keep_faces = false;
+    NrVramBuffering vram_buffering = NrVramBuffering::Full;
     bool operator==(const Key &) const = default;
 };
 unsigned model_extent(unsigned output, float scale) {
@@ -74,9 +75,14 @@ std::uint64_t required_memory(const Key &key, const SourceFrame &f) {
     constexpr std::uint64_t mib = 1024ull * 1024;
     const auto pixels = std::uint64_t(key.width) * key.height;
     const unsigned total_features = key.passes + (key.keep_faces ? 1u : 0u);
+    const bool single_buffered = key.vram_buffering != NrVramBuffering::Full;
+    const std::uint64_t headroom = key.vram_buffering == NrVramBuffering::Minimal ? 512 * mib
+                                 : key.vram_buffering == NrVramBuffering::Reduced ? 640 * mib
+                                                                                  : 768 * mib;
     const auto storage =
-        pixels * (total_features > 1 ? 32 : 24) + std::uint64_t(f.output_width) * f.output_height * 8;
-    return storage + pixels * 128 * total_features + 768 * mib;
+        pixels * (single_buffered ? 16 : (total_features > 1 ? 32 : 24)) +
+        std::uint64_t(f.output_width) * f.output_height * 8;
+    return storage + pixels * 128 * total_features + headroom;
 }
 } // namespace
 struct Pipeline::Impl {
@@ -461,6 +467,7 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     target.color_jittered = f.color_jittered;
     target.hdr_input = cfg.hdr_input;
     target.keep_faces = cfg.keep_faces;
+    target.vram_buffering = cfg.vram_buffering;
     target.passes = std::clamp(cfg.passes, 1u, 8u);
     std::array<NrPassProfile, 8> profiles{};
     bool tuning_changed = false;
@@ -488,7 +495,8 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
         engine_state.phase == EnginePhase::Ready && GetTickCount64() - s.pending_since < 200 &&
         target.device == s.running.device && target.runtime == s.running.runtime &&
         target.linear_hdr == s.running.linear_hdr && target.hdr_input == s.running.hdr_input &&
-        target.color_jittered == s.running.color_jittered && target.keep_faces == s.running.keep_faces;
+        target.color_jittered == s.running.color_jittered && target.keep_faces == s.running.keep_faces &&
+        target.vram_buffering == s.running.vram_buffering;
     if (keep_current_grid)
         target = s.running;
     if (s.recreate || !(target == s.running) || engine_state.phase == EnginePhase::Closed ||
@@ -509,9 +517,12 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
         if (budget_ok && available < s.budget_needed)
             return s.memory_failure("Insufficient NR VRAM: " + std::to_string(available >> 20) +
                                     " MiB available, " + std::to_string(s.budget_needed >> 20) + " MiB estimated");
-        // Use 2 independent shared surface slots when VRAM headroom permits so
-        // frame N+1 can prepare without waiting for frame N to retire.
-        const bool double_buffer = !budget_ok || available >= s.budget_needed + 256ull * 1024 * 1024;
+        // Use 2 independent shared surface slots when VRAM headroom permits in
+        // Full buffering mode. Reduced/Minimal force single-buffered shared
+        // transfer surfaces to cut D3D11/D3D12 interop VRAM in half.
+        const bool force_single = target.vram_buffering != NrVramBuffering::Full;
+        const bool double_buffer =
+            !force_single && (!budget_ok || available >= s.budget_needed + 256ull * 1024 * 1024);
         if (!s.bridge.Initialize(s.attached.Get(), target.width, target.height, double_buffer ? 2u : 3u, error,
                                  !double_buffer))
             return s.fail(error);
@@ -731,11 +742,15 @@ bool Pipeline::FinishAsync() {
         return s.fail(error);
     auto f = flight.source;
     const auto &cfg = flight.cfg;
-    const bool use_post_sr_filter = !f.color_jittered && cfg.post_sr_temporal_filter && cfg.residual_history > 0;
+    const bool use_post_sr_filter = !f.color_jittered && cfg.post_sr_temporal_filter &&
+                                    cfg.residual_history > 0 &&
+                                    cfg.vram_buffering != NrVramBuffering::Minimal;
     const bool use_edit_cache = !f.color_jittered && cfg.edit_cadence > 1;
     f.temporal_residual = use_post_sr_filter || use_edit_cache;
     f.history_weight = use_post_sr_filter ? cfg.residual_history : 0.0f;
-    f.reset_residual = flight.reset || cfg != s.previous_settings;
+    auto prev_cmp = s.previous_settings;
+    prev_cmp.view_mode = cfg.view_mode;
+    f.reset_residual = flight.reset || cfg != prev_cmp;
     const bool applied =
         s.images.Composite(s.attached.Get(), f, flight.target.width, flight.target.height,
                            flight.frame->colour_in.srv11.Get(), flight.frame->colour_out.srv11.Get(), error, &cfg);
@@ -774,12 +789,14 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     auto &report = s.status;
     // Fast path: Temporal Edit Cache reprojection in Post-SR mode skips D3D12
     // interop and nvngx_dlssnr.dll completely on intermediate cadence frames.
+    auto prev_cmp = s.previous_settings;
+    prev_cmp.view_mode = cfg.view_mode;
     if (cfg.enabled && (!cfg.pause_on_focus_loss || focused) && !s.failed && !s.recreate && !s.reset_next &&
         !input.reset && !input.motion_jittered && !input.images.color_jittered && cfg.edit_cadence > 1 &&
         s.cadence_remaining > 0 && s.images.HasHistory() && s.frame_seen &&
         input.frame_id == s.previous_frame + 1 && input.sr_feature == s.previous_sr &&
         input.images.guide_width == s.previous_guide_width &&
-        input.images.guide_height == s.previous_guide_height && cfg == s.previous_settings &&
+        input.images.guide_height == s.previous_guide_height && cfg == prev_cmp &&
         s.engine.Ready() && s.attached && s.running.width && s.running.height) {
         LARGE_INTEGER cpu_start{};
         QueryPerformanceCounter(&cpu_start);

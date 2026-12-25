@@ -173,6 +173,9 @@ const std::vector<Field> &fields() {
             FIELD("neural_rendering", "post_sr_temporal_filter", nr.post_sr_temporal_filter),
             FIELD("neural_rendering", "hdr_input", nr.hdr_input),
             FIELD("neural_rendering", "keep_faces", nr.keep_faces),
+            FIELD("neural_rendering", "rcas_sharpening", nr.rcas_sharpening),
+            FIELD("neural_rendering", "match_game_tones", nr.match_game_tones),
+            FIELD("neural_rendering", "vram_buffering", nr.vram_buffering),
             FIELD("neural_rendering", "fine_tune_enabled", nr.fine_tune.enabled),
             FIELD("neural_rendering", "fine_tune_edit_strength", nr.fine_tune.edit_strength),
             FIELD("neural_rendering", "fine_tune_brightening", nr.fine_tune.brightening),
@@ -356,6 +359,13 @@ std::vector<std::string> normalize_settings(Settings &settings) {
     range(settings.nr.residual_history, 0.0f, .95f, defaults.nr.residual_history,
           "neural_rendering.residual_history");
     range(settings.nr.edit_cadence, 1u, 4u, defaults.nr.edit_cadence, "neural_rendering.edit_cadence");
+    range(settings.nr.rcas_sharpening, 0.0f, 1.0f, defaults.nr.rcas_sharpening,
+          "neural_rendering.rcas_sharpening");
+    enumeration(settings.nr.match_game_tones, 3, defaults.nr.match_game_tones,
+                "neural_rendering.match_game_tones");
+    enumeration(settings.nr.vram_buffering, 2, defaults.nr.vram_buffering,
+                "neural_rendering.vram_buffering");
+    enumeration(settings.nr.view_mode, 3, defaults.nr.view_mode, "neural_rendering.view_mode");
     {
         auto &ft = settings.nr.fine_tune;
         const auto &dft = defaults.nr.fine_tune;

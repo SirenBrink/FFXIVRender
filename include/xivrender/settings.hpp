@@ -16,6 +16,9 @@ enum class FrameGeneration { Off, DlssG, XeFG, FsrFG };
 enum class LatencyReduction { Automatic, Off, Reflex, XeLL, AntiLag2 };
 enum class FgModelPreset { Automatic, A, B, C };
 enum class NrPrecision { Fp8 };
+enum class NrVramBuffering : unsigned { Full = 0, Reduced = 1, Minimal = 2 };
+enum class NrMatchTones : unsigned { Off = 0, Subtle = 1, Balanced = 2, Strong = 3 };
+enum class NrViewMode : unsigned { Nr = 0, Raw = 1, Motion = 2, Depth = 3 };
 enum class HdrOutput { Sdr8, Pq10, Pq12Requested, ScRgb16Float };
 enum class ScreenshotProfile { StandardsPq, IccOnlyPq };
 
@@ -125,6 +128,11 @@ struct NeuralRenderingSettings {
     bool post_sr_temporal_filter = false;
     bool hdr_input = false;
     bool keep_faces = false;
+    float rcas_sharpening = 0.0f;
+    NrMatchTones match_game_tones = NrMatchTones::Off;
+    NrVramBuffering vram_buffering = NrVramBuffering::Full;
+    // Transient live diagnostic view (always starts on Nr at launch; not persisted to INI).
+    NrViewMode view_mode = NrViewMode::Nr;
     bool operator==(const NeuralRenderingSettings &) const = default;
 };
 
