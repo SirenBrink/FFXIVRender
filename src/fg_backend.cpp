@@ -388,7 +388,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.5.1";
+        p.engineVersion = "XIVRender-0.5.2";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -1282,8 +1282,35 @@ class Xe final : public Backend {
         last_render_width = p.render_width;
         last_render_height = p.render_height;
         xefg_swapchain_frame_constant_data_t c{};
-        std::memcpy(c.viewMatrix, p.camera.view.data(), 64);
-        std::memcpy(c.projectionMatrix, p.camera.projection.data(), 64);
+        {
+            using namespace DirectX;
+            XMFLOAT4X4 v_out{}, p_out{};
+            std::memcpy(&v_out, p.camera.view.data(), 64);
+            std::memcpy(&p_out, p.camera.projection.data(), 64);
+            // Intel XeSS-FG requires unjittered row-major view and projection matrices.
+            p_out._31 = 0.0f;
+            p_out._32 = 0.0f;
+            // Convert FFXIV's right-handed camera (projection[11] < 0) to left-handed (+Z forward)
+            // while preserving V*P clip-space coordinates.
+            if (p_out._34 < 0.0f) {
+                v_out._13 = -v_out._13;
+                v_out._23 = -v_out._23;
+                v_out._33 = -v_out._33;
+                v_out._43 = -v_out._43;
+                p_out._33 = -p_out._33;
+                p_out._34 = -p_out._34;
+            }
+            // Replace exact infinite reverse-Z (p._33 == 0) with a large finite far plane
+            // so XeFG's inverse-projection reprojection never produces Inf/NaN on sky/distant scenery.
+            if (p.camera.inverted && std::abs(p_out._33) < 1e-7f && p.camera.near_plane > 0.0f) {
+                constexpr float kFiniteFar = 100000.0f;
+                const float n = p.camera.near_plane;
+                p_out._33 = -n / (kFiniteFar - n);
+                p_out._43 = (kFiniteFar * n) / (kFiniteFar - n);
+            }
+            std::memcpy(c.viewMatrix, &v_out, 64);
+            std::memcpy(c.projectionMatrix, &p_out, 64);
+        }
         c.jitterOffsetX = p.jitter_x;
         c.jitterOffsetY = p.jitter_y;
         c.motionVectorScaleX = c.motionVectorScaleY = 1;
