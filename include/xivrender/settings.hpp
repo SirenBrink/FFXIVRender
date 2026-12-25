@@ -73,12 +73,34 @@ struct NrPassOverride {
     bool operator==(const NrPassOverride &) const = default;
 };
 
+struct NrFineTuneSettings {
+    bool enabled = false;
+    float edit_strength = 1.0f;
+    float brightening = 1.0f;
+    float darkening = 1.0f;
+    float max_brightening = 0.0f;
+    float max_darkening = 0.0f;
+    float shadows = 1.0f;
+    float midtones = 1.0f;
+    float highlights = 1.0f;
+    float color_change = 1.0f;
+    float hue_shift = 1.0f;
+    float max_color_change = 0.0f;
+    float halo_removal = 0.0f;
+    float dark_halos = 0.0f;
+    float texture = 1.0f;
+    float clarity = 1.0f;
+    float large_scale_tone = 1.0f;
+    bool operator==(const NrFineTuneSettings &) const = default;
+};
+
 struct NeuralRenderingSettings {
     std::string runtime_id = "310.9.16-compat";
     bool enabled = false;
     unsigned passes = 1;
     NrPassProfile profile;
     std::array<NrPassOverride, 7> later_passes;
+    NrFineTuneSettings fine_tune;
     float feedback = 1;
     float detail_strength = 1, colour_strength = 1;
     bool apply_model = true;

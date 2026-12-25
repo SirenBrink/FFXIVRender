@@ -388,7 +388,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.5.0";
+        p.engineVersion = "XIVRender-0.5.1";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -989,8 +989,11 @@ class Xe final : public Backend {
     std::array<std::atomic<std::uint64_t>, 64> slept_frames{};
     std::atomic<std::uint32_t> latency_epoch{1};
     bool unlocked = false;
+    bool pacing_installed = false;
     bool pacing_active = false;
     bool ui_comp_enabled = true;
+    bool exclusive_fullscreen = false;
+    ULONGLONG last_fullscreen_check = 0;
     unsigned pacing_factor = 0;
     unsigned last_render_width = 0, last_render_height = 0;
     bool slept(std::uint64_t id) const {
@@ -1006,9 +1009,18 @@ class Xe final : public Backend {
     Xe(const std::filesystem::path &root, bool unlock)
         : fg(root / L"fg/libxess_fg.dll"), ll(root / L"fg/libxell.dll") {
         std::string error;
-        unlocked = unlock && unlock_xefg(fg.handle, error);
-        if (unlock && !unlocked)
-            report(error);
+        if (unlock) {
+            unlocked = unlock_xefg(fg.handle, error);
+            pacing_installed = unlocked;
+            if (!unlocked)
+                report(error);
+        }
+        if (!pacing_installed) {
+            std::string pace_error;
+            pacing_installed = install_xefg_pacing(fg.handle, pace_error);
+            if (!pacing_installed && !pace_error.empty())
+                diagnostics::event("xefg.pacing.unavailable", 0, 0, 0, 0, 0, pace_error.c_str());
+        }
     }
     ~Xe() {
         std::string error;
@@ -1037,7 +1049,12 @@ class Xe final : public Backend {
         if (unlocked) {
             if (!restore_xefg(fg.handle, error)) return false;
             unlocked = false;
+            pacing_installed = false;
             diagnostics::event("xefg.hooks_restored");
+        } else if (pacing_installed) {
+            if (!restore_xefg_pacing(fg.handle, error)) return false;
+            pacing_installed = false;
+            diagnostics::event("xefg.pacing_restored");
         }
         return true;
     }
@@ -1099,8 +1116,8 @@ class Xe final : public Backend {
         q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         if (!check(d->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)), "XeFG presenting queue", error))
             return false;
-        cadence_ready=unlocked&&cadence.initialize(d,queue.Get());
-        if(unlocked&&!cadence_ready)diagnostics::event("xefg.gpu_cadence.unavailable");
+        cadence_ready = pacing_installed && cadence.initialize(d, queue.Get());
+        if (pacing_installed && !cadence_ready) diagnostics::event("xefg.gpu_cadence.unavailable");
         xefg_swapchain_d3d12_init_params_t p{};
         // Let XeFG retain its descriptors for the lifetime of queued GPU work.
         // A single external region at offset zero was reused by every frame,
@@ -1121,6 +1138,14 @@ class Xe final : public Backend {
         XE_CALL(xefgSwapChainSetUiCompositionState, context, XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED);
         ui_comp_enabled = true;
         diagnostics::event("xefg.hud_composition.enabled");
+        // Lower scene-change sensitivity from Intel's twitchy 0.7 default to 0.45
+        // so fast camera pans do not falsely drop interpolated bursts; genuine
+        // cuts/teleports/resizes are already signaled via resetHistory.
+        if (auto *set_threshold = reinterpret_cast<decltype(&xefgSwapChainSetSceneChangeThreshold)>(
+                GetProcAddress(fg.handle, "xefgSwapChainSetSceneChangeThreshold"))) {
+            const auto tr = set_threshold(context, 0.45f);
+            diagnostics::event("xefg.scene_change_threshold", 0, int(tr), 0.45);
+        }
         XE_CALL(xefgSwapChainD3D12GetSwapChainPtr, context, __uuidof(IDXGISwapChain4),
                 reinterpret_cast<void **>(chain.GetAddressOf()));
         presenting_chain = chain.Get();
@@ -1139,9 +1164,14 @@ class Xe final : public Backend {
     }
     bool prepare(ID3D12GraphicsCommandList *cmd, const Packet &p, unsigned factor, bool active,
                  std::string &error) override {
-        BOOL exclusive = FALSE;
-        if (presenting_chain && SUCCEEDED(presenting_chain->GetFullscreenState(&exclusive, nullptr)) &&
-            exclusive)
+        const auto now_tick = GetTickCount64();
+        if (presenting_chain && (p.reset || !last_fullscreen_check || now_tick - last_fullscreen_check >= 250)) {
+            BOOL exclusive = FALSE;
+            if (SUCCEEDED(presenting_chain->GetFullscreenState(&exclusive, nullptr)))
+                exclusive_fullscreen = exclusive != FALSE;
+            last_fullscreen_check = now_tick;
+        }
+        if (exclusive_fullscreen)
             active = false;
         // This context was created for FFXIV's reverse-Z camera. Never feed
         // an unrelated forward-Z camera to it (for example an auxiliary UI).

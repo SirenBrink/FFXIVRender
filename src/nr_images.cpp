@@ -60,8 +60,13 @@ struct Constants {
     unsigned separate_skin, linear_hdr, hdr_input, padding2;
     float motion_jitter_uv[2]; unsigned temporal, history_valid;
     float history_weight, reserved[3];
+    unsigned ft_enabled; float ft_edit_strength, ft_brightening, ft_darkening;
+    float ft_max_brightening, ft_max_darkening, ft_shadows, ft_midtones;
+    float ft_highlights, ft_color_change, ft_hue_shift, ft_max_color_change;
+    float ft_halo_removal, ft_dark_halos, ft_texture, ft_clarity;
+    float ft_large_scale_tone, ft_pad[3];
 };
-static_assert(sizeof(Constants) == 160);
+static_assert(sizeof(Constants) == 240);
 constexpr char shader[] = R"(
 cbuffer Grid:register(b0) {
  uint2 OutputSize; uint2 ModelSize; uint2 OutputOrigin; uint2 DepthOrigin;
@@ -72,6 +77,11 @@ cbuffer Grid:register(b0) {
  uint SeparateSkin; uint LinearHdr; uint HdrInput; uint Padding2;
  float2 MotionJitterUV; uint Temporal; uint HistoryValid;
  float HistoryWeight; float3 Reserved;
+ uint FtEnabled; float FtEditStrength; float FtBrightening; float FtDarkening;
+ float FtMaxBrightening; float FtMaxDarkening; float FtShadows; float FtMidtones;
+ float FtHighlights; float FtColorChange; float FtHueShift; float FtMaxColorChange;
+ float FtHaloRemoval; float FtDarkHalos; float FtTexture; float FtClarity;
+ float FtLargeScaleTone; float3 FtPad;
 };
 Texture2D<float4> Clean:register(t0);
 Texture2D<float4> Aux1:register(t1);
@@ -431,8 +441,83 @@ float3 resolve_residual(float2 uv, uint2 id) {
    float3 labBase=linear_to_oklab(baseLin);
    float3 labEdit=linear_to_oklab(editLin);
    float nearBlack=smoothstep(.0625,.125,min(labBase.x,labEdit.x));
-   if(detail==1 && colour==1 && nearBlack>=1) {
+   if(!FtEnabled && detail==1 && colour==1 && nearBlack>=1) {
     result=clean.rgb+delta;
+   } else if(FtEnabled) {
+    float dL=labEdit.x-labBase.x;
+    // Multi-band frequency split (Texture / Clarity / Large-scale tone) and
+    // edge-aware halo suppression when any spatial control is non-default.
+    if(Temporal!=2 && (FtTexture!=1 || FtClarity!=1 || FtLargeScaleTone!=1 || FtHaloRemoval>0 || FtDarkHalos>0)) {
+     float2 mUV=pack_uv(uv+(Padding2?JitterUV:float2(0,0)));
+     float2 invM=1.0/float2(ModelSize);
+     float mid1=0, low=0;
+     [unroll] for(int t=0;t<4;++t) {
+      float2 dir=(t==0?float2(1,1):t==1?float2(-1,1):t==2?float2(1,-1):float2(-1,-1));
+      float2 u1=saturate(mUV+dir*1.5*invM);
+      float3 r1=sample_model(Aux1,u1), e1=sample_model(Aux2,u1);
+      float3 b1=LinearHdr?(Padding2?r1:hdr_linear(r1)):hdr_linear(saturate(r1));
+      float3 a1=LinearHdr?(Padding2?e1:hdr_linear(e1)):hdr_linear(saturate(e1));
+      mid1+=linear_to_oklab(max(a1,0)).x-linear_to_oklab(max(b1,0)).x;
+      float2 u2=saturate(mUV+dir*10.0*invM);
+      float3 r2=sample_model(Aux1,u2), e2=sample_model(Aux2,u2);
+      float3 b2=LinearHdr?(Padding2?r2:hdr_linear(r2)):hdr_linear(saturate(r2));
+      float3 a2=LinearHdr?(Padding2?e2:hdr_linear(e2)):hdr_linear(saturate(e2));
+      low+=linear_to_oklab(max(a2,0)).x-linear_to_oklab(max(b2,0)).x;
+     }
+     mid1*=.25; low*=.25;
+     float bandTex=dL-mid1;
+     float bandClr=mid1-low;
+     float bandLrg=low;
+     dL=bandTex*FtTexture+bandClr*FtClarity+bandLrg*FtLargeScaleTone;
+     if(FtHaloRemoval>0 || FtDarkHalos>0) {
+      float2 invO=1.0/float2(OutputSize);
+      float edge=0;
+      [unroll] for(int k=0;k<4;++k) {
+       float2 off=(k==0?float2(1.5,0):k==1?float2(-1.5,0):k==2?float2(0,1.5):float2(0,-1.5))*invO;
+       float3 nb=sample_clean(saturate(uv+off)).rgb;
+       float nbL=linear_to_oklab(LinearHdr?max(nb,0):hdr_linear(saturate(nb))).x;
+       edge=max(edge,abs(nbL-labBase.x));
+      }
+      float edgeMask=smoothstep(.03,.18,edge);
+      if(FtHaloRemoval>0 && dL>0) {
+       float overshoot=max(dL-max(mid1,0),0);
+       dL-=overshoot*FtHaloRemoval*edgeMask;
+       dL*=(1-FtHaloRemoval*edgeMask*.45);
+      }
+      if(FtDarkHalos>0 && dL<0) {
+       float undershoot=max(-dL-max(-mid1,0),0);
+       dL+=undershoot*FtDarkHalos*edgeMask;
+       dL*=(1-FtDarkHalos*edgeMask*.45);
+      }
+     }
+    }
+    float L=saturate(labBase.x);
+    float wS=pow(saturate(1-L/.45),1.5);
+    float wH=pow(saturate((L-.55)/.45),1.5);
+    float wM=saturate(1-wS-wH);
+    float toneScale=wS*FtShadows+wM*FtMidtones+wH*FtHighlights;
+    dL*=toneScale*(dL>=0?FtBrightening:FtDarkening)*FtEditStrength*detail;
+    if(FtMaxBrightening>0 && dL>FtMaxBrightening) dL=FtMaxBrightening;
+    if(FtMaxDarkening>0 && dL<-FtMaxDarkening) dL=-FtMaxDarkening;
+    float targetL=max(labBase.x+dL,0);
+    float2 cBase=labBase.yz/max(labBase.x,.0625);
+    float2 cEdit=labEdit.yz/max(labEdit.x,.0625);
+    float2 dC=(cEdit-cBase)*toneScale*FtEditStrength;
+    float cLen=length(cBase);
+    if(cLen>1e-4) {
+     float2 radDir=cBase/cLen;
+     float2 dRad=dot(dC,radDir)*radDir;
+     float2 dTan=dC-dRad;
+     dC=dRad+dTan*FtHueShift;
+    }
+    dC*=FtColorChange*detail*colour*nearBlack;
+    if(FtMaxColorChange>0) {
+     float dcLen=length(dC);
+     if(dcLen>FtMaxColorChange) dC*=FtMaxColorChange/dcLen;
+    }
+    float2 targetC=cBase+dC;
+    float3 rebuilt=max(oklab_to_linear(float3(targetL,targetC*max(targetL,.0625))),0);
+    result=LinearHdr?rebuilt:saturate(hdr_encode(rebuilt));
    } else {
     float targetL=max(labBase.x+detail*(labEdit.x-labBase.x),0);
     float2 cBase=labBase.yz/max(labBase.x,.0625);
@@ -626,6 +711,24 @@ struct Images::Impl {
         c.separate_skin = cfg.separate_skin ? 1u : 0u;
         c.linear_hdr = f.linear_hdr ? 1u : 0u;
         c.hdr_input = cfg.hdr_input ? 1u : 0u;
+        const auto &ft = cfg.fine_tune;
+        c.ft_enabled = ft.enabled ? 1u : 0u;
+        c.ft_edit_strength = ft.edit_strength;
+        c.ft_brightening = ft.brightening;
+        c.ft_darkening = ft.darkening;
+        c.ft_max_brightening = ft.max_brightening;
+        c.ft_max_darkening = ft.max_darkening;
+        c.ft_shadows = ft.shadows;
+        c.ft_midtones = ft.midtones;
+        c.ft_highlights = ft.highlights;
+        c.ft_color_change = ft.color_change;
+        c.ft_hue_shift = ft.hue_shift;
+        c.ft_max_color_change = ft.max_color_change;
+        c.ft_halo_removal = ft.halo_removal;
+        c.ft_dark_halos = ft.dark_halos;
+        c.ft_texture = ft.texture;
+        c.ft_clarity = ft.clarity;
+        c.ft_large_scale_tone = ft.large_scale_tone;
         if (guides) {
             if (!region(f.depth, f.depth_x, f.depth_y, f.guide_width, f.guide_height) ||
                 !region(f.motion, f.motion_x, f.motion_y, f.motion_width, f.motion_height) ||

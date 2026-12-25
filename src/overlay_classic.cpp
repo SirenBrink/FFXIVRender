@@ -398,6 +398,39 @@ bool nr_controls(NeuralRenderingSettings &s) {
         }
         ImGui::TreePop();
     }
+    if (ImGui::TreeNode("Fine-tune")) {
+        auto &ft = s.fine_tune;
+        changed |= ImGui::Checkbox("Enable fine-tune", &ft.enabled);
+        tooltip("Per-band, tonal-range, color/hue, and halo fine-tuning applied to the NR edit in OkLab space "
+                "(zero extra passes; live while dragging).");
+        ImGui::BeginDisabled(!ft.enabled);
+        changed |= nr_slider("Edit strength", ft.edit_strength, 0.f, 2.f);
+        changed |= nr_slider("Brightening", ft.brightening, 0.f, 2.f);
+        changed |= nr_slider("Darkening", ft.darkening, 0.f, 2.f);
+        changed |= nr_slider("Max brightening (0=off)", ft.max_brightening, 0.f, 1.f);
+        changed |= nr_slider("Max darkening (0=off)", ft.max_darkening, 0.f, 1.f);
+        ImGui::Separator();
+        changed |= nr_slider("Shadows", ft.shadows, 0.f, 2.f);
+        changed |= nr_slider("Midtones", ft.midtones, 0.f, 2.f);
+        changed |= nr_slider("Highlights", ft.highlights, 0.f, 2.f);
+        changed |= nr_slider("Color change", ft.color_change, 0.f, 2.f);
+        changed |= nr_slider("Hue shift", ft.hue_shift, 0.f, 2.f);
+        changed |= nr_slider("Max color change (0=off)", ft.max_color_change, 0.f, 1.f);
+        ImGui::Separator();
+        changed |= nr_slider("Halo removal", ft.halo_removal, 0.f, 1.f);
+        changed |= nr_slider("Dark halos", ft.dark_halos, 0.f, 1.f);
+        changed |= nr_slider("Texture", ft.texture, 0.f, 2.f);
+        changed |= nr_slider("Clarity", ft.clarity, 0.f, 2.f);
+        changed |= nr_slider("Large-scale tone", ft.large_scale_tone, 0.f, 2.f);
+        if (ImGui::SmallButton("Reset fine-tune")) {
+            const bool keep = ft.enabled;
+            ft = {};
+            ft.enabled = keep;
+            changed = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::TreePop();
+    }
     changed |= ImGui::Checkbox("Foveated NR / peripheral compression", &s.foveated);
     tooltip("Preserves central pixel density while reducing the NR grid at the edges. Color, depth, motion "
             "and residual composition use the same transform. The original DLSS image remains intact.");

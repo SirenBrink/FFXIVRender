@@ -15,7 +15,7 @@ class GpuCadence {
     std::array<Slot,4> slots{};
     UINT64 frequency=0,serial=0,previous_tick=0;
     unsigned next=0,pending=4,epoch=0;
-    std::array<double,3> samples{};
+    std::array<double,5> samples{};
     unsigned sample_count=0,sample_next=0;
     double milliseconds=0;
     bool skipped=false;
@@ -48,12 +48,13 @@ public:
             const double elapsed=previous_tick&&tick>previous_tick?double(tick-previous_tick)*1000/frequency:0;
             if(slots[oldest].reset||elapsed>250){sample_count=sample_next=0;milliseconds=0;}
             else if(elapsed>0&&elapsed<=100){
-                // Resist a single hitch without the long feedback lag of an
-                // eight-frame average when output backpressure falls away.
-                samples[sample_next]=elapsed;sample_next=(sample_next+1)%3;
-                sample_count=std::min(sample_count+1,3u);
+                // 5-sample median resists dual-frame hitches and NR cadence
+                // ripples; gentle EMA prevents abrupt output-clock steps.
+                samples[sample_next]=elapsed;sample_next=(sample_next+1)%5;
+                sample_count=std::min(sample_count+1,5u);
                 auto ordered=samples;std::sort(ordered.begin(),ordered.begin()+sample_count);
-                milliseconds=ordered[sample_count/2];
+                const double med=ordered[sample_count/2];
+                milliseconds=milliseconds>0?(milliseconds*.7+med*.3):med;
             }
             previous_tick=tick;slots[oldest].serial=0;
         }

@@ -105,6 +105,8 @@ std::shared_ptr<Backend> make_backend(FrameGeneration, const std::filesystem::pa
 std::shared_ptr<Backend> make_plain_backend(std::shared_ptr<Backend> latency = {});
 std::shared_ptr<Backend> make_enabler_backend(const std::filesystem::path &, std::string &);
 std::shared_ptr<Backend> with_latency(std::shared_ptr<Backend> output, std::shared_ptr<Backend> latency);
+bool install_xefg_pacing(HMODULE, std::string &);
+bool restore_xefg_pacing(HMODULE, std::string &);
 bool unlock_xefg(HMODULE, std::string &);
 bool restore_xefg(HMODULE, std::string &);
 double xefg_render_time_ms();

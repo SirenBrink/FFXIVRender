@@ -2557,6 +2557,90 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                     }
                 });
             ImGui::Separator();
+            {
+                auto &ft = n.fine_tune;
+                const NrFineTuneSettings dft{};
+                unsigned edited = 0;
+                const auto diff = [](float a, float b) { return std::abs(a - b) > 1e-4f; };
+                edited += diff(ft.edit_strength, dft.edit_strength);
+                edited += diff(ft.brightening, dft.brightening);
+                edited += diff(ft.darkening, dft.darkening);
+                edited += diff(ft.max_brightening, dft.max_brightening);
+                edited += diff(ft.max_darkening, dft.max_darkening);
+                edited += diff(ft.shadows, dft.shadows);
+                edited += diff(ft.midtones, dft.midtones);
+                edited += diff(ft.highlights, dft.highlights);
+                edited += diff(ft.color_change, dft.color_change);
+                edited += diff(ft.hue_shift, dft.hue_shift);
+                edited += diff(ft.max_color_change, dft.max_color_change);
+                edited += diff(ft.halo_removal, dft.halo_removal);
+                edited += diff(ft.dark_halos, dft.dark_halos);
+                edited += diff(ft.texture, dft.texture);
+                edited += diff(ft.clarity, dft.clarity);
+                edited += diff(ft.large_scale_tone, dft.large_scale_tone);
+                char title[64]{};
+                if (edited)
+                    std::snprintf(title, sizeof(title), "Fine-tune (%u edited)", edited);
+                else
+                    std::snprintf(title, sizeof(title), "Fine-tune");
+                changed |= toggle(title, &ft.enabled,
+                                  "Per-band, tonal-range, color/hue, and halo fine-tuning applied to the NR edit "
+                                  "in OkLab space (zero extra passes; live while dragging).");
+                if (ft.enabled) {
+                    two_columns(
+                        "##nr_fine_tune_cols",
+                        [&] {
+                            section_label("Strength & luminance limits");
+                            changed |= slider_f("Edit strength", &ft.edit_strength, 0.f, 2.f, "%.2f");
+                            changed |= slider_f("Brightening", &ft.brightening, 0.f, 2.f, "%.2f",
+                                                "Scales positive luminance edits (brightening).");
+                            changed |= slider_f("Darkening", &ft.darkening, 0.f, 2.f, "%.2f",
+                                                "Scales negative luminance edits (darkening).");
+                            changed |= slider_f("Max brightening", &ft.max_brightening, 0.f, 1.f,
+                                                ft.max_brightening <= 0.f ? "Unlimited" : "%.2f",
+                                                "Caps maximum positive luminance delta (0 = unlimited).");
+                            changed |= slider_f("Max darkening", &ft.max_darkening, 0.f, 1.f,
+                                                ft.max_darkening <= 0.f ? "Unlimited" : "%.2f",
+                                                "Caps maximum negative luminance delta (0 = unlimited).");
+                            gap(4);
+                            section_label("Tonal range");
+                            changed |= slider_f("Shadows", &ft.shadows, 0.f, 2.f, "%.2f",
+                                                "Scales NR edits in dark/shadow areas.");
+                            changed |= slider_f("Midtones", &ft.midtones, 0.f, 2.f, "%.2f",
+                                                "Scales NR edits in midtone areas.");
+                            changed |= slider_f("Highlights", &ft.highlights, 0.f, 2.f, "%.2f",
+                                                "Scales NR edits in bright highlight areas.");
+                        },
+                        [&] {
+                            section_label("Color & hue");
+                            changed |= slider_f("Color change", &ft.color_change, 0.f, 2.f, "%.2f",
+                                                "Scales overall chroma/saturation change from NR.");
+                            changed |= slider_f("Hue shift", &ft.hue_shift, 0.f, 2.f, "%.2f",
+                                                "Scales hue rotation independently of saturation (0 preserves original hue).");
+                            changed |= slider_f("Max color change", &ft.max_color_change, 0.f, 1.f,
+                                                ft.max_color_change <= 0.f ? "Unlimited" : "%.2f",
+                                                "Caps maximum chroma shift in OkLab (0 = unlimited).");
+                            gap(4);
+                            section_label("Halos & spatial frequency");
+                            changed |= slider_f("Halo removal", &ft.halo_removal, 0.f, 1.f, "%.2f",
+                                                "Suppresses bright overshoot halos along high-contrast edges.");
+                            changed |= slider_f("Dark halos", &ft.dark_halos, 0.f, 1.f, "%.2f",
+                                                "Suppresses dark undershoot halos along high-contrast edges.");
+                            changed |= slider_f("Texture", &ft.texture, 0.f, 2.f, "%.2f",
+                                                "Scales fine high-frequency detail edits.");
+                            changed |= slider_f("Clarity", &ft.clarity, 0.f, 2.f, "%.2f",
+                                                "Scales medium-frequency local contrast edits.");
+                            changed |= slider_f("Large-scale tone", &ft.large_scale_tone, 0.f, 2.f, "%.2f",
+                                                "Scales broad low-frequency lighting/tone shifts.");
+                        });
+                    if (ImGui::SmallButton("Reset fine-tune")) {
+                        ft = {};
+                        ft.enabled = true;
+                        changed = true;
+                    }
+                }
+            }
+            ImGui::Separator();
             muted("Tuning applies while dragging. Changing pass count or resolution reloads NR after settling.");
         });
 

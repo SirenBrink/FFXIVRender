@@ -51,8 +51,13 @@ public:
             }else changed.wait_until(lock,deadline,[&]{return epoch!=revision;});
             if(epoch!=revision)return;
         }
-        // Start the next interval at the actual wakeup; never catch up in bursts.
-        last=steady_clock::now();
+        const auto actual=steady_clock::now();
+        // Phase-lock to deadline when on time so sub-ms timer jitter never drifts;
+        // reset to actual wakeup after a hitch so we never catch up in bursts.
+        if(last.time_since_epoch().count()&&actual>=last+period&&actual-(last+period)<period/2)
+            last=last+period;
+        else
+            last=actual;
     }
 };
 }

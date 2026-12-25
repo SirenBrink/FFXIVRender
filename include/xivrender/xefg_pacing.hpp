@@ -718,10 +718,9 @@ inline double RenderTimeMs()
 inline void NoteFedFrameTime(double ms) { g_fedFrameTimeMs = ms; }
 inline void SetOutputLimit(float fps,double source_ms=0,unsigned factor=1){
     const auto capped=fps>0?static_cast<int64_t>(1e9/std::clamp(fps,30.f,1000.f)):0;
-    // Leave a small scheduling margin: GPU source cadence also contains our
-    // preceding output backpressure. Matching it exactly would relearn timer
-    // and submission overhead as progressively slower rendering.
-    const auto measured=source_ms>0&&source_ms<=100?static_cast<int64_t>(source_ms*.94e6/std::clamp(factor,1u,6u)):0;
+    // Leave a tight scheduling margin (1.5%): enough to prevent backpressure
+    // runaway while eliminating the periodic real-frame sawtooth gap.
+    const auto measured=source_ms>0&&source_ms<=100?static_cast<int64_t>(source_ms*.985e6/std::clamp(factor,1u,6u)):0;
     const auto interval=std::max(capped,measured);
     // The balanced split is for cap-controlled output. When actual producer
     // throughput sets the clock, preserve Intel's earlier first-image dispatch

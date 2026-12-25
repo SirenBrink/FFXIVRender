@@ -173,6 +173,23 @@ const std::vector<Field> &fields() {
             FIELD("neural_rendering", "post_sr_temporal_filter", nr.post_sr_temporal_filter),
             FIELD("neural_rendering", "hdr_input", nr.hdr_input),
             FIELD("neural_rendering", "keep_faces", nr.keep_faces),
+            FIELD("neural_rendering", "fine_tune_enabled", nr.fine_tune.enabled),
+            FIELD("neural_rendering", "fine_tune_edit_strength", nr.fine_tune.edit_strength),
+            FIELD("neural_rendering", "fine_tune_brightening", nr.fine_tune.brightening),
+            FIELD("neural_rendering", "fine_tune_darkening", nr.fine_tune.darkening),
+            FIELD("neural_rendering", "fine_tune_max_brightening", nr.fine_tune.max_brightening),
+            FIELD("neural_rendering", "fine_tune_max_darkening", nr.fine_tune.max_darkening),
+            FIELD("neural_rendering", "fine_tune_shadows", nr.fine_tune.shadows),
+            FIELD("neural_rendering", "fine_tune_midtones", nr.fine_tune.midtones),
+            FIELD("neural_rendering", "fine_tune_highlights", nr.fine_tune.highlights),
+            FIELD("neural_rendering", "fine_tune_color_change", nr.fine_tune.color_change),
+            FIELD("neural_rendering", "fine_tune_hue_shift", nr.fine_tune.hue_shift),
+            FIELD("neural_rendering", "fine_tune_max_color_change", nr.fine_tune.max_color_change),
+            FIELD("neural_rendering", "fine_tune_halo_removal", nr.fine_tune.halo_removal),
+            FIELD("neural_rendering", "fine_tune_dark_halos", nr.fine_tune.dark_halos),
+            FIELD("neural_rendering", "fine_tune_texture", nr.fine_tune.texture),
+            FIELD("neural_rendering", "fine_tune_clarity", nr.fine_tune.clarity),
+            FIELD("neural_rendering", "fine_tune_large_scale_tone", nr.fine_tune.large_scale_tone),
             FIELD("hdr", "enabled", hdr.enabled),
             FIELD("hdr", "output", hdr.output),
             FIELD("hdr", "peak_nits", hdr.peak_nits),
@@ -339,6 +356,26 @@ std::vector<std::string> normalize_settings(Settings &settings) {
     range(settings.nr.residual_history, 0.0f, .95f, defaults.nr.residual_history,
           "neural_rendering.residual_history");
     range(settings.nr.edit_cadence, 1u, 4u, defaults.nr.edit_cadence, "neural_rendering.edit_cadence");
+    {
+        auto &ft = settings.nr.fine_tune;
+        const auto &dft = defaults.nr.fine_tune;
+        range(ft.edit_strength, 0.f, 2.f, dft.edit_strength, "neural_rendering.fine_tune_edit_strength");
+        range(ft.brightening, 0.f, 2.f, dft.brightening, "neural_rendering.fine_tune_brightening");
+        range(ft.darkening, 0.f, 2.f, dft.darkening, "neural_rendering.fine_tune_darkening");
+        range(ft.max_brightening, 0.f, 1.f, dft.max_brightening, "neural_rendering.fine_tune_max_brightening");
+        range(ft.max_darkening, 0.f, 1.f, dft.max_darkening, "neural_rendering.fine_tune_max_darkening");
+        range(ft.shadows, 0.f, 2.f, dft.shadows, "neural_rendering.fine_tune_shadows");
+        range(ft.midtones, 0.f, 2.f, dft.midtones, "neural_rendering.fine_tune_midtones");
+        range(ft.highlights, 0.f, 2.f, dft.highlights, "neural_rendering.fine_tune_highlights");
+        range(ft.color_change, 0.f, 2.f, dft.color_change, "neural_rendering.fine_tune_color_change");
+        range(ft.hue_shift, 0.f, 2.f, dft.hue_shift, "neural_rendering.fine_tune_hue_shift");
+        range(ft.max_color_change, 0.f, 1.f, dft.max_color_change, "neural_rendering.fine_tune_max_color_change");
+        range(ft.halo_removal, 0.f, 1.f, dft.halo_removal, "neural_rendering.fine_tune_halo_removal");
+        range(ft.dark_halos, 0.f, 1.f, dft.dark_halos, "neural_rendering.fine_tune_dark_halos");
+        range(ft.texture, 0.f, 2.f, dft.texture, "neural_rendering.fine_tune_texture");
+        range(ft.clarity, 0.f, 2.f, dft.clarity, "neural_rendering.fine_tune_clarity");
+        range(ft.large_scale_tone, 0.f, 2.f, dft.large_scale_tone, "neural_rendering.fine_tune_large_scale_tone");
+    }
     enumeration(settings.hdr.output, 3, defaults.hdr.output, "hdr.output");
     range(settings.hdr.peak_nits, 80.0f, 10000.0f, defaults.hdr.peak_nits, "hdr.peak_nits");
     range(settings.hdr.paper_white_nits, 40.0f, 1000.0f, defaults.hdr.paper_white_nits,
