@@ -22,8 +22,10 @@
 #include "xivrender/preview.hpp"
 #include "xivrender/preview_effects.hpp"
 #include "xivrender/frame_generation.hpp"
+#include "xivrender/frame_pacing.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/gpu_telemetry.hpp"
+#include "xivrender/system_audit.hpp"
 #include "xivrender/lightwarden_compat.hpp"
 #include "xivrender/vram_guard.hpp"
 #include "xivrender/rest_phase.hpp"
@@ -1869,7 +1871,7 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                 draw_issue_callout(
                     "Frame Pacing", FailureCategory::ConfigurationConflict,
                     "FFXIV is presenting with VSync enabled while Frame Generation is active, which can make camera panning choppy.",
-                    "Enable 'VRR presentation' in the Frame Gen tab (or set FFXIV's in-game Frame Rate Limit to None) for smooth pacing.",
+                    "Enable 'Override in-game VSync during FG' in the Frame Gen tab (or switch to Borderless Windowed and set FFXIV Frame Rate Limit to None).",
                     0, 0, false);
             if (issues.nr)
                 draw_issue_callout("Neural Rendering", nr_status.failure_category, nr_status.message,
@@ -2271,6 +2273,10 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                     tooltip("Reads the game display's refresh rate and leaves 0.3 ms of headroom, as in OptiScaler.");
                     changed |= toggle("VRR presentation", &settings.fg.vrr_presentation,
                                       "Uses unsynchronized flip presentation when supported in windowed/borderless mode.");
+                    changed |= toggle("Override in-game VSync during FG", &settings.fg.override_game_vsync,
+                                      "Automatically forces Present interval 0 when FFXIV's in-game VSync is active during "
+                                      "Frame Generation in Borderless/Windowed mode. Setting FFXIV's Frame Rate Limit to "
+                                      "None is still recommended.");
                     section_label("Latency reduction");
                     tooltip("Selects latency reduction separately for FSR and ordinary frames. Automatic uses Reflex.");
                     int latency = std::clamp(int(settings.fg.latency), 0, 4);
@@ -2325,6 +2331,36 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                           static_cast<unsigned long long>(fg_state.rest_captures));
             muted(hud);
             tooltip("Uses OptiScaler_Hudless or XIVRender_Hudless after scene effects in REST's pre-UI group.");
+            if (fg_state.vsync_overridden)
+                colored_wrapped(C::Ok, "In-game VSync detected and automatically overridden during FG (set FFXIV Frame Rate Limit to None for best results).");
+            {
+                const auto pace = pacing::snapshot();
+                if (pace.count >= 5) {
+                    gap(4);
+                    ImGui::Separator();
+                    section_label("Live frame pacing");
+                    const auto &col = pace.grade == pacing::Snapshot::Grade::Smooth ? C::OkText
+                                    : pace.grade == pacing::Snapshot::Grade::Fair   ? C::Warn
+                                    : pace.grade == pacing::Snapshot::Grade::Choppy ? C::ErrText
+                                                                                    : C::Muted;
+                    char p1[32]{}, p2[32]{}, p3[32]{}, p4[32]{};
+                    std::snprintf(p1, sizeof(p1), "%.2f ms", double(pace.avg_ms));
+                    std::snprintf(p2, sizeof(p2), "%.1f FPS", double(pace.low_1pct_fps));
+                    std::snprintf(p3, sizeof(p3), "%.2f ms", double(pace.jitter_ms));
+                    std::snprintf(p4, sizeof(p4), "%u", pace.stutters);
+                    stat_box_grid({{"Avg frame", p1}, {"1% low", p2}, {"Jitter", p3}, {"Stutters", p4}});
+                    ImGui::PushStyleColor(ImGuiCol_PlotLines, col);
+                    char overlay_lbl[64]{};
+                    std::snprintf(overlay_lbl, sizeof(overlay_lbl), "%s  (max %.1f ms)",
+                                  pacing::grade_name(pace.grade), double(pace.max_ms));
+                    ImGui::PlotLines("##fg_pace_plot", pace.history_ms.data(), int(pace.count), 0, overlay_lbl,
+                                     0.0f, std::max(33.3f, pace.max_ms * 1.15f),
+                                     ImVec2(ImGui::GetContentRegionAvail().x, 48.0f * s));
+                    ImGui::PopStyleColor();
+                    if (ImGui::SmallButton("Reset pacing##fg"))
+                        pacing::reset();
+                }
+            }
         });
         break;
     }
@@ -3009,6 +3045,89 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                 colored_wrapped(C::ErrText, buf);
             }
         });
+        card("##xiv_pacing_diag", "Frame pacing statistics", [&] {
+            const auto pace = pacing::snapshot();
+            const std::string grade = std::string("Pacing: ") + pacing::grade_name(pace.grade);
+            if (pace.grade == pacing::Snapshot::Grade::Smooth)
+                badge_on(grade);
+            else if (pace.grade == pacing::Snapshot::Grade::Fair)
+                badge(grade, C::WarnBg, C::WarnText, C::WarnBorder);
+            else if (pace.grade == pacing::Snapshot::Grade::Choppy)
+                badge(grade, C::ErrBg, C::ErrText, C::ErrBorder);
+            else
+                badge_off(grade);
+            same_line_if_fits(button_width("Reset stats"));
+            if (button_outline("Reset stats"))
+                pacing::reset();
+            if (pace.count < 5) {
+                muted("Collecting real-frame timing samples...");
+            } else {
+                char a[32]{}, b[32]{}, c[32]{}, d[32]{};
+                std::snprintf(a, sizeof(a), "%.2f ms (%.1f)", double(pace.avg_ms), double(pace.avg_fps));
+                std::snprintf(b, sizeof(b), "%.1f FPS", double(pace.low_1pct_fps));
+                std::snprintf(c, sizeof(c), "%.2f ms", double(pace.jitter_ms));
+                std::snprintf(d, sizeof(d), "%.2f ms (%u)", double(pace.max_ms), pace.stutters);
+                stat_box_grid({{"Avg (FPS)", a}, {"1% low", b}, {"Jitter", c}, {"Max (spikes)", d}});
+                char sub[128]{};
+                std::snprintf(sub, sizeof(sub), "P95: %.2f ms  |  P99: %.2f ms  |  Std dev: %.2f ms  |  Samples: %u",
+                              double(pace.p95_ms), double(pace.p99_ms), double(pace.stddev_ms), pace.count);
+                muted(sub);
+                const auto &col = pace.grade == pacing::Snapshot::Grade::Smooth ? C::OkText
+                                : pace.grade == pacing::Snapshot::Grade::Fair   ? C::Warn
+                                : pace.grade == pacing::Snapshot::Grade::Choppy ? C::ErrText
+                                                                                : C::Muted;
+                ImGui::PushStyleColor(ImGuiCol_PlotLines, col);
+                ImGui::PlotLines("##diag_pace_plot", pace.history_ms.data(), int(pace.count), 0,
+                                 "Real-frame time (ms)", 0.0f, std::max(33.3f, pace.max_ms * 1.15f),
+                                 ImVec2(ImGui::GetContentRegionAvail().x, 68.0f * s));
+                ImGui::PopStyleColor();
+            }
+            muted("Measures real engine frames (not generated FG bursts). Loading screens and alt-tabs (>500 ms) are excluded.");
+        });
+
+        card("##xiv_sys_audit", "System & GPU driver recommendations", [&] {
+            static bool force_audit = false;
+            const auto gpu_snap = gpu_telemetry::sample();
+            const auto report = system_audit::audit(
+                gpu_snap.vendor_id, settings.fg.enabled && settings.fg.backend != FrameGeneration::Off,
+                settings.fg.backend, settings.fg.max_output_fps > 0.0f, fg_state.vsync_overridden,
+                fg_state.vsync_pacing_conflict, fg_state.exclusive_fullscreen, force_audit);
+            force_audit = false;
+            if (report.warnings > 0) {
+                char wb[48]{};
+                std::snprintf(wb, sizeof(wb), "%u warning(s) - %s", report.warnings, report.vendor_name.c_str());
+                badge(wb, C::WarnBg, C::WarnText, C::WarnBorder);
+            } else {
+                badge_on("All checks OK - " + report.vendor_name);
+            }
+            same_line_if_fits(button_width("Re-check"));
+            if (button_outline("Re-check"))
+                force_audit = true;
+            gap(2);
+            if (ImGui::BeginTable("##audit_kv", 2, ImGuiTableFlags_SizingFixedFit)) {
+                const float key_w = std::max(180.0f * s, ImGui::CalcTextSize("NVIDIA Low Latency / Pre-rendered").x + 8.0f * s);
+                ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, key_w);
+                ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
+                for (const auto &chk : report.checks) {
+                    ImGui::TableNextColumn();
+                    section_label(chk.name.c_str());
+                    ImGui::TableNextColumn();
+                    const auto &col = chk.severity == system_audit::Severity::Warn ? C::Warn
+                                    : chk.severity == system_audit::Severity::Info ? C::Text
+                                                                                   : C::OkText;
+                    live_text((chk.name + "##val").c_str(), chk.value, col);
+                    if (!chk.recommendation.empty())
+                        muted(chk.recommendation.c_str());
+                }
+                ImGui::EndTable();
+            }
+            gap(3);
+            section_label(("Recommended " + report.vendor_name + " driver settings (manual)").c_str());
+            for (const auto &tip : report.driver_tips)
+                muted(("- " + tip).c_str());
+            muted("Read-only audit: XIVRender never modifies NVIDIA, AMD, or Intel driver profiles.");
+        });
+
         card("##xiv_vram", "Memory & VRAM guard", [&] {
             changed |= toggle("Emergency VRAM mip cap (last resort)", &settings.vram_emergency_mip_cap,
                               "Strictly a last resort: only engages when DXGI local VRAM usage exceeds 96% of budget. "

@@ -1262,9 +1262,17 @@ struct Presenter::Impl final : Global::Sink {
         const bool vrr_windowed = SUCCEEDED(swapchain->GetDesc(&actual_chain)) &&
             (actual_chain.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) &&
             SUCCEEDED(swapchain->GetFullscreenState(&exclusive, nullptr)) && !exclusive;
-        const bool vsync_conflict = enabled && interval > 0 && vrr_windowed && !cfg.vrr_presentation;
-        if(cfg.vrr_presentation&&vrr_windowed)interval=0;
-        update([&](Status &s) { s.vsync_pacing_conflict = vsync_conflict; });
+        const bool game_vsync = interval > 0;
+        const bool want_tearing = cfg.vrr_presentation || (enabled && cfg.override_game_vsync);
+        const bool overridden = enabled && game_vsync && vrr_windowed && want_tearing;
+        if (want_tearing && vrr_windowed)
+            interval = 0;
+        const bool vsync_conflict = enabled && game_vsync && !overridden;
+        update([&](Status &s) {
+            s.vsync_pacing_conflict = vsync_conflict;
+            s.vsync_overridden = overridden;
+            s.exclusive_fullscreen = exclusive != FALSE;
+        });
         const auto forwarded_flags = presentation_flags(provider, interval, flags, vrr_windowed);
         const auto completed_at_entry = consumer->GetCompletedValue();
         const bool copy_ready_at_entry =

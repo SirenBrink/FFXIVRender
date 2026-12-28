@@ -19,8 +19,10 @@
 #include "xivrender/preview.hpp"
 #include "xivrender/preview_effects.hpp"
 #include "xivrender/frame_generation.hpp"
+#include "xivrender/frame_pacing.hpp"
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/gpu_telemetry.hpp"
+#include "xivrender/system_audit.hpp"
 #include "xivrender/lightwarden_compat.hpp"
 #include "xivrender/vram_guard.hpp"
 #include "xivrender/rest_phase.hpp"
@@ -674,7 +676,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 draw_issue_callout(
                     "Frame Pacing", FailureCategory::ConfigurationConflict,
                     "FFXIV is presenting with VSync enabled while Frame Generation is active, which can make camera panning choppy.",
-                    "Enable 'VRR presentation' in the Frame Gen tab (or set FFXIV's in-game Frame Rate Limit to None) for smooth pacing.",
+                    "Enable 'Override in-game VSync during FG' in the Frame Gen tab (or switch to Borderless Windowed and set FFXIV Frame Rate Limit to None).",
                     0, 0, false);
             }
             if (issues.nr) {
@@ -977,6 +979,9 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
 
                 changed |= ImGui::Checkbox("VRR presentation", &settings.fg.vrr_presentation);
                 tooltip("Uses unsynchronised flip presentation when supported in windowed/borderless mode.");
+                changed |= ImGui::Checkbox("Override in-game VSync during FG", &settings.fg.override_game_vsync);
+                tooltip("Automatically forces Present interval 0 when FFXIV's in-game VSync is active during Frame "
+                        "Generation in Borderless/Windowed mode. Setting FFXIV's Frame Rate Limit to None is still recommended.");
 
                 const char *latency_names[]{"Automatic", "Off", "NVIDIA Reflex", "Intel XeLL", "AMD Anti-Lag 2"};
                 int latency = std::clamp(int(settings.fg.latency), 0, 4);
@@ -1024,6 +1029,30 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 ImGui::TextDisabled("HUD isolation: always enabled  |  REST captures: %llu",
                                     static_cast<unsigned long long>(fg_state.rest_captures));
                 tooltip("Uses OptiScaler_Hudless or XIVRender_Hudless after scene effects in REST's pre-UI group.");
+                if (fg_state.vsync_overridden)
+                    ImGui::TextColored(Palette::StatusOk,
+                                       "In-game VSync detected & auto-overridden during FG (set FFXIV Frame Rate Limit to None).");
+                {
+                    const auto pace = pacing::snapshot();
+                    if (pace.count >= 5) {
+                        ImGui::Separator();
+                        const ImVec4 col = pace.grade == pacing::Snapshot::Grade::Smooth ? Palette::StatusOk
+                                         : pace.grade == pacing::Snapshot::Grade::Fair   ? Palette::StatusWarn
+                                         : pace.grade == pacing::Snapshot::Grade::Choppy ? Palette::StatusErr
+                                                                                         : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+                        ImGui::TextColored(col,
+                                           "Pacing (%s): avg %.2f ms  |  1%% low %.1f FPS  |  jitter %.2f ms  |  stutters %u",
+                                           pacing::grade_name(pace.grade), double(pace.avg_ms),
+                                           double(pace.low_1pct_fps), double(pace.jitter_ms), pace.stutters);
+                        ImGui::PushStyleColor(ImGuiCol_PlotLines, col);
+                        ImGui::PlotLines("##fg_pace_plot", pace.history_ms.data(), int(pace.count), 0,
+                                         "Frame time (ms)", 0.0f, std::max(33.3f, pace.max_ms * 1.15f),
+                                         ImVec2(ImGui::GetContentRegionAvail().x, 44.0f * scale));
+                        ImGui::PopStyleColor();
+                        if (ImGui::SmallButton("Reset pacing##fg"))
+                            pacing::reset();
+                    }
+                }
             });
 
             ImGui::EndTabItem();
@@ -1489,6 +1518,65 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                     ImGui::TextWrapped("%s", status.runtime.c_str());
                 if (!status.signatures.empty())
                     ImGui::TextWrapped("%s", status.signatures.c_str());
+            });
+
+            draw_card("##xiv_pacing_diag", "Frame pacing statistics", base_font, scale, [&](float) {
+                const auto pace = pacing::snapshot();
+                if (pace.count < 5) {
+                    ImGui::TextDisabled("Collecting real-frame timing samples...");
+                } else {
+                    const ImVec4 col = pace.grade == pacing::Snapshot::Grade::Smooth ? Palette::StatusOk
+                                     : pace.grade == pacing::Snapshot::Grade::Fair   ? Palette::StatusWarn
+                                     : pace.grade == pacing::Snapshot::Grade::Choppy ? Palette::StatusErr
+                                                                                     : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+                    ImGui::TextColored(col, "Pacing grade: %s", pacing::grade_name(pace.grade));
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Reset stats"))
+                        pacing::reset();
+                    ImGui::Text("Avg: %.2f ms (%.1f FPS)   |   1%% low: %.1f FPS   |   Jitter: %.2f ms",
+                                double(pace.avg_ms), double(pace.avg_fps), double(pace.low_1pct_fps),
+                                double(pace.jitter_ms));
+                    ImGui::TextDisabled("P95: %.2f ms  |  P99: %.2f ms  |  Max: %.2f ms  |  Std dev: %.2f ms  |  Spikes: %u",
+                                        double(pace.p95_ms), double(pace.p99_ms), double(pace.max_ms),
+                                        double(pace.stddev_ms), pace.stutters);
+                    ImGui::PushStyleColor(ImGuiCol_PlotLines, col);
+                    ImGui::PlotLines("##diag_pace_plot", pace.history_ms.data(), int(pace.count), 0,
+                                     "Real-frame time (ms)", 0.0f, std::max(33.3f, pace.max_ms * 1.15f),
+                                     ImVec2(ImGui::GetContentRegionAvail().x, 60.0f * scale));
+                    ImGui::PopStyleColor();
+                }
+                ImGui::TextDisabled("Measures real engine frames; pauses >500 ms are excluded.");
+            });
+
+            draw_card("##xiv_sys_audit", "System & GPU driver recommendations", base_font, scale, [&](float) {
+                static bool force_audit = false;
+                const auto gpu_snap = gpu_telemetry::sample();
+                const auto report = system_audit::audit(
+                    gpu_snap.vendor_id, settings.fg.enabled && settings.fg.backend != FrameGeneration::Off,
+                    settings.fg.backend, settings.fg.max_output_fps > 0.0f, fg_state.vsync_overridden,
+                    fg_state.vsync_pacing_conflict, fg_state.exclusive_fullscreen, force_audit);
+                force_audit = false;
+                if (report.warnings > 0)
+                    ImGui::TextColored(Palette::StatusWarn, "%u warning(s) - %s", report.warnings,
+                                       report.vendor_name.c_str());
+                else
+                    ImGui::TextColored(Palette::StatusOk, "All checks OK - %s", report.vendor_name.c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Re-check"))
+                    force_audit = true;
+                for (const auto &chk : report.checks) {
+                    const ImVec4 col = chk.severity == system_audit::Severity::Warn ? Palette::StatusWarn
+                                     : chk.severity == system_audit::Severity::Info ? ImGui::GetStyleColorVec4(ImGuiCol_Text)
+                                                                                    : Palette::StatusOk;
+                    ImGui::TextColored(col, "%s: %s", chk.name.c_str(), chk.value.c_str());
+                    if (!chk.recommendation.empty())
+                        ImGui::TextWrapped("  %s", chk.recommendation.c_str());
+                }
+                ImGui::Separator();
+                ImGui::TextDisabled("Recommended %s driver settings (manual):", report.vendor_name.c_str());
+                for (const auto &tip : report.driver_tips)
+                    ImGui::BulletText("%s", tip.c_str());
+                ImGui::TextDisabled("Read-only audit: XIVRender never modifies vendor driver profiles.");
             });
 
             draw_card("##xiv_vram", "Memory & VRAM guard", base_font, scale, [&](float) {

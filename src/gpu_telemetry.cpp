@@ -560,6 +560,7 @@ Snapshot sample() {
     s.last_poll_ms = now;
 
     Snapshot next;
+    next.vendor_id = s.vendor_id;
     next.adapter_name = s.adapter_name;
     bool ok = false;
     if (s.vendor_id == kVendorNvidia)

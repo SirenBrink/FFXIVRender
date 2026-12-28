@@ -8,6 +8,7 @@
 #include "xivrender/app.hpp"
 #include "xivrender/failure_diagnosis.hpp"
 #include "xivrender/frame_generation.hpp"
+#include "xivrender/frame_pacing.hpp"
 #include "xivrender/gpu_telemetry.hpp"
 #include "xivrender/hdr.hpp"
 #include "xivrender/lightwarden_compat.hpp"
@@ -291,7 +292,21 @@ inline std::string copy_status_text(const Settings &settings, const Issues &issu
     if (issues.fg)
         diagnosis("FG", fg_state.failure_category, fg_error_text(fg_state));
     if (issues.fg_vsync)
-        details += "\nFG pacing: In-game VSync/FPS cap active (interval > 0) while VRR presentation is off";
+        details += "\nFG pacing: In-game VSync/FPS cap active while FG is on (override disabled or exclusive fullscreen)";
+    else if (fg_state.vsync_overridden)
+        details += "\nFG pacing: In-game VSync detected and automatically overridden during FG";
+    {
+        const auto p = pacing::snapshot();
+        if (p.count >= 10) {
+            char pbuf[160]{};
+            std::snprintf(pbuf, sizeof(pbuf),
+                          "\nPacing (%s): avg %.2f ms (%.1f FPS), 1%% low %.1f FPS (P99 %.2f ms), jitter %.2f ms, max %.2f ms, stutters %u",
+                          pacing::grade_name(p.grade), double(p.avg_ms), double(p.avg_fps),
+                          double(p.low_1pct_fps), double(p.p99_ms), double(p.jitter_ms), double(p.max_ms),
+                          p.stutters);
+            details += pbuf;
+        }
+    }
     if (issues.nr)
         diagnosis("NR", nr_status.failure_category, nr_status.message);
     if (issues.hdr)

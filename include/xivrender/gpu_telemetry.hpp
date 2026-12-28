@@ -21,6 +21,7 @@ struct Snapshot {
     float vram_pressure = 0.0f; // vram_used / vram_budget (1.0 == at budget)
     double ram_used_mb = 0.0;
     double ram_total_mb = 0.0;
+    unsigned vendor_id = 0;
     std::string adapter_name;
     std::string provider; // "NVML", "ADL2", or "IGCL"
 };

@@ -134,6 +134,7 @@ const std::vector<Field> &fields() {
             FIELD("frame_generation", "dynamic_max_factor", fg.dynamic_max_factor),
             FIELD("frame_generation", "max_output_fps", fg.max_output_fps),
             FIELD("frame_generation", "vrr_presentation", fg.vrr_presentation),
+            FIELD("frame_generation", "override_game_vsync", fg.override_game_vsync),
             FIELD("frame_generation", "model_preset", fg.model_preset),
             FIELD("frame_generation", "hdr_input", fg.hdr_input),
             FIELD("frame_generation", "experimental_xefg_5x_6x", fg.experimental_xefg_5x_6x),

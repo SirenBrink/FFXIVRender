@@ -1,4 +1,5 @@
 #include "xivrender/settings.hpp"
+#include "xivrender/frame_pacing.hpp"
 #include "xivrender/nr_shortcut.hpp"
 #include "xivrender/policies.hpp"
 #include "xivrender/utf8_path.hpp"
@@ -84,6 +85,7 @@ void check_settings(const std::filesystem::path &folder) {
     changed.fg.model_preset = FgModelPreset::C;
     changed.fg.hdr_input = true;
     changed.fg.experimental_xefg_5x_6x = true;
+    changed.fg.override_game_vsync = false;
     changed.fg.reflex = false;
     changed.fg.latency = LatencyReduction::XeLL;
     Settings invalid_runtime;
@@ -376,6 +378,22 @@ int main() {
         check_settings(folder);
         check_temporal();
         check_runtime_policies();
+        {
+            xivrender::pacing::Tracker tracker;
+            for (unsigned i = 0; i < 60; ++i)
+                tracker.record_ms(16.6667f);
+            const auto smooth = tracker.snapshot();
+            check(smooth.count == 60 && smooth.grade == xivrender::pacing::Snapshot::Grade::Smooth,
+                  "Steady 60 FPS pacing should grade Smooth");
+            check(smooth.jitter_ms < 0.01f && smooth.stutters == 0 && smooth.low_1pct_fps > 59.5f &&
+                      smooth.low_1pct_fps < 60.5f,
+                  "Steady 60 FPS pacing stats mismatch");
+            tracker.record_ms(50.0f);
+            tracker.record_ms(800.0f); // ignored pause
+            const auto spiked = tracker.snapshot();
+            check(spiked.count == 61 && spiked.stutters == 1 && spiked.max_ms == 50.0f && spiked.p99_ms == 50.0f,
+                  "Injected spike/pause handling failed in pacing::Tracker");
+        }
         check(std::filesystem::weakly_canonical(folder).parent_path() ==
                   std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()),
               "Test cleanup escaped its temporary parent");

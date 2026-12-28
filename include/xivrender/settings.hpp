@@ -48,6 +48,7 @@ struct FrameGenerationSettings {
     unsigned dynamic_max_factor = 6;
     float max_output_fps = 0;
     bool vrr_presentation = false;
+    bool override_game_vsync = true;
     FgModelPreset model_preset = FgModelPreset::Automatic;
     bool hdr_input = false;
     bool experimental_xefg_5x_6x = false;
