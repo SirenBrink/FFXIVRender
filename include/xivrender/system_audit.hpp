@@ -7,12 +7,16 @@
 #include <nvapi.h>
 #include <NvApiDriverSettings.h>
 #include "ffxiv_config.hpp"
+#include "local_dlss.hpp"
 #include "settings.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <cwctype>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace xivrender::system_audit {
@@ -78,24 +82,82 @@ inline bool read_reg_string(HKEY root, const wchar_t *subkey, const wchar_t *nam
     return true;
 }
 
+// AMD Adrenalin \UMD flags can be REG_BINARY, REG_SZ, or REG_DWORD.
+inline bool read_umd_flag(HKEY root, const wchar_t *subkey, const wchar_t *name, bool &enabled_out) {
+    DWORD type = 0;
+    DWORD bytes = 0;
+    if (RegGetValueW(root, subkey, name, RRF_RT_REG_BINARY | RRF_RT_REG_SZ | RRF_RT_REG_DWORD,
+                     &type, nullptr, &bytes) != ERROR_SUCCESS ||
+        bytes == 0 || bytes > 256)
+        return false;
+    std::vector<BYTE> buf(bytes);
+    if (RegGetValueW(root, subkey, name, RRF_RT_REG_BINARY | RRF_RT_REG_SZ | RRF_RT_REG_DWORD,
+                     &type, buf.data(), &bytes) != ERROR_SUCCESS ||
+        bytes == 0)
+        return false;
+    if (type == REG_DWORD && bytes >= sizeof(DWORD)) {
+        DWORD v = 0;
+        std::memcpy(&v, buf.data(), sizeof(v));
+        enabled_out = (v != 0);
+        return true;
+    }
+    if (type == REG_SZ && bytes >= sizeof(wchar_t)) {
+        const auto ch = *reinterpret_cast<const wchar_t *>(buf.data());
+        enabled_out = (ch == L'1');
+        return true;
+    }
+    if (type == REG_BINARY) {
+        enabled_out = (buf[0] == 1 || buf[0] == '1');
+        return true;
+    }
+    return false;
+}
+
 inline std::wstring to_lower(std::wstring s) {
     for (auto &ch : s)
         ch = static_cast<wchar_t>(std::towlower(ch));
     return s;
 }
 
-inline std::wstring game_exe_path_lower() {
-    wchar_t buf[MAX_PATH]{};
-    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (!n || n >= MAX_PATH)
+inline std::wstring game_exe_path_raw() {
+    wchar_t buf[32768]{};
+    const DWORD n = GetModuleFileNameW(nullptr, buf, DWORD(std::size(buf)));
+    if (!n || n >= std::size(buf))
         return {};
-    return to_lower(std::wstring(buf, n));
+    return std::wstring(buf, n);
+}
+
+inline std::wstring game_exe_path_lower() {
+    return to_lower(game_exe_path_raw());
+}
+
+// Parse an integer value from a semicolon-delimited DirectX preference string,
+// e.g. "AutoHDREnable=2097;SwapEffectUpgradeEnable=1;".
+inline bool parse_dx_pref_int(const std::wstring &prefs, const wchar_t *key, int &out) {
+    const std::wstring needle = std::wstring(key) + L"=";
+    const auto pos = prefs.find(needle);
+    if (pos == std::wstring::npos)
+        return false;
+    const auto val_start = pos + needle.size();
+    const wchar_t *p = prefs.c_str() + val_start;
+    wchar_t *end = nullptr;
+    const long v = std::wcstol(p, &end, 10);
+    if (end == p)
+        return false;
+    out = static_cast<int>(v);
+    return true;
 }
 
 inline std::wstring read_per_app_dx_pref() {
-    const std::wstring exe = game_exe_path_lower();
-    if (exe.empty())
+    const std::wstring exe_raw = game_exe_path_raw();
+    if (exe_raw.empty())
         return {};
+    // Exact running exe lookup first so old/benchmark installs never shadow it.
+    std::wstring exact;
+    if (read_reg_string(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
+                        exe_raw.c_str(), exact))
+        return exact;
+    const std::wstring exe_lower = to_lower(exe_raw);
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences", 0, KEY_READ,
                       &key) != ERROR_SUCCESS)
@@ -113,7 +175,7 @@ inline std::wstring read_per_app_dx_pref() {
         if (st != ERROR_SUCCESS || type != REG_SZ)
             continue;
         const std::wstring lower_name = to_lower(std::wstring(name_buf, name_len));
-        if (lower_name == exe || lower_name.find(L"ffxiv_dx11.exe") != std::wstring::npos) {
+        if (lower_name == exe_lower) {
             std::wstring val(data_bytes / sizeof(wchar_t), L'\0');
             if (RegQueryValueExW(key, name_buf, nullptr, &type, reinterpret_cast<LPBYTE>(val.data()),
                                  &data_bytes) == ERROR_SUCCESS) {
@@ -182,6 +244,10 @@ inline void audit_nvidia_drs_readonly(const AuditContext &ctx, Report &report) {
     if (!api.ensure_loaded())
         return;
 
+    // Bypass local_dlss's DRS SR filter so we inspect real driver overrides
+    // without inflating local_dlss's filtered-query diagnostic counter.
+    local_dlss::FilterBypassGuard bypass;
+
     NvDRSSessionHandle session = nullptr;
     if (api.create_session(&session) != NVAPI_OK || !session)
         return;
@@ -193,13 +259,25 @@ inline void audit_nvidia_drs_readonly(const AuditContext &ctx, Report &report) {
 
         if (api.find_app) {
             static_assert(sizeof(NvU16) == sizeof(wchar_t));
-            NvAPI_UnicodeString app_name{};
-            constexpr wchar_t kExeName[] = L"ffxiv_dx11.exe";
-            std::memcpy(app_name, kExeName, sizeof(kExeName));
-            NVDRS_APPLICATION app{};
-            app.version = NVDRS_APPLICATION_VER;
-            if (api.find_app(session, app_name, &app_profile, &app) != NVAPI_OK)
-                app_profile = nullptr;
+            auto try_find = [&](const std::wstring &name) -> NvAPI_Status {
+                NvAPI_UnicodeString app_name{};
+                const auto count = std::min<std::size_t>(name.size(), NVAPI_UNICODE_STRING_MAX - 1);
+                std::memcpy(app_name, name.data(), count * sizeof(wchar_t));
+                NVDRS_APPLICATION app{};
+                app.version = NVDRS_APPLICATION_VER;
+                const auto st = api.find_app(session, app_name, &app_profile, &app);
+                if (st != NVAPI_OK)
+                    app_profile = nullptr;
+                return st;
+            };
+            // Pass the full exe path (with '/' separators) first to avoid
+            // NVAPI_EXECUTABLE_PATH_IS_AMBIGUOUS on multi-install systems.
+            std::wstring full_exe = game_exe_path_raw();
+            for (auto &ch : full_exe)
+                if (ch == L'\\') ch = L'/';
+            NvAPI_Status st = full_exe.empty() ? NVAPI_ERROR : try_find(full_exe);
+            if (st != NVAPI_OK)
+                (void)try_find(L"ffxiv_dx11.exe");
         }
 
         const auto read_u32 = [&](NvU32 setting_id, NvU32 &value, bool &from_app, bool &is_predefined) -> bool {
@@ -337,7 +415,9 @@ inline void audit_nvidia_drs_readonly(const AuditContext &ctx, Report &report) {
         const bool sr_ovr = (read_u32(NGX_DLSS_SR_OVERRIDE_ID, v, from_app, predefined) && v != 0 && !predefined);
         const bool sr_preset = (read_u32(NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID, v, from_app, predefined) && v != 0 && !predefined);
         const bool sr_ratio = (read_u32(NGX_DLSS_SR_OVERRIDE_SCALING_RATIO_ID, v, from_app, predefined) && v != 0 && !predefined);
-        const bool sr_mode = (read_u32(NGX_DLSS_SR_MODE_ID, v, from_app, predefined) && v != 0 && !predefined);
+        // NGX_DLSS_SR_MODE_DEFAULT (3) = app-controlled; 0 = Performance override.
+        const bool sr_mode = (read_u32(NGX_DLSS_SR_MODE_ID, v, from_app, predefined) &&
+                              v != NGX_DLSS_SR_MODE_DEFAULT && !predefined);
         const bool dlaa_ovr = (read_u32(NGX_DLAA_OVERRIDE_ID, v, from_app, predefined) && v != 0 && !predefined);
         const bool fg_ovr = (read_u32(NGX_DLSS_FG_OVERRIDE_ID, v, from_app, predefined) && v != 0 && !predefined);
         const bool fg_preset = (read_u32(NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_ID, v, from_app, predefined) && v != 0 && !predefined);
@@ -356,8 +436,8 @@ inline void audit_nvidia_drs_readonly(const AuditContext &ctx, Report &report) {
                 "Driver DLSS-G overrides can fight XIVRender's MFG / dMFG factor controls. Set DLSS Frame Generation Override to Use the 3D application setting in NVIDIA App."});
         }
 
-        // 6. Smooth Motion (driver-level frame gen, 0x10B4A1A5)
-        if (read_u32(0x10B4A1A5u, v, from_app, predefined) && v != 0 && !predefined) {
+        // 6. Smooth Motion (verified DRS ID 0xB0D384C0)
+        if (read_u32(0xB0D384C0u, v, from_app, predefined) && v != 0 && !predefined) {
             report.checks.push_back({
                 "NVIDIA Smooth Motion", "Enabled",
                 ctx.fg_enabled ? Severity::Warn : Severity::Info,
@@ -383,10 +463,12 @@ inline void audit_nvidia_drs_readonly(const AuditContext &ctx, Report &report) {
                 "Consider increasing Shader Cache Size to 10 GB or Unlimited to avoid recurring stutters."});
         }
 
-        // 9. G-SYNC / VRR
-        if (read_u32(VRR_APP_OVERRIDE_ID, v, from_app, predefined) && !predefined && v == 2) {
+        // 9. G-SYNC / VRR (FIXED_REFRESH=4, FORCE_OFF=1, DISALLOW=2)
+        if (read_u32(VRR_APP_OVERRIDE_ID, v, from_app, predefined) && !predefined &&
+            (v == VRR_APP_OVERRIDE_FIXED_REFRESH || v == VRR_APP_OVERRIDE_FORCE_OFF ||
+             v == VRR_APP_OVERRIDE_DISALLOW)) {
             report.checks.push_back({
-                "NVIDIA G-SYNC (FFXIV)", "Fixed refresh override",
+                "NVIDIA G-SYNC (FFXIV)", "Fixed refresh / Off override",
                 ctx.fg_enabled ? Severity::Info : Severity::Ok,
                 ctx.fg_enabled ? "VRR/G-SYNC is recommended with Frame Generation + Auto VRR cap for tear-free pacing." : ""});
         } else if (read_u32(VRR_MODE_ID, v, from_app, predefined) && !predefined && v == 0) {
@@ -421,6 +503,7 @@ inline void audit_amd_readonly(const AuditContext &ctx, Report &report) {
         }
         RegCloseKey(cn);
     }
+    bool reported_antilag = false, reported_chill = false, reported_esync = false;
     HKEY cls = nullptr;
     constexpr wchar_t kDisplayClass[] = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kDisplayClass, 0, KEY_READ, &cls) == ERROR_SUCCESS) {
@@ -435,34 +518,41 @@ inline void audit_amd_readonly(const AuditContext &ctx, Report &report) {
             std::wstring desc;
             if (!read_reg_string(cls, sub, L"DriverDesc", desc))
                 continue;
-            if (to_lower(desc).find(L"amd") == std::wstring::npos && to_lower(desc).find(L"radeon") == std::wstring::npos)
+            const auto ldesc = to_lower(desc);
+            if (ldesc.find(L"amd") == std::wstring::npos && ldesc.find(L"radeon") == std::wstring::npos)
                 continue;
             const std::wstring umd = std::wstring(sub) + L"\\UMD";
-            std::wstring s;
-            if (read_reg_string(cls, umd.c_str(), L"AntiLag_NA", s)) {
+            bool on = false;
+            if (read_umd_flag(cls, umd.c_str(), L"AntiLag_NA", on)) {
                 report.amd_checked = true;
-                if (s == L"1" || (s.size() >= 2 && s[0] == L'1')) {
+                if (on && !reported_antilag) {
+                    reported_antilag = true;
                     report.checks.push_back({
                         "AMD Driver Anti-Lag", "Enabled (global)",
                         ctx.fg_enabled ? Severity::Warn : Severity::Info,
                         "Global Radeon Anti-Lag can conflict with XIVRender's Anti-Lag 2 / XeLL integration. Disable it for FFXIV in Adrenalin."});
                 }
             }
-            if (read_reg_string(cls, umd.c_str(), L"Chill_NA", s) && (s == L"1")) {
+            if (read_umd_flag(cls, umd.c_str(), L"Chill_NA", on)) {
                 report.amd_checked = true;
-                report.checks.push_back({
-                    "AMD Radeon Chill", "Enabled",
-                    ctx.fg_enabled ? Severity::Warn : Severity::Info,
-                    "Radeon Chill dynamically alters frame times and causes FG stutter. Turn Chill Off for FFXIV."});
+                if (on && !reported_chill) {
+                    reported_chill = true;
+                    report.checks.push_back({
+                        "AMD Radeon Chill", "Enabled",
+                        ctx.fg_enabled ? Severity::Warn : Severity::Info,
+                        "Radeon Chill dynamically alters frame times and causes FG stutter. Turn Chill Off for FFXIV."});
+                }
             }
-            if (read_reg_string(cls, umd.c_str(), L"EnhancedSync_NA", s) && (s == L"1")) {
+            if (read_umd_flag(cls, umd.c_str(), L"EnhancedSync_NA", on)) {
                 report.amd_checked = true;
-                report.checks.push_back({
-                    "AMD Enhanced Sync", "Enabled",
-                    ctx.fg_enabled ? Severity::Warn : Severity::Info,
-                    "Enhanced Sync can cause pacing spikes with Frame Generation. Turn it Off for FFXIV."});
+                if (on && !reported_esync) {
+                    reported_esync = true;
+                    report.checks.push_back({
+                        "AMD Enhanced Sync", "Enabled",
+                        ctx.fg_enabled ? Severity::Warn : Severity::Info,
+                        "Enhanced Sync can cause pacing spikes with Frame Generation. Turn it Off for FFXIV."});
+                }
             }
-            break;
         }
         RegCloseKey(cls);
     }
@@ -473,7 +563,6 @@ inline void audit_amd_readonly(const AuditContext &ctx, Report &report) {
 }
 
 inline void audit_intel_readonly(const AuditContext &, Report &report) {
-    // Graceful read-only probe for Intel Graphics Control Library (ControlLib.dll).
     HMODULE ctl = GetModuleHandleW(L"ControlLib.dll");
     report.intel_checked = (ctl != nullptr);
     report.checks.push_back({
@@ -484,7 +573,6 @@ inline void audit_intel_readonly(const AuditContext &, Report &report) {
 
 inline void audit_ffxiv_settings(const AuditContext &ctx, Report &report) {
     const auto cfg = ffxiv_config::read(ctx.force_refresh);
-    // Live memory overrides file when available (FFXIV.cfg: 0=FSR, 1=DLSS; live +0x54: 1=FSR, 2=DLSS).
     if (ctx.live_upscaler_mode >= 0) {
         const bool is_dlss = (ctx.live_upscaler_mode == 2);
         const char *label = is_dlss ? "DLSS (live)" : (ctx.live_upscaler_mode == 1 ? "FSR (live)" : "Other (live)");
@@ -561,38 +649,15 @@ inline void populate_vendor_tips(unsigned vendor_id, Report &report) {
     }
 }
 
-} // namespace detail
-
-inline Report audit(const AuditContext &ctx) {
-    static std::mutex s_mutex;
-    static Report s_cached;
-    static ULONGLONG s_last_tick = 0;
-    static AuditContext s_last_ctx{};
-
-    std::lock_guard lock(s_mutex);
-    const ULONGLONG now = GetTickCount64();
-    const bool state_changed = ctx.vendor_id != s_last_ctx.vendor_id || ctx.fg_enabled != s_last_ctx.fg_enabled ||
-                               ctx.fg_backend != s_last_ctx.fg_backend ||
-                               ctx.has_xiv_fps_cap != s_last_ctx.has_xiv_fps_cap ||
-                               ctx.vsync_overridden != s_last_ctx.vsync_overridden ||
-                               ctx.vsync_conflict != s_last_ctx.vsync_conflict ||
-                               ctx.exclusive_fullscreen != s_last_ctx.exclusive_fullscreen ||
-                               ctx.nr_enabled != s_last_ctx.nr_enabled ||
-                               ctx.hdr_enabled != s_last_ctx.hdr_enabled ||
-                               ctx.dlss_enabled != s_last_ctx.dlss_enabled ||
-                               ctx.live_upscaler_mode != s_last_ctx.live_upscaler_mode ||
-                               ctx.live_drs_enabled != s_last_ctx.live_drs_enabled;
-    if (!ctx.force_refresh && !state_changed && s_last_tick != 0 && (now - s_last_tick) < 10000)
-        return s_cached;
-
+inline Report run_audit_sync(const AuditContext &ctx) {
     Report r;
     r.vendor_id = ctx.vendor_id;
-    detail::populate_vendor_tips(ctx.vendor_id, r);
+    populate_vendor_tips(ctx.vendor_id, r);
 
     // 1. Windows Hardware-Accelerated GPU Scheduling (HAGS)
     DWORD hags = 0;
-    if (detail::read_reg_dword(HKEY_LOCAL_MACHINE,
-                               L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", L"HwSchMode", hags)) {
+    if (read_reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+                       L"HwSchMode", hags)) {
         r.hags_known = true;
         r.hags_enabled = (hags == 2);
         if (r.hags_enabled) {
@@ -612,13 +677,14 @@ inline Report audit(const AuditContext &ctx) {
 
     // 2. Optimizations for Windowed Games & Auto HDR (global + per-app)
     std::wstring dx_global;
-    const bool has_global_dx = detail::read_reg_string(
+    const bool has_global_dx = read_reg_string(
         HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences", L"DirectXUserGlobalSettings",
         dx_global);
-    const std::wstring dx_app = detail::read_per_app_dx_pref();
-    const bool swap_off = (dx_app.find(L"SwapEffectUpgradeEnable=0") != std::wstring::npos) ||
-                          (has_global_dx && dx_global.find(L"SwapEffectUpgradeEnable=0") != std::wstring::npos &&
-                           dx_app.find(L"SwapEffectUpgradeEnable=1") == std::wstring::npos);
+    const std::wstring dx_app = read_per_app_dx_pref();
+    int swap_global = -1, swap_app = -1;
+    const bool has_swap_global = has_global_dx && parse_dx_pref_int(dx_global, L"SwapEffectUpgradeEnable", swap_global);
+    const bool has_swap_app = parse_dx_pref_int(dx_app, L"SwapEffectUpgradeEnable", swap_app);
+    const bool swap_off = has_swap_app ? (swap_app == 0) : (has_swap_global && swap_global == 0);
     if (swap_off) {
         r.checks.push_back({
             "Optimizations for Windowed Games", "Disabled", Severity::Warn,
@@ -626,15 +692,18 @@ inline Report audit(const AuditContext &ctx) {
     } else {
         r.checks.push_back({"Optimizations for Windowed Games", "Enabled / Default", Severity::Ok, ""});
     }
-    const bool auto_hdr_on = (dx_app.find(L"AutoHDREnable=1") != std::wstring::npos) ||
-                             (has_global_dx && dx_global.find(L"AutoHDREnable=1") != std::wstring::npos &&
-                              dx_app.find(L"AutoHDREnable=0") == std::wstring::npos);
+    // Windows 11 writes AutoHDREnable as bitmask ints (2097=On, 2096=Off) as well as 1/0; LSB is enable.
+    int hdr_global = -1, hdr_app = -1;
+    const bool has_hdr_global = has_global_dx && parse_dx_pref_int(dx_global, L"AutoHDREnable", hdr_global);
+    const bool has_hdr_app = parse_dx_pref_int(dx_app, L"AutoHDREnable", hdr_app);
+    const bool auto_hdr_on = has_hdr_app ? ((hdr_app & 1) != 0) : (has_hdr_global && ((hdr_global & 1) != 0));
     if (auto_hdr_on && ctx.hdr_enabled) {
         r.checks.push_back({
             "Windows Auto HDR", "Enabled alongside XIVRender HDR", Severity::Warn,
             "Disable Windows Auto HDR for FFXIV when using XIVRender HDR (or Lightwarden HDR) to prevent double tone-mapping."});
     }
-    if (has_global_dx && dx_global.find(L"VRROptimizeEnable=0") != std::wstring::npos) {
+    int vrr_opt = -1;
+    if (has_global_dx && parse_dx_pref_int(dx_global, L"VRROptimizeEnable", vrr_opt) && vrr_opt == 0) {
         r.checks.push_back({
             "Windows VRR Optimization", "Disabled", Severity::Info,
             "Enable 'Optimizations for windowed games' / VRR in Windows Graphics settings for smoother Borderless VRR pacing."});
@@ -642,34 +711,41 @@ inline Report audit(const AuditContext &ctx) {
 
     // 3. MPO (Multi-Plane Overlay) check
     DWORD overlay_test = 0;
-    if (detail::read_reg_dword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\Dwm", L"OverlayTestMode",
-                               overlay_test) &&
+    if (read_reg_dword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\Dwm", L"OverlayTestMode",
+                       overlay_test) &&
         overlay_test == 5) {
         r.checks.push_back({
             "Windows MPO", "Disabled (OverlayTestMode=5)", Severity::Info,
             "MPO is disabled in registry. If Borderless FG pacing feels uneven or adds latency, restoring default MPO is recommended."});
     }
 
-    // 4. Fullscreen Optimizations (AppCompatFlags)
-    std::wstring fso_val;
-    const std::wstring exe = detail::game_exe_path_lower();
-    if (!exe.empty() &&
-        detail::read_reg_string(HKEY_CURRENT_USER,
-                                L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers",
+    // 4. Fullscreen Optimizations (both HKCU & HKLM, case-insensitive)
+    const std::wstring exe = game_exe_path_raw();
+    if (!exe.empty()) {
+        bool fso_disabled = false;
+        std::wstring fso_val;
+        for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+            if (read_reg_string(root, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers",
                                 exe.c_str(), fso_val) &&
-        fso_val.find(L"DISABLEDXMAXIMIZEDWINDOWEDMODE") != std::wstring::npos) {
-        r.checks.push_back({
-            "Fullscreen Optimizations", "Disabled for FFXIV", Severity::Info,
-            "Disabling Fullscreen Optimizations can reduce flip-model/VRR compatibility in Borderless Windowed."});
+                to_lower(fso_val).find(L"disabledxmaximizedwindowedmode") != std::wstring::npos) {
+                fso_disabled = true;
+                break;
+            }
+        }
+        if (fso_disabled) {
+            r.checks.push_back({
+                "Fullscreen Optimizations", "Disabled for FFXIV", Severity::Info,
+                "Disabling Fullscreen Optimizations can reduce flip-model/VRR compatibility in Borderless Windowed."});
+        }
     }
 
     // 5. Windows Game Mode
     DWORD game_mode = 0;
-    if ((detail::read_reg_dword(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", L"AutoGameModeEnabled",
-                                game_mode) &&
+    if ((read_reg_dword(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", L"AutoGameModeEnabled",
+                        game_mode) &&
          game_mode == 0) ||
-        (detail::read_reg_dword(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", L"AllowAutoGameMode",
-                                game_mode) &&
+        (read_reg_dword(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", L"AllowAutoGameMode",
+                        game_mode) &&
          game_mode == 0)) {
         r.checks.push_back({
             "Windows Game Mode", "Disabled", Severity::Info,
@@ -714,15 +790,15 @@ inline Report audit(const AuditContext &ctx) {
     }
 
     // 9. FFXIV In-Game Settings (FFXIV.cfg + live memory)
-    detail::audit_ffxiv_settings(ctx, r);
+    audit_ffxiv_settings(ctx, r);
 
     // 10. Read-only GPU Driver Settings
     if (ctx.vendor_id == 0x10DE)
-        detail::audit_nvidia_drs_readonly(ctx, r);
+        audit_nvidia_drs_readonly(ctx, r);
     else if (ctx.vendor_id == 0x1002)
-        detail::audit_amd_readonly(ctx, r);
+        audit_amd_readonly(ctx, r);
     else if (ctx.vendor_id == 0x8086)
-        detail::audit_intel_readonly(ctx, r);
+        audit_intel_readonly(ctx, r);
 
     unsigned warns = 0;
     for (const auto &c : r.checks) {
@@ -730,10 +806,56 @@ inline Report audit(const AuditContext &ctx) {
             ++warns;
     }
     r.warnings = warns;
+    return r;
+}
 
-    s_cached = r;
-    s_last_tick = now;
-    s_last_ctx = ctx;
+} // namespace detail
+
+// Non-blocking snapshot API: refreshes on a detached background worker so
+// NvAPI_DRS_LoadSettings + registry/file I/O never stall the Present/ImGui thread.
+inline Report audit(const AuditContext &ctx) {
+    static std::mutex s_mutex;
+    static Report s_cached;
+    static ULONGLONG s_last_tick = 0;
+    static AuditContext s_last_ctx{};
+    static std::atomic<bool> s_running{false};
+
+    std::lock_guard lock(s_mutex);
+    if (s_cached.vendor_name == "Unknown" && ctx.vendor_id != 0)
+        detail::populate_vendor_tips(ctx.vendor_id, s_cached);
+
+    const ULONGLONG now = GetTickCount64();
+    const bool state_changed = ctx.vendor_id != s_last_ctx.vendor_id || ctx.fg_enabled != s_last_ctx.fg_enabled ||
+                               ctx.fg_backend != s_last_ctx.fg_backend ||
+                               ctx.has_xiv_fps_cap != s_last_ctx.has_xiv_fps_cap ||
+                               ctx.vsync_overridden != s_last_ctx.vsync_overridden ||
+                               ctx.vsync_conflict != s_last_ctx.vsync_conflict ||
+                               ctx.exclusive_fullscreen != s_last_ctx.exclusive_fullscreen ||
+                               ctx.nr_enabled != s_last_ctx.nr_enabled ||
+                               ctx.hdr_enabled != s_last_ctx.hdr_enabled ||
+                               ctx.dlss_enabled != s_last_ctx.dlss_enabled ||
+                               ctx.live_upscaler_mode != s_last_ctx.live_upscaler_mode ||
+                               ctx.live_drs_enabled != s_last_ctx.live_drs_enabled;
+    const bool need_refresh = ctx.force_refresh || state_changed || s_last_tick == 0 || (now - s_last_tick) >= 10000;
+    if (need_refresh && !s_running.exchange(true, std::memory_order_acq_rel)) {
+        s_last_tick = now;
+        s_last_ctx = ctx;
+        const AuditContext job = ctx;
+        std::thread([job] {
+            Report next;
+            try {
+                next = detail::run_audit_sync(job);
+            } catch (...) {
+                next.vendor_id = job.vendor_id;
+                detail::populate_vendor_tips(job.vendor_id, next);
+            }
+            {
+                std::lock_guard guard(s_mutex);
+                s_cached = std::move(next);
+            }
+            s_running.store(false, std::memory_order_release);
+        }).detach();
+    }
     return s_cached;
 }
 

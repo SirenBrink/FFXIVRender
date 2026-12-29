@@ -12,14 +12,24 @@ using CreateTexture2DFn = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const D3D
 
 std::mutex g_mutex;
 void *g_target = nullptr;
-CreateTexture2DFn g_original = nullptr;
+std::atomic<CreateTexture2DFn> g_original{nullptr};
+std::atomic<unsigned> g_calls{0};
 std::atomic<bool> g_enabled{true};
 std::atomic<std::uint64_t> g_capped{0};
 std::atomic<std::uint64_t> g_saved_bytes{0};
 
+struct CallGuard {
+    CallGuard() noexcept { g_calls.fetch_add(1, std::memory_order_acquire); }
+    ~CallGuard() noexcept { g_calls.fetch_sub(1, std::memory_order_release); }
+};
+
 HRESULT STDMETHODCALLTYPE hooked_create_texture2d(ID3D11Device *device, const D3D11_TEXTURE2D_DESC *desc,
                                                   const D3D11_SUBRESOURCE_DATA *initial_data,
                                                   ID3D11Texture2D **texture) {
+    CallGuard guard;
+    const auto orig = g_original.load(std::memory_order_acquire);
+    if (!orig)
+        return E_FAIL;
     if (g_enabled.load(std::memory_order_relaxed) && gpu_telemetry::vram_over_budget() && desc && initial_data) {
         const std::uint32_t block_bytes = eligible_bcn_block_bytes(*desc, true);
         if (block_bytes > 0) {
@@ -27,8 +37,8 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture2d(ID3D11Device *device, const D3
             capped.Width >>= 1;
             capped.Height >>= 1;
             capped.MipLevels -= 1;
-            const HRESULT hr = g_original(device, &capped, initial_data + 1, texture);
-            if (SUCCEEDED(hr)) {
+            const HRESULT hr = orig(device, &capped, initial_data + 1, texture);
+            if (hr == S_OK && texture && *texture) {
                 const std::uint64_t bw = (static_cast<std::uint64_t>(desc->Width) + 3u) / 4u;
                 const std::uint64_t bh = (static_cast<std::uint64_t>(desc->Height) + 3u) / 4u;
                 g_capped.fetch_add(1, std::memory_order_relaxed);
@@ -37,7 +47,7 @@ HRESULT STDMETHODCALLTYPE hooked_create_texture2d(ID3D11Device *device, const D3
             }
         }
     }
-    return g_original(device, desc, initial_data, texture);
+    return orig(device, desc, initial_data, texture);
 }
 
 } // namespace
@@ -47,7 +57,9 @@ std::uint32_t eligible_bcn_block_bytes(const D3D11_TEXTURE2D_DESC &desc, bool ha
         return 0;
     if (desc.BindFlags != D3D11_BIND_SHADER_RESOURCE)
         return 0;
-    if (desc.Usage != D3D11_USAGE_IMMUTABLE && desc.Usage != D3D11_USAGE_DEFAULT)
+    // Only cap immutable textures: DEFAULT textures may receive UpdateSubresource /
+    // CopySubresourceRegion calls addressing mip 0 at original dimensions.
+    if (desc.Usage != D3D11_USAGE_IMMUTABLE)
         return 0;
     if (desc.CPUAccessFlags != 0 || desc.MiscFlags != 0)
         return 0;
@@ -92,10 +104,10 @@ void attach(ID3D11Device *device) {
     void *trampoline = nullptr;
     if (MH_CreateHook(target, reinterpret_cast<void *>(&hooked_create_texture2d), &trampoline) != MH_OK)
         return;
-    g_original = reinterpret_cast<CreateTexture2DFn>(trampoline);
+    g_original.store(reinterpret_cast<CreateTexture2DFn>(trampoline), std::memory_order_release);
     if (MH_EnableHook(target) != MH_OK) {
         MH_RemoveHook(target);
-        g_original = nullptr;
+        g_original.store(nullptr, std::memory_order_release);
         return;
     }
     g_target = target;
@@ -112,11 +124,16 @@ Stats stats() {
 
 void shutdown() {
     std::lock_guard lock(g_mutex);
-    if (g_target) {
-        MH_DisableHook(g_target);
+    if (!g_target)
+        return;
+    MH_DisableHook(g_target);
+    const auto deadline = GetTickCount64() + 1000;
+    while (g_calls.load(std::memory_order_acquire) != 0 && GetTickCount64() < deadline)
+        Sleep(1);
+    if (g_calls.load(std::memory_order_acquire) == 0) {
         MH_RemoveHook(g_target);
         g_target = nullptr;
-        g_original = nullptr;
+        g_original.store(nullptr, std::memory_order_release);
     }
 }
 

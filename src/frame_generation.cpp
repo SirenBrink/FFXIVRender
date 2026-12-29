@@ -75,7 +75,7 @@ struct Global {
     PerformanceWindow performance;
     ComPtr<IDXGIAdapter3> adapter;
     CameraCohorts<Camera> cameras;
-    std::uint64_t simulation = 0, simulation_ended = 0, render_started = 0;
+    std::uint64_t simulation = 0, simulation_ended = 0, render_started = 0, active_rest_frame = 0;
     std::uint32_t vendor_id = 0;
     std::weak_ptr<Backend> backend;
     std::condition_variable latency_idle;
@@ -431,8 +431,13 @@ struct Presenter::Impl final : Global::Sink {
             std::lock_guard lock(g.mutex);
             g.backend.reset();
         }
-        if (backend)
+        if (backend) {
+            // Drain asynchronous display workers before stopping latency SDKs
+            // so worker present markers finish before SDK teardown.
+            std::string ignored;
+            backend->drain_output(timeout, ignored);
             backend->stop();
+        }
         if (!drain(timeout, error))
             return false;
         std::unique_lock lock(g.mutex);
@@ -603,6 +608,11 @@ struct Presenter::Impl final : Global::Sink {
         have_rest = false;
         have_rest_before = false;
         rest_frame = f.frame_id;
+        {
+            auto &g = global();
+            std::lock_guard lock(g.mutex);
+            g.active_rest_frame = rest_frame;
+        }
         rest::begin(rest_frame);
         std::string error;
         valid = false;
@@ -979,7 +989,7 @@ struct Presenter::Impl final : Global::Sink {
             preset_pending=false;
             update([&](Status&s){s.applied_preset=backend->current_model_preset();s.preset_status="Preset read by NVIDIA; interpolation history reset";});
         }
-        if(provider==FrameGeneration::DlssG && submitted && processed_preset!=int(cfg.model_preset)) {
+        if(provider==FrameGeneration::DlssG && !quarantined && submitted && processed_preset!=int(cfg.model_preset)) {
             processed_preset=int(cfg.model_preset);
             if(!drain(3000,error)) { report_failure(error); return E_FAIL; }
             const bool changed=backend->model_preset(cfg.model_preset,error);
@@ -1169,7 +1179,12 @@ struct Presenter::Impl final : Global::Sink {
             report("FG transport copy completion signal failed");
             return E_FAIL;
         }
+        // Record the submitted copy fence immediately so any subsequent error
+        // exit never allows slot.allocator->Reset() or final.image11 overwrite
+        // while slot.copy_commands is still executing on the GPU.
+        submitted = slot.done = copied;
         if (!ok(slot.commands->Reset(slot.allocator.Get(), nullptr), "FG list reset", error)) {
+            context11->Wait(consumer11.Get(), copied);
             report(error);
             return E_FAIL;
         }
@@ -1227,6 +1242,7 @@ struct Presenter::Impl final : Global::Sink {
                         diagnostics::event("transport.debug", packet.frame, message->ID, message->Severity, 0, 0, message->pDescription);
                 }
             }
+            context11->Wait(consumer11.Get(), copied);
             return E_FAIL;
         }
         ID3D12CommandList *commands = slot.commands.Get();
@@ -1350,7 +1366,7 @@ struct Presenter::Impl final : Global::Sink {
             enabled = false;
         }
         diagnostics::event("retirement", presenting.frame, elapsed_ms(retirement_started),
-                           inputs_retired ? 1 : 0, backend->last_presented(), packet.milliseconds,
+                           inputs_retired ? 1 : 0, backend->last_presented(), presenting.milliseconds,
                            inputs_retired ? nullptr : error.c_str());
         if (!inputs_retired) {
             backend->stop();
@@ -1643,8 +1659,8 @@ void camera(const Camera &c) {
 void simulation_begin() {
     LatencyCall call(0);
     trace_stage(TraceStage::SimulationTickEntry, call.id);
-    {auto &g=global();unsigned factor=1;bool native_limit=false;{std::lock_guard lock(g.mutex);factor=g.status.active?g.status.factor:1;
-     native_limit=g.status.active&&(g.status.provider==FrameGeneration::DlssG||g.status.provider==FrameGeneration::XeFG||g.status.provider==FrameGeneration::FsrFG);}
+    {auto &g=global();unsigned factor=1;bool native_limit=false;{std::lock_guard lock(g.mutex);factor=g.status.active?g.status.factor:1;}
+     native_limit=call.backend && call.backend->enforces_output_cap();
      const auto began=TimingClock::now();if(!native_limit)g.output_limit.wait(factor);const auto ms=elapsed_ms(began);
      if(ms>1)diagnostics::event("output_limit.wait",call.id,ms,factor);}
     // Sleep must never hold the render/Present lock: it may be waiting for the
@@ -1698,6 +1714,11 @@ void before_effects(ID3D11Texture2D *t) {
     std::lock_guard lock(g.engine_mutex);
     if (g.sink)
         g.sink->effects(t);
+}
+std::uint64_t active_rest_frame() {
+    auto &g = global();
+    std::lock_guard lock(g.mutex);
+    return g.active_rest_frame;
 }
 void rest_capture(ID3D11Texture2D *t, std::uint64_t frame) {
     d3d11_work::Guard context_owner;
@@ -1928,6 +1949,9 @@ bool Presenter::synchronize(std::string &error) {
     const auto window = impl_->window;
     g.sink = nullptr;
     if (!impl_->close(error)) {
+        // Release the half-closed owner rather than leaving a zombie impl_
+        // whose cleared COM pointers could crash subsequent calls or double-close.
+        impl_.release();
         blocked(error);
         return false;
     }

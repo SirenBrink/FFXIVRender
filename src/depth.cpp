@@ -19,9 +19,10 @@ using Microsoft::WRL::ComPtr;
 
 struct Binding {
     api::resource_view linear{}, srgb{};
-    ComPtr<ID3D11ShaderResourceView> keep_linear, keep_srgb, keep_capture;
+    ComPtr<ID3D11ShaderResourceView> keep_linear, keep_srgb, keep_capture, keep_motion;
     std::vector<std::pair<api::effect_uniform_variable, bool>> ready;
     bool active = false;
+    bool motion_bound = false;
 };
 struct Data {
     std::recursive_mutex mutex;
@@ -50,11 +51,18 @@ Data &state() {
 }
 
 void restore(api::effect_runtime *runtime, Binding &binding) {
-    if (!binding.active)
+    if (!binding.active && !binding.motion_bound)
         return;
-    runtime->update_texture_bindings("DEPTH", binding.linear, binding.srgb);
-    for (const auto &[variable, value] : binding.ready)
-        runtime->set_uniform_value_bool(variable, &value, 1);
+    if (binding.motion_bound) {
+        runtime->update_texture_bindings("XIVRENDER_MOTION", {}, {});
+        binding.motion_bound = false;
+        binding.keep_motion.Reset();
+    }
+    if (binding.active) {
+        runtime->update_texture_bindings("DEPTH", binding.linear, binding.srgb);
+        for (const auto &[variable, value] : binding.ready)
+            runtime->set_uniform_value_bool(variable, &value, 1);
+    }
     binding = Binding{};
 }
 
@@ -63,6 +71,10 @@ void restore(api::effect_runtime *runtime, Binding &binding) {
 void capture_motion(const nr::FrameInput &frame) {
     auto &data=state();std::lock_guard lock(data.mutex);
     data.motion_ready=false;
+    for (const auto &[rt, b] : data.bindings) {
+        (void)rt;
+        if (b.motion_bound) return; // Defer reset/realloc while ReShade holds the SRV.
+    }
     if(!settings_snapshot().reshade.native_guides || !data.guide_consumer){data.motion.Reset();return;}
     if(data.native_device) data.motion_ready=data.motion.Capture(data.native_device.Get(),frame);
     if(data.motion_ready) {
@@ -174,8 +186,22 @@ void begin_effects(api::effect_runtime *runtime, api::command_list *, api::resou
     for(auto uniform:effects.guide_uniforms) runtime->set_uniform_value_bool(uniform,&motion_ready,1);
     const float jitter[2]{motion_ready?data.motion_jitter[0]:0,motion_ready?data.motion_jitter[1]:0};
     for(auto uniform:effects.guide_jitter_uniforms) runtime->set_uniform_value_float(uniform,jitter,2);
-    runtime->update_texture_bindings("XIVRENDER_MOTION",motion_ready?api::resource_view{reinterpret_cast<uint64_t>(data.motion.View())}:api::resource_view{},{});
-    if(!guides_enabled || !data.guide_consumer) {data.motion_ready=false;data.motion.Reset();}
+    auto &motion_slot = data.bindings[runtime];
+    if (motion_ready) {
+        motion_slot.keep_motion = data.motion.View();
+        motion_slot.motion_bound = true;
+        runtime->update_texture_bindings("XIVRENDER_MOTION", api::resource_view{reinterpret_cast<uint64_t>(data.motion.View())}, {});
+    } else if (motion_slot.motion_bound) {
+        runtime->update_texture_bindings("XIVRENDER_MOTION", {}, {});
+        motion_slot.motion_bound = false;
+        motion_slot.keep_motion.Reset();
+    }
+    if(!guides_enabled || !data.guide_consumer) {
+        data.motion_ready=false;
+        bool any_motion_bound = false;
+        for (const auto &[rt, b] : data.bindings) { (void)rt; if (b.motion_bound) any_motion_bound = true; }
+        if (!any_motion_bound) data.motion.Reset();
+    }
     // Modern depth consumers may use output-pixel coordinates as well
     // as normalized sampling. Give them an output-sized depth image, even
     // with fixed-ratio DLSS; compact storage is not their full contract.

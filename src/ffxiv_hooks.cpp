@@ -245,7 +245,7 @@ void process_request(State &s, std::uintptr_t renderer) {
         return;
     const auto request = s.requests.load(std::memory_order_acquire);
     const auto refresh = s.forced_refresh.load(std::memory_order_acquire);
-    const bool requested_hdr = hdr::active() || lightwarden::hdr_deferred() || hdr::external_passthrough();
+    const bool requested_hdr = !lightwarden::dlss_active_in_lightwarden() && hdr::active();
     const bool hdr_changed = requested_hdr != s.previous_hdr;
     if (request == s.handled && refresh == s.handled_refresh && !hdr_changed)
         return;
@@ -344,7 +344,8 @@ void process_request(State &s, std::uintptr_t renderer) {
 }
 bool observe_tick(std::uintptr_t framework) {
     auto &s = state();
-    Call call(s);
+    // observe_tick is a PointerLease vtable hook, not a MinHook target; do not
+    // increment s.inside or remove_hooks() stalls for 1000 ms when invoked on tick.
     s.tick_calls.fetch_add(1, std::memory_order_relaxed);
     if (s.active.load(std::memory_order_acquire)) {
         fg::simulation_begin();
@@ -457,7 +458,8 @@ std::uintptr_t generate(std::uintptr_t opaque, float *x, float *y, unsigned fram
     const auto dlss = settings_snapshot().dlss;
     if (!s.active.load(std::memory_order_acquire) ||
         reinterpret_cast<std::uintptr_t>(_ReturnAddress()) != s.base + s.addresses.halton_camera_return ||
-        !x || !y || !fixed_dlss_resolution(dlss) || dlss.native_jitter)
+        !x || !y || !native_dlss::active() || lightwarden::dlss_active_in_lightwarden() ||
+        !fixed_dlss_resolution(dlss) || dlss.native_jitter)
         return s.generator(opaque, x, y, frame, phases);
     std::uintptr_t config = 0, renderer = 0, device = 0;
     std::array<unsigned char, 0x7c> bytes{};
@@ -648,7 +650,10 @@ void *process_jitter_packet(State &s, std::uintptr_t camera, void *result, std::
     }
     // Native camera observation also serves FG/latency with vanilla DLSS DRS.
     // Only the optional DLSS controls own raster-jitter alignment below.
-    if (!fixed_dlss_resolution(settings_snapshot().dlss))
+    std::uintptr_t j_config = 0;
+    std::array<unsigned char, 0x7c> j_bytes{};
+    if (!native_dlss::active() || lightwarden::dlss_active_in_lightwarden() ||
+        !fixed_dlss_resolution(settings_snapshot().dlss) || !settings(s, j_config, j_bytes))
         return result;
     std::array<float, 4> values{};
     std::array<unsigned, 2> size{};
@@ -735,7 +740,16 @@ bool verify_live(const ImageView &file, std::uintptr_t base, std::uint32_t rva, 
     if (std::equal(expected.begin(), expected.end(), actual.begin()))
         return true;
     if (allow_detour && length >= 18) {
-        const auto skip = detour_prologue_length(actual.data(), length);
+        auto skip = detour_prologue_length(actual.data(), length);
+        if (skip > 0 && skip < length) {
+            // Hooking frameworks (Dalamud/Reloaded.Hooks/Detours) overwrite whole
+            // instructions and pad remaining bytes with NOP (0x90) or INT3 (0xCC).
+            std::size_t pad = 0;
+            while (skip + pad < length && pad < 15 &&
+                   (actual[skip + pad] == 0x90 || actual[skip + pad] == 0xCC))
+                ++pad;
+            skip += pad;
+        }
         if (skip > 0 && skip < length &&
             std::equal(expected.begin() + std::ptrdiff_t(skip), expected.end(),
                        actual.begin() + std::ptrdiff_t(skip))) {
@@ -869,6 +883,12 @@ void remove_hooks() {
     auto &s = state();
     std::lock_guard lock(s.mutex);
     s.active.store(false, std::memory_order_release);
+    if (s.selector_owned && s.original_settings) {
+        unsigned char cur = 0;
+        if (read(s.original_settings + 0x55, cur) && cur == s.owned_selector)
+            write_value(s.original_settings + 0x55, s.original_selector);
+        s.selector_owned = false;
+    }
     release_tick_slot(s);
     finish_frame();
     for (auto *target : s.targets)

@@ -52,8 +52,8 @@ foreach($entry in $manifest.files){
 if(Test-Path -LiteralPath (Join-Path $gameRoot 'dxgi.dll')){
     $hostInfo=(Get-Item -LiteralPath (Join-Path $gameRoot 'dxgi.dll')).VersionInfo
     if($hostInfo.ProductName -notmatch 'ReShade'){throw 'An existing dxgi.dll is not identified as ReShade. Resolve the proxy conflict before installing; nothing was replaced.'}
-    if($hostInfo.FileVersion -notmatch '^6\.8\.0(?:\.|$)'){
-        throw "Existing ReShade $($hostInfo.FileVersion) was preserved. This package targets ReShade 6.8.0 with full addon support; see INSTALL.md before changing your loader."
+    if($hostInfo.FileVersion -notmatch '^6\.(?:8|9)\.\d+(?:\.|$)'){
+        throw "Existing ReShade $($hostInfo.FileVersion) was preserved. This package targets ReShade 6.8.0-6.9.1 with full addon support; see INSTALL.md before changing your loader."
     }
 }
 if($VerifyOnly){Write-Output "Verified package. Would install/update $($planned.Count) files and preserve $($preserved.Count) existing components/settings.";return}

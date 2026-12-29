@@ -351,7 +351,7 @@ inline thread_local PresentContext g_presentContext;
 inline DWORD WINAPI OutputReadyWait(HANDLE handle,DWORD timeout){
     const auto caller=reinterpret_cast<uint8_t*>(_ReturnAddress());
     LARGE_INTEGER entering;QueryPerformanceCounter(&entering);
-    const auto result=g_waitNative(handle,timeout);
+    const auto result=::WaitForSingleObject(handle,timeout);
     if(caller==g_base+OutputWaitReturnRva){
         LARGE_INTEGER ready;QueryPerformanceCounter(&ready);
         const auto waited=g_presentContext.helper_started&&g_freq.QuadPart>0?
@@ -995,6 +995,10 @@ inline void TryPace(void* ctx, void* arg5, void* arg6, uint64_t arg7, bool isLas
     if (isLast && ProviderPacesLastFrame(ctx, burst, count))
         return;
 
+    // When OutputReadyWait owns pacing via g_outputIntervalNs, do not stack a
+    // second wall-clock wait on top of it.
+    if (g_outputIntervalNs.load(std::memory_order_acquire) > 0)
+        return;
     PaceFrame(index, count);
 }
 

@@ -194,7 +194,10 @@ void on_swapchain(reshade::api::swapchain *chain, bool) {
         pid != GetCurrentProcessId() || (a.main_window && a.main_window != window))
         return;
     a.main_window = window;
-    a.main_chain = chain;
+    {
+        std::lock_guard lock(a.mutex);
+        a.main_chain = chain;
+    }
     auto *d3d11_device = reinterpret_cast<ID3D11Device *>(chain->get_device()->get_native());
     gpu_telemetry::attach(d3d11_device);
     if (settings_snapshot().vram_emergency_mip_cap)
@@ -236,7 +239,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.5.5; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.5.6; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -320,8 +323,13 @@ void log_summary(const char *reason) {
 }
 void destroy_swapchain(reshade::api::swapchain *chain, bool resize) {
     auto &a = app();
-    if (chain != a.main_chain)
-        return;
+    {
+        std::lock_guard lock(a.mutex);
+        if (chain != a.main_chain)
+            return;
+        if (!resize)
+            a.main_chain = nullptr;
+    }
     fg::diagnostics::Scope phase(resize ? "reshade.resize" : "shutdown.reshade_swapchain");
     ffxiv::finish_frame();
     preview::tick();
@@ -329,7 +337,6 @@ void destroy_swapchain(reshade::api::swapchain *chain, bool resize) {
     if (!resize) {
         // Release our retained immediate context before ReShade releases its
         // last device/manager reference. Otherwise unload can be held in a cycle.
-        a.main_chain = nullptr;
         {
             fg::diagnostics::Scope nr_phase("shutdown.native_nr");
             native_nr::shutdown();
@@ -338,15 +345,17 @@ void destroy_swapchain(reshade::api::swapchain *chain, bool resize) {
         depth::reset();
     }
 }
-std::atomic<std::uint64_t> g_pre_present_frame{1};
 void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, const reshade::api::rect *,
                 const reshade::api::rect *, uint32_t, const reshade::api::rect *) {
     auto &a = app();
     if (a.stopping)
         return;
     on_swapchain(chain, false);
-    if (a.main_chain != chain)
-        return;
+    {
+        std::lock_guard lock(a.mutex);
+        if (a.main_chain != chain)
+            return;
+    }
     fg::diagnostics::Scope phase("reshade.present_callback");
     if (hdr::video::in_frame() && chain->get_device()->get_api() == reshade::api::device_api::d3d11)
         hdr::before_overlay(reinterpret_cast<ID3D11Texture2D *>(chain->get_current_back_buffer().handle));
@@ -391,7 +400,6 @@ void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, c
     });
     pacing::record_present();
     lightwarden::poll_live();
-    g_pre_present_frame.fetch_add(1, std::memory_order_release);
     const auto now = GetTickCount64();
     if (now - a.heartbeat >= 15000) {
         a.heartbeat = now;
@@ -463,8 +471,10 @@ void end_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
     // Guard with !hdr::ui_drawn_this_frame(desc.Width, desc.Height) so offscreen portrait draws
     // never block capture, while post-UI Present-time effects never pollute FG's HUDless texture.
     if (lightwarden::present() && fg::output_requested()) {
+        // Never fall back to a Present counter when 00_XIVRenderPhase is loaded
+        // (it intentionally zeroes rest::frame() at Present to reject post-UI captures).
         const auto rest_f = rest::frame();
-        const auto frame = rest_f ? rest_f : g_pre_present_frame.load(std::memory_order_acquire);
+        const auto frame = rest_f ? rest_f : (!rest::phase_module() ? fg::active_rest_frame() : 0u);
         if (frame && r->get_device()->get_api() == reshade::api::device_api::d3d11) {
             auto *context = reinterpret_cast<ID3D11DeviceContext *>(c->get_native());
             if (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
@@ -533,9 +543,16 @@ void request_settings(const Settings &desired) {
     if (previous.logging != normalized.logging) configure_logging(normalized.logging);
     if (previous.vram_emergency_mip_cap != normalized.vram_emergency_mip_cap) {
         vram_guard::set_enabled(normalized.vram_emergency_mip_cap);
-        if (normalized.vram_emergency_mip_cap && app().main_chain) {
-            auto *d3d11_device = reinterpret_cast<ID3D11Device *>(app().main_chain->get_device()->get_native());
-            vram_guard::attach(d3d11_device);
+        if (normalized.vram_emergency_mip_cap) {
+            reshade::api::swapchain *chain = nullptr;
+            {
+                std::lock_guard lock(app().mutex);
+                chain = app().main_chain;
+            }
+            if (chain) {
+                auto *d3d11_device = reinterpret_cast<ID3D11Device *>(chain->get_device()->get_native());
+                vram_guard::attach(d3d11_device);
+            }
         }
     }
     // Re-emit the current blocker even if logging was off during discovery.
@@ -640,7 +657,26 @@ bool valid_preset_name(const std::string &name) {
             c == '>' || c == '|')
             return false;
     }
+    // Reject Windows reserved device names (case-insensitive, with or without extension).
+    std::string stem = name.substr(0, name.find('.'));
+    for (char &c : stem)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL")
+        return false;
+    if (stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) &&
+        stem[3] >= '1' && stem[3] <= '9')
+        return false;
     return true;
+}
+std::filesystem::path preset_path_utf8(const std::string &name) {
+    const std::string file = name + ".ini";
+    const int n = MultiByteToWideChar(CP_UTF8, 0, file.data(), static_cast<int>(file.size()), nullptr, 0);
+    std::wstring wfile;
+    if (n > 0) {
+        wfile.resize(n);
+        MultiByteToWideChar(CP_UTF8, 0, file.data(), static_cast<int>(file.size()), wfile.data(), n);
+    }
+    return app().root / L"XIVRender/profiles" / wfile;
 }
 bool apply_builtin_nr_preset(const std::string &name, NeuralRenderingSettings &nr) {
     const auto keep_runtime = nr.runtime_id;
@@ -744,7 +780,7 @@ bool save_nr_preset(const std::string &name, const NeuralRenderingSettings &nr, 
         error = "Invalid preset name (avoid / \\ : * ? \" < > |)";
         return false;
     }
-    return save_nr_profile(app().root / L"XIVRender/profiles" / (name + ".ini"), nr, error);
+    return save_nr_profile(preset_path_utf8(name), nr, error);
 }
 bool load_nr_preset(const std::string &name, NeuralRenderingSettings &nr, std::string &error) {
     if (apply_builtin_nr_preset(name, nr)) {
@@ -756,7 +792,7 @@ bool load_nr_preset(const std::string &name, NeuralRenderingSettings &nr, std::s
         return false;
     }
     const auto keep_view = nr.view_mode;
-    const bool ok = load_nr_profile(app().root / L"XIVRender/profiles" / (name + ".ini"), nr, error);
+    const bool ok = load_nr_profile(preset_path_utf8(name), nr, error);
     if (ok)
         nr.view_mode = keep_view;
     return ok;
@@ -771,7 +807,7 @@ bool delete_nr_preset(const std::string &name, std::string &error) {
         return false;
     }
     std::error_code ec;
-    const auto path = app().root / L"XIVRender/profiles" / (name + ".ini");
+    const auto path = preset_path_utf8(name);
     if (!std::filesystem::remove(path, ec) || ec) {
         error = ec ? ec.message() : "Preset file was not found";
         return false;
@@ -895,6 +931,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
         reshade::unregister_addon(module);
         return false;
     }
+    app().stopping = false;
     app().root = module_path(module).parent_path();
     preview::effects::initialize(reshade_module,app().root);
     app().config = app().root / L"XIVRender.ini";
@@ -904,7 +941,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
     configure_logging(app().settings.logging);
     vram_guard::set_enabled(app().settings.vram_emergency_mip_cap);
     native_nr::set_root(app().root);
-    log_message("0.5.5: ReShade 6.9.1 & Lightwarden compat, FG/latency/cross-vendor overhaul, NR joint-bilateral & stability, FFXIV/driver read-only audit");
+    log_message("0.5.6: Deep 5-subsystem audit fixes across DLSS, HDR, Preview, Telemetry, VRAM guard, Lightwarden, REST guard, FG/Enabler/Pacing, NR/D3D12 interop, and read-only system audit");
     check_folder_permissions();
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");
@@ -914,7 +951,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
         log_message("Warning: ReshadeEffectShaderToggler loaded before 00_XIVRenderPhase.addon64; check addon load order");
     for (const auto &warning : loaded.warnings)
         log_message(warning);
-    if (MH_Initialize() != MH_OK) {
+    const auto mh_init = MH_Initialize();
+    if (mh_init != MH_OK && mh_init != MH_ERROR_ALREADY_INITIALIZED) {
         log_message("Hook initialization failed; no rendering changes applied");
         reshade::unregister_addon(module);
         return false;
@@ -930,7 +968,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
             log_message("Lightwarden DLSS controls active; automatically yielding XIVRender DLSS controls for this session");
         }
     }
-    if (app().native_allowed) {
+    if (app().native_allowed && app().settings.dlss.enabled && !lightwarden::dlss_active_in_lightwarden()) {
         wchar_t data[32768]{};
         const auto length = GetEnvironmentVariableW(L"ProgramData", data, DWORD(std::size(data)));
         std::string error;
@@ -1010,12 +1048,13 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE) {
     reshade::unregister_event<reshade::addon_event::init_effect_runtime>(&init_effects);
     reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(&destroy_effects);
     reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(&reload_effects);
+    ngx::before_native_shutdown(nullptr);
     ffxiv::remove_hooks();
+    hdr::remove_output();
+    hdr::shutdown();
     preview::shutdown();
     native_dlss::shutdown();
     local_dlss::stop();
-    hdr::shutdown();
-    hdr::remove_output();
     vram_guard::shutdown();
     gpu_telemetry::shutdown();
     // Do not tear down another addon's hook library or free busy trampolines.

@@ -473,11 +473,20 @@ LoadResult load_settings(const std::filesystem::path &path, bool require_complet
                 break;
             }
     }
-    // The menu appearance and video keys are optional, so profiles saved before they existed still load;
-    // with a base, missing ones keep the current values.
+    // Newer optional keys may be absent in older profiles; keep defaults / base values.
     const auto optional_key = [](const auto &f) {
-        return (f.section == "general" && (f.key == "ui_accent" || f.key == "ui_font" || f.key == "ui_layout")) ||
-               (f.section == "hdr" && f.key.starts_with("video_"));
+        return (f.section == "general" && (f.key == "ui_accent" || f.key == "ui_font" || f.key == "ui_layout" ||
+                                           f.key == "vram_emergency_mip_cap")) ||
+               (f.section == "hdr" && (f.key.starts_with("video_") || f.key == "bloom_radius" ||
+                                       f.key == "vignette_strength")) ||
+               (f.section == "frame_generation" &&
+                (f.key == "fsr_mfg" || f.key == "force_borderless" || f.key == "override_game_vsync" ||
+                 f.key.ends_with("_hud_interpolation"))) ||
+               (f.section == "neural_rendering" &&
+                (f.key.starts_with("fine_tune_") || f.key == "rcas_sharpening" ||
+                 f.key == "match_game_tones" || f.key == "vram_buffering" || f.key == "view_mode" ||
+                 f.key == "edit_cadence" || f.key == "post_sr_temporal_filter" ||
+                 f.key == "keep_faces" || f.key == "hdr_input"));
     };
     bool missing = false;
     for (size_t i = 0; i < seen.size(); ++i)
@@ -582,17 +591,29 @@ bool load_nr_profile(const std::filesystem::path &path, NeuralRenderingSettings 
         std::ifstream input(path, std::ios::binary);
         bool profile_header = false, supported = false;
         std::string line;
+        bool first_line = true;
         while (std::getline(input, line)) {
-            const auto clean = trim(line);
-            if (!clean.empty() && clean.front() == '[' && clean.back() == ']')
+            if (first_line) {
+                first_line = false;
+                if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+                    static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF)
+                    line.erase(0, 3);
+            }
+            auto clean = trim(line);
+            if (clean.empty() || clean.front() == ';' || clean.front() == '#')
+                continue;
+            if (clean.front() == '[' && clean.back() == ']') {
                 profile_header = lower(clean) == "[nr_profile]";
-            else if (profile_header && clean.starts_with("schema=")) {
-                unsigned schema = 0;
-                if (!parse(std::string_view(clean).substr(7), schema) || schema != 1) {
-                    error = "Unsupported NR profile file";
-                    return false;
+            } else if (profile_header) {
+                const auto eq = clean.find('=');
+                if (eq != std::string_view::npos && lower(trim(clean.substr(0, eq))) == "schema") {
+                    unsigned schema = 0;
+                    if (!parse(trim(clean.substr(eq + 1)), schema) || schema != 1) {
+                        error = "Unsupported NR profile file";
+                        return false;
+                    }
+                    supported = true;
                 }
-                supported = true;
             }
         }
         if (input.bad() || !supported) {

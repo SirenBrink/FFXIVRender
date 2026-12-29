@@ -39,9 +39,16 @@ NVSDK_NGX_Result finish(ID3D11Device *requested, unsigned *remaining) {
     if(auto callback=before_shutdown.exchange(nullptr)){
         s.preparing=true;lock.unlock();
         try{callback();}catch(...){lock.lock();s.preparing=false;before_shutdown=callback;return NVSDK_NGX_Result_FAIL_PlatformError;}
-        lock.lock();s.preparing=false;
-        if(s.completed){if(remaining)*remaining=s.remaining;return NVSDK_NGX_Result_Success;}
+        lock.lock();
+        if(s.completed){s.preparing=false;if(remaining)*remaining=s.remaining;return NVSDK_NGX_Result_Success;}
     }
+    // Keep preparing=true across s.specific() so recursive driver delegation
+    // (Shutdown1 -> Shutdown) cannot infinitely re-enter finish().
+    struct PreparingGuard {
+        bool &flag;
+        ~PreparingGuard() { flag = false; }
+    } guard{s.preparing};
+    s.preparing = true;
     unsigned count = 0;
     const auto result = s.specific(s.device.Get(), &count);
     fg::diagnostics::event("ngx.native_device_shutdown", 0, unsigned(result), count);

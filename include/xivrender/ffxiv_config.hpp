@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 #include <shlobj.h>
+#include "utf8_path.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -13,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace xivrender::ffxiv_config {
 
@@ -74,24 +76,61 @@ inline bool parse_int_token(std::string_view sv, int &out) {
 }
 
 inline std::filesystem::path find_ffxiv_cfg_path() {
-    // Load SHGetKnownFolderPath dynamically so header-only consumers avoid extra link deps.
-    if (HMODULE shell32 = GetModuleHandleW(L"shell32.dll")) {
+    static std::mutex s_path_mutex;
+    static std::filesystem::path s_cached_path;
+    static bool s_resolved = false;
+    std::lock_guard lock(s_path_mutex);
+    if (s_resolved && !s_cached_path.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(s_cached_path, ec))
+            return s_cached_path;
+    }
+    const auto free_task_mem = [](PWSTR raw) {
+        if (!raw) return;
+        HMODULE combase = GetModuleHandleW(L"combase.dll");
+        if (!combase) combase = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        HMODULE ole = combase ? combase : GetModuleHandleW(L"ole32.dll");
+        if (!ole) ole = LoadLibraryExW(L"ole32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (ole) {
+            using FreeFn = void(WINAPI *)(LPVOID);
+            if (auto free_fn = reinterpret_cast<FreeFn>(GetProcAddress(ole, "CoTaskMemFree")))
+                free_fn(raw);
+        }
+    };
+    const std::filesystem::path rel = std::filesystem::path(L"My Games") /
+                                      L"FINAL FANTASY XIV - A Realm Reborn" / L"FFXIV.cfg";
+    std::vector<std::filesystem::path> candidates;
+    HMODULE shell32 = GetModuleHandleW(L"shell32.dll");
+    if (!shell32) shell32 = LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (shell32) {
         using KnownFolderFn = HRESULT(WINAPI *)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR *);
         if (auto fn = reinterpret_cast<KnownFolderFn>(GetProcAddress(shell32, "SHGetKnownFolderPath"))) {
             PWSTR raw = nullptr;
             if (SUCCEEDED(fn(FOLDERID_Documents, 0, nullptr, &raw)) && raw) {
-                std::filesystem::path p = std::filesystem::path(raw) / L"My Games" /
-                                          L"FINAL FANTASY XIV - A Realm Reborn" / L"FFXIV.cfg";
-                if (HMODULE ole32 = GetModuleHandleW(L"ole32.dll")) {
-                    using FreeFn = void(WINAPI *)(LPVOID);
-                    if (auto free_fn = reinterpret_cast<FreeFn>(GetProcAddress(ole32, "CoTaskMemFree")))
-                        free_fn(raw);
-                }
-                return p;
+                candidates.push_back(std::filesystem::path(raw) / rel);
+                free_task_mem(raw);
             }
         }
     }
-    return {};
+    // Fallbacks for split OneDrive / local Documents setups.
+    wchar_t env[32768]{};
+    DWORD len = GetEnvironmentVariableW(L"USERPROFILE", env, DWORD(std::size(env)));
+    if (len && len < std::size(env)) {
+        const std::filesystem::path profile(std::wstring(env, len));
+        candidates.push_back(profile / L"Documents" / rel);
+        candidates.push_back(profile / L"OneDrive" / L"Documents" / rel);
+    }
+    std::error_code ec;
+    for (const auto &c : candidates) {
+        if (std::filesystem::is_regular_file(c, ec) && !ec) {
+            s_cached_path = c;
+            s_resolved = true;
+            return s_cached_path;
+        }
+        ec.clear();
+    }
+    s_resolved = true;
+    return candidates.empty() ? std::filesystem::path{} : candidates.front();
 }
 
 } // namespace detail
@@ -186,7 +225,7 @@ inline Snapshot read(bool force_refresh = false) {
     std::ostringstream buf;
     buf << in.rdbuf();
     Snapshot next = parse_string(buf.str());
-    next.path = path.string();
+    next.path = xivrender::utf8_path(path);
     s_cached = std::move(next);
     s_last_write = fad.ftLastWriteTime;
     s_have_write = true;

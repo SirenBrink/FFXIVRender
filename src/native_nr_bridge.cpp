@@ -213,7 +213,12 @@ extern "C" std::uint32_t __cdecl XIVNR_Evaluate(xivrender::nr::Session *session,
     parameters->Get("XIVRender.BottleneckCompute", &force_compute);
     reuse::begin(feature, reset != 0, force_compute != 0, interval, remaining,
                  static_cast<ID3D12Fence *>(fence), value);
+    struct ReuseScope {
+        bool ended = false;
+        ~ReuseScope() { if (!ended) reuse::end(false); }
+    } reuse_scope;
     volatile auto result = session->evaluate(commands, feature, parameters, nullptr);
+    reuse_scope.ended = true;
     const auto counts = reuse::end(result == success);
     parameters->Set("XIVRender.BottleneckComputed", counts.computed);
     parameters->Set("XIVRender.BottleneckReused", counts.reused);

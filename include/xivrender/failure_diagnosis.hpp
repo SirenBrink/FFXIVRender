@@ -128,10 +128,22 @@ inline FailureDiagnosis diagnose_failure(std::string_view raw_message, std::uint
         return result;
     }
 
+    // 4b. Explicit transient device-removed / TDR / reset errors must retry
+    // before Rule 5 checks driver keywords.
+    if (error_code == 0x887a0005u || error_code == 0x887a0006u || error_code == 0x887a0007u ||
+        detail::contains_any(lower, {"device removed", "device_removed", "device reset", "device_reset",
+                                     "device hung", "device_hung", "driver reset"})) {
+        result.category = FailureCategory::TransientRuntime;
+        result.retryable = true;
+        result.remediation = "GPU device reset or TDR occurred. XIVRender will retry automatically; if it persists, lower GPU load or overclock.";
+        return result;
+    }
+
     // 5. Unsupported / outdated driver or OS component.
-    if (error_code == 0xbad00005u || error_code == 0xbad00009u ||
-        detail::contains_any(lower, {"outofdate", "out of date", "driver", "d3d11.5", "d3d11.4",
-                                     "d3d12 device", "private factory", "agility", "ngx core",
+    // 0xBAD0000C = NVSDK_NGX_Result_FAIL_OutOfDate.
+    if (error_code == 0xbad0000cu ||
+        detail::contains_any(lower, {"outofdate", "out of date", "d3d11.5", "d3d11.4",
+                                     "private factory", "agility", "ngx core",
                                      "slinit", "interposer"})) {
         result.category = FailureCategory::UnsupportedDriver;
         result.retryable = false;

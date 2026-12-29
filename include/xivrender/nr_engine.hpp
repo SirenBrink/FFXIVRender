@@ -76,6 +76,8 @@ class Engine {
     bool RecordEvaluate(ID3D12GraphicsCommandList *, const Evaluation &, std::string &error);
     bool HasPendingSubmission() const;
     bool MarkSubmitted(ID3D12Fence *, std::uint64_t value, std::string &error);
+    // Drop pending recording bookkeeping when bridge.Submit() fails before execution.
+    void DiscardUnsubmitted();
     bool TryClose(std::string &error);
     EngineStatus Status() const;
 

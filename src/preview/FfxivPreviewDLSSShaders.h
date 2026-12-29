@@ -4,7 +4,7 @@ namespace FfxivPreviewDLSSShaders {
 inline constexpr char code[]=R"(
 Texture2D<float4> Source:register(t0);Texture2D<float4> Motion:register(t1);Texture2D<float> Depth:register(t2);Texture2D<float4> Original:register(t3);
 SamplerState Linear:register(s0);
-cbuffer Settings:register(b0){float2 Jitter;float2 InvSize;};
+cbuffer Settings:register(b0){float2 Jitter;float2 InvSize;float Inverted;float Reset;};
 cbuffer NativeCamera:register(b1){float4 Camera[59];};
 struct V{float4 pos:SV_Position;float2 uv:TEXCOORD;};
 V VS(uint id:SV_VertexID){V o;float2 uv=float2((id<<1)&2,id&2);o.uv=uv;o.pos=float4(uv*float2(2,-2)+float2(-1,1),0,1);return o;}
@@ -42,6 +42,7 @@ float4 Taau(V v):SV_Target{
   float wt=exp(-2.2*dist2);curSum+=c*wt;curW+=wt;
  }
  float3 cur=curW>1e-5?curSum/curW:max(Source.SampleLevel(Linear,v.uv+Jitter*invIn,0).rgb,0);
+ if(Reset>0.5)return float4(cur,1);
  m1/=9;m2/=9;float3 sigma=sqrt(max(m2-m1*m1,0));
  float3 bmin=m1-1.25*sigma,bmax=m1+1.25*sigma;
  float2 prevUv=v.uv+bestMv;

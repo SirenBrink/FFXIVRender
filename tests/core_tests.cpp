@@ -1,4 +1,5 @@
 #include "xivrender/settings.hpp"
+#include "xivrender/failure_diagnosis.hpp"
 #include "xivrender/ffxiv_config.hpp"
 #include "xivrender/frame_pacing.hpp"
 #include "xivrender/lightwarden_compat.hpp"
@@ -468,6 +469,17 @@ int main() {
                   "FFXIV.cfg parser mismatch");
             const auto empty = xivrender::ffxiv_config::parse_string("# empty\n<Section>\n");
             check(!empty.loaded, "Empty FFXIV.cfg should not report loaded");
+        }
+        {
+            const auto out_of_date = xivrender::diagnose_failure("NGX init failed", 0xbad0000cu);
+            check(out_of_date.category == xivrender::FailureCategory::UnsupportedDriver && !out_of_date.retryable,
+                  "0xBAD0000C should classify as non-retryable UnsupportedDriver");
+            const auto invalid_param = xivrender::diagnose_failure("NGX error", 0xbad00005u);
+            check(invalid_param.category != xivrender::FailureCategory::UnsupportedDriver,
+                  "0xBAD00005 (InvalidParameter) must not classify as UnsupportedDriver");
+            const auto dev_removed = xivrender::diagnose_failure("D3D12 device removed during reset", 0x887a0005u);
+            check(dev_removed.category == xivrender::FailureCategory::TransientRuntime && dev_removed.retryable,
+                  "Device removed / reset should classify as retryable TransientRuntime");
         }
         check(std::filesystem::weakly_canonical(folder).parent_path() ==
                   std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()),

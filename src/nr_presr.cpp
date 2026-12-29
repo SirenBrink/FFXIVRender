@@ -72,7 +72,7 @@ bool PreSr::Generate(ID3D11Device *d, Pipeline &pipeline, const FrameInput &inpu
         previous_frame = input.frame_id;
         previous_jitter_x = f.jitter_x;
         previous_jitter_y = f.jitter_y;
-        pipeline.NoteCachedFrame(cfg.edit_cadence);
+        pipeline.NoteCachedFrame(cfg.edit_cadence, input.frame_id);
         return true;
     }
     D3D11_TEXTURE2D_DESC old{}; if (clean) clean->GetDesc(&old);

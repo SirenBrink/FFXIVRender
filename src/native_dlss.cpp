@@ -224,7 +224,7 @@ NVSDK_NGX_Result NVSDK_CONV create(ID3D11DeviceContext *context, NVSDK_NGX_Featu
         p->Set(NVSDK_NGX_Parameter_PerfQualityValue, 2);
     const unsigned original_flags = value(p, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags);
     const bool hdr_feature =
-        f.main && f.flags_known && (hdr::active() || lightwarden::hdr_deferred() || hdr::external_passthrough());
+        f.main && f.flags_known && !lw_dlss && (hdr::active() || lightwarden::hdr_deferred());
     if (hdr_feature) {
         f.flags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
         p->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, f.flags);
@@ -377,15 +377,7 @@ NVSDK_NGX_Result NVSDK_CONV evaluate(ID3D11DeviceContext *context, const NVSDK_N
         };
         auto color=hdr_feature?hdr_input.color:texture(NVSDK_NGX_Parameter_Color);
         auto depth=texture(NVSDK_NGX_Parameter_Depth), motion=texture(NVSDK_NGX_Parameter_MotionVectors);
-        const auto is_float_tex = [](ID3D11Texture2D *tex) {
-            if (!tex) return false;
-            D3D11_TEXTURE2D_DESC d{};
-            tex->GetDesc(&d);
-            return d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-                   d.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
-                   d.Format == DXGI_FORMAT_R32G32B32A32_FLOAT;
-        };
-        const bool linear_hdr_input = hdr_feature || is_float_tex(color.Get());
+        const bool linear_hdr_input = hdr_feature;
         nr::FrameInput pre;
         pre.model_reference_width=nr_reference_width;
         pre.model_reference_height=nr_reference_height;
@@ -486,15 +478,7 @@ NVSDK_NGX_Result NVSDK_CONV evaluate(ID3D11DeviceContext *context, const NVSDK_N
         p->Get(NVSDK_NGX_Parameter_MV_Scale_X, &images.motion_scale_x);
         p->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &images.motion_scale_y);
         images.depth_inverted = (f.flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
-        const auto is_float_out = [](ID3D11Texture2D *tex) {
-            if (!tex) return false;
-            D3D11_TEXTURE2D_DESC d{};
-            tex->GetDesc(&d);
-            return d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-                   d.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
-                   d.Format == DXGI_FORMAT_R32G32B32A32_FLOAT;
-        };
-        const bool linear_hdr_output = hdr_feature || is_float_out(color.Get());
+        const bool linear_hdr_output = hdr_feature;
         frame.hdr = linear_hdr_output;
         images.linear_hdr = linear_hdr_output;
         frame.motion_jittered = (f.flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
@@ -761,8 +745,6 @@ void attach_device(ID3D11Device *device) {
     }
 }
 void poll() {
-    std::string shutdown_error;
-    ngx::guard_native_shutdown(nullptr, shutdown_error);
     if (installed || stopping)
         return;
     std::lock_guard lock(mutex);
@@ -770,6 +752,8 @@ void poll() {
     if (installed || stopping || GetTickCount64() - last_probe < probe_interval_ms)
         return;
     last_probe = GetTickCount64();
+    std::string shutdown_error;
+    ngx::guard_native_shutdown(nullptr, shutdown_error);
     HMODULE module = find_runtime();
     if (!module) {
         // Exponential backoff when DLSS is absent (AMD/Intel or FSR mode) to
@@ -914,8 +898,13 @@ bool active() {
     return installed;
 }
 void shutdown() {
-    stopping = true;
-    for (auto *p : targets)
+    std::vector<void *> snapshot;
+    {
+        std::lock_guard lock(mutex);
+        stopping = true;
+        snapshot = targets;
+    }
+    for (auto *p : snapshot)
         MH_DisableHook(p);
     const auto deadline = GetTickCount64() + 1000;
     while (inside.load(std::memory_order_acquire) && GetTickCount64() < deadline)
@@ -923,14 +912,14 @@ void shutdown() {
     if (inside.load(std::memory_order_acquire)) {
         installed = false;
         log_message("Native DLSS hooks disabled; busy trampolines retained until process exit");
-        return;
+    } else {
+        std::lock_guard lock(mutex);
+        for (auto *p : targets)
+            MH_RemoveHook(p);
+        targets.clear();
+        installed = false;
     }
-    std::lock_guard lock(mutex);
-    for (auto *p : targets)
-        MH_RemoveHook(p);
-    targets.clear();
-    installed = false;
-    // Live game-owned handles may still reference their HDR textures.
+    // Always release NR, mip-bias, and depth resources regardless of NGX drain status.
     {
         fg::diagnostics::Scope phase("shutdown.native_nr");
         native_nr::shutdown();

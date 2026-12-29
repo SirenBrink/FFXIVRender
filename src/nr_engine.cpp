@@ -462,6 +462,17 @@ bool Engine::HasPendingSubmission() const {
     return impl_->record != Impl::Record::None;
 }
 
+void Engine::DiscardUnsubmitted() {
+    auto &s = *impl_;
+    if (s.record == Impl::Record::None)
+        return;
+    s.pending_resources = {};
+    s.pending_descriptors.Reset();
+    if (s.record == Impl::Record::Create && s.status.phase == EnginePhase::CreationRecorded)
+        s.status.phase = EnginePhase::Open;
+    s.record = Impl::Record::None;
+}
+
 bool Engine::MarkSubmitted(ID3D12Fence *fence, std::uint64_t value, std::string &error) {
     auto &s = *impl_;
     error.clear();

@@ -404,22 +404,29 @@ bool Bridge::Submit(Frame &frame, std::string &error) {
     auto result = slot->commands->Close();
     if (FAILED(result))
         return p.fail("Close interop command list", result, error);
-    const auto input = ++p.producer.value;
-    result = p.context11->Signal(p.producer.fence11.Get(), input);
+    const auto next_input = p.producer.value + 1;
+    result = p.context11->Signal(p.producer.fence11.Get(), next_input);
     if (FAILED(result))
         return p.fail("Publish D3D11 input", result, error);
+    p.producer.value = next_input;
     // Do not leave the producer signal in the same unsubmitted D3D11 batch as
     // the later wait for D3D12. This also progresses while minimized/unfocused.
     p.context11->Flush();
-    result = p.queue12->Wait(p.producer.fence12.Get(), input);
+    result = p.queue12->Wait(p.producer.fence12.Get(), next_input);
     if (FAILED(result))
         return p.fail("Queue D3D12 input wait", result, error);
     ID3D12CommandList *lists[]{slot->commands.Get()};
     p.queue12->ExecuteCommandLists(1, lists);
-    frame.completion_value = ++p.complete.value;
-    result = p.queue12->Signal(p.complete.fence12.Get(), frame.completion_value);
-    if (FAILED(result))
+    const auto next_complete = p.complete.value + 1;
+    result = p.queue12->Signal(p.complete.fence12.Get(), next_complete);
+    if (FAILED(result)) {
+        // ExecuteCommandLists already ran, so do NOT leave p.complete.value
+        // waiting on an unsignaled fence value.
+        slot->phase = Phase::Submitted;
         return p.fail("Signal D3D12 completion after execution", result, error);
+    }
+    p.complete.value = next_complete;
+    frame.completion_value = next_complete;
     slot->phase = Phase::Submitted;
     return true;
 }
@@ -490,6 +497,21 @@ bool Bridge::Drain(unsigned timeout_ms, std::string &error) {
     if (!impl_)
         return true;
     auto &p = *impl_;
+    if (p.poisoned) {
+        // On a poisoned bridge, EndFrame()'s p.live() gate would always fail and
+        // permanently wedge Shutdown/retire. Wait only on already-enqueued fences
+        // (unless the device itself was removed).
+        if (p.producer.fence12->GetCompletedValue() == std::numeric_limits<std::uint64_t>::max() ||
+            p.complete.fence12->GetCompletedValue() == std::numeric_limits<std::uint64_t>::max() ||
+            p.retire.fence12->GetCompletedValue() == std::numeric_limits<std::uint64_t>::max()) {
+            error = "Interop device removed; generation retained";
+            return false;
+        }
+        const auto deadline = GetTickCount64() + timeout_ms;
+        return p.wait(p.producer, p.producer.value, deadline, error) &&
+               p.wait(p.complete, p.complete.value, deadline, error) &&
+               p.wait(p.retire, p.retire.value, deadline, error);
+    }
     for (auto &slot : p.slots) {
         if (slot.phase == Phase::Recording) {
             error = "Interop recording has not been submitted or abandoned; ownership retained";

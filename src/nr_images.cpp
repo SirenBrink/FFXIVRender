@@ -205,8 +205,8 @@ groupshared float4 g_cut[64];
    float3 r=Aux1.Load(int3(mp,0)).rgb;
    float3 e=Aux2.Load(int3(mp,0)).rgb;
    if(all(isfinite(r)) && all(isfinite(e))) {
-    float3 rLin=Padding2?max(r,0):hdr_linear(saturate(r));
-    float3 eLin=Padding2?max(e,0):hdr_linear(saturate(e));
+    float3 rLin=(LinearHdr && Padding2)?max(r,0):hdr_linear(saturate(r));
+    float3 eLin=(LinearHdr && Padding2)?max(e,0):hdr_linear(saturate(e));
     float rY=max(dot(rLin,float3(.212639,.715168,.072192)),0);
     float eY=max(dot(eLin,float3(.212639,.715168,.072192)),0);
     toneDiffSum=log2(rY+1e-4)-log2(eY+1e-4); matchCount=1;
@@ -223,12 +223,13 @@ groupshared float4 g_cut[64];
   float4 acc=g_cut[0];
   float mean=acc.y>0?acc.x/acc.y:0;
   float4 prev=SceneStateIn.Load(int3(0,0,0));
-  bool cut=(HistoryValid!=0 && abs(mean-prev.x)>1.5);
+  bool cut=(prev.w>.5 && abs(mean-prev.x)>1.5);
   float toneDiff=prev.z;
   float toneValid=prev.w;
   if(doMatch && acc.w>0) {
    float rawTone=acc.z/acc.w;
-   toneDiff=(prev.w>.5 && !cut)?lerp(prev.z,rawTone,.20):rawTone;
+   const bool resetTone=(Temporal!=0 && HistoryValid==0) || cut;
+   toneDiff=(prev.w>.5 && !resetTone)?lerp(prev.z,rawTone,.20):rawTone;
    toneValid=1.0;
   }
   SceneStateOut[uint2(0,0)]=float4(mean,cut?1.0:0.0,toneDiff,toneValid);
@@ -303,14 +304,15 @@ float3 residual(float2 uv,float3 native,float centerLogz,bool bilateral) {
    [unroll] for(int y=0;y<2;++y) [unroll] for(int x=0;x<2;++x) {
      int2 tap=a+int2(x,y);
      float2 tapUV=(float2(tap)+.5)/ModelSize;
-     float tapLogz=(Padding!=0)?guide_logz(unpack_uv(tapUV)+JitterUV):100;
+     // In PreSR mode, p is already in jittered UV space; do not add JitterUV twice.
+     float tapLogz=(Padding!=0)?guide_logz(unpack_uv(tapUV)):100;
      float w=(x?f.x:1-f.x)*(y?f.y:1-f.y);
      w*=tapLogz<90?exp(-abs(tapLogz-centerLogz)*16.0):1.0;
      sum+=residual_texel(tap,native)*w; wSum+=w;
    }
    return wSum>1e-5?sum/wSum:residual_texel(a,native);
  }
- float3 nLin=LinearHdr?max(native,0):hdr_linear(saturate(native));
+ float3 nLin=LinearHdr?(HdrInput?hdr_linear(hdr_pack(native)):saturate(native)):hdr_linear(saturate(native));
  float nativeLogY=log2(max(dot(nLin,float3(.2126,.7152,.0722)),0)+1e-3);
  float3 sum=0; float wSum=0;
  float2 pos=uv*ModelSize;
@@ -375,7 +377,8 @@ float3 resolve_residual(float2 uv, uint2 id) {
  // residual from History without running the NR model on this frame.
  if(Temporal==2) {
    float3 reprojected=0;
-   if(HistoryValid && isfinite(z) && all(isfinite(motion)) && all(prevUV>=0) && all(prevUV<=1)) {
+   bool cutSkip=(HistoryValid!=0 && SceneStateIn.Load(int3(0,0,0)).y>.5);
+   if(HistoryValid && !cutSkip && isfinite(z) && all(isfinite(motion)) && all(prevUV>=0) && all(prevUV<=1)) {
      float2 hp=prevUV*OutputSize-.5, fraction=frac(hp);
      int2 base=int2(floor(hp)); float3 sum=0; float weight=0;
      [unroll] for(int y=0;y<2;y++) [unroll] for(int x=0;x<2;x++) {
@@ -493,12 +496,22 @@ float3 resolve_residual(float2 uv, uint2 id) {
      float minScale=min(float(ModelSize.x)/float(OutputSize.x),float(ModelSize.y)/float(OutputSize.y));
      if(minScale<0.95 && centerLogz<90) {
        float2 invM=1.0/float2(ModelSize);
-       float3 lowDelta=0;
+       float3 lowSum=0; float lowW=0;
        [unroll] for(int t=0;t<4;++t) {
          float2 dir=(t==0?float2(1,1):t==1?float2(-1,1):t==2?float2(1,-1):float2(-1,-1));
-         lowDelta+=residual(saturate(modelUV+dir*1.5*invM),clean.rgb,centerLogz,false);
+         float2 tUV=saturate(modelUV+dir*1.5*invM);
+         float wt=1.0;
+         if(Padding!=0) {
+           float tLogz=guide_logz(unpack_uv(tUV)+JitterUV);
+           if(tLogz<90) {
+             float dz=max(0.0,abs(tLogz-centerLogz)-0.15)/0.25;
+             wt=exp(-0.5*dz*dz);
+           }
+         }
+         lowSum+=residual(tUV,clean.rgb,centerLogz,false)*wt;
+         lowW+=wt;
        }
-       lowDelta*=.25;
+       float3 lowDelta=lowW>1e-4?(lowSum/lowW):edit;
        float farMask=1-smoothstep(0.0004,0.0035,exp2(centerLogz));
        float hfKeep=lerp(1.0,clamp(minScale,0.35,1.0),farMask);
        edit=lowDelta+(edit-lowDelta)*hfKeep;
@@ -506,26 +519,30 @@ float3 resolve_residual(float2 uv, uint2 id) {
      delta=LinearHdr?clean.rgb*edit:edit;
    } else {
      float3 edited=sample_model(Aux2,modelUV), reference=sample_model(Aux1,modelUV);
-     delta=edited-reference;
-     if(LinearHdr) {
-       // The runtime receives a bounded proxy. Compute the edit in the bounded
-       // linear domain (never inverting the highlight asymptote, which amplifies
-       // tiny neural perturbations into severe highlight crushing/clipping) and
-       // scale out-of-gamut negative channels by luminance gain to preserve hue.
-       float3 before=Padding2?reference:hdr_linear(reference);
-       float3 after=Padding2?edited:hdr_linear(edited);
-       float yBefore=dot(before,float3(.2126,.7152,.0722));
-       float yAfter=dot(after,float3(.2126,.7152,.0722));
-       float yRatio=yBefore>1e-4?clamp(yAfter/yBefore,.125,8):1;
-       float3 ratio=(before>1e-4 && clean.rgb>=0)?clamp(after/max(before,1e-4),.125,8):yRatio;
-       ratio=(abs(ratio-1)<.002 || abs(edited-reference)<1e-6)?1:ratio;
-       float3 mulDelta=clean.rgb*(ratio-1);
-       // Preserve full additive micro-detail (darks, eyes, stitches, skin) in the
-       // [0,1] linear range; transition smoothly to proportional ratio above 1.0
-       // or for negative wide-gamut HDR channels so highlights never clip.
-       float3 addDelta=(abs(edited-reference)<1e-6)?0:(after-before);
-       float hdrWeight=(HdrInput!=0 || any(clean.rgb<0))?1:smoothstep(.85,1.15,max(clean.r,max(clean.g,clean.b)));
-       delta=lerp(addDelta,mulDelta,hdrWeight);
+     if(!all(isfinite(edited)) || !all(isfinite(reference))) {
+       delta=0;
+     } else {
+       delta=edited-reference;
+       if(LinearHdr) {
+         // The runtime receives a bounded proxy. Compute the edit in the bounded
+         // linear domain (never inverting the highlight asymptote, which amplifies
+         // tiny neural perturbations into severe highlight crushing/clipping) and
+         // scale out-of-gamut negative channels by luminance gain to preserve hue.
+         float3 before=Padding2?reference:hdr_linear(reference);
+         float3 after=Padding2?edited:hdr_linear(edited);
+         float yBefore=dot(before,float3(.2126,.7152,.0722));
+         float yAfter=dot(after,float3(.2126,.7152,.0722));
+         float yRatio=yBefore>1e-4?clamp(yAfter/yBefore,.125,8):1;
+         float3 ratio=(before>1e-4 && clean.rgb>=0)?clamp(after/max(before,1e-4),.125,8):yRatio;
+         ratio=(abs(ratio-1)<.002 || abs(edited-reference)<1e-6)?1:ratio;
+         float3 mulDelta=clean.rgb*(ratio-1);
+         // Preserve full additive micro-detail (darks, eyes, stitches, skin) in the
+         // [0,1] linear range; transition smoothly to proportional ratio above 1.0
+         // or for negative wide-gamut HDR channels so highlights never clip.
+         float3 addDelta=(abs(edited-reference)<1e-6)?0:(after-before);
+         float hdrWeight=(HdrInput!=0 || any(clean.rgb<0))?1:smoothstep(.85,1.15,max(clean.r,max(clean.g,clean.b)));
+         delta=lerp(addDelta,mulDelta,hdrWeight);
+       }
      }
    }
  }
@@ -560,21 +577,37 @@ float3 resolve_residual(float2 uv, uint2 id) {
     if(Temporal!=2 && (FtTexture!=1 || FtClarity!=1 || FtLargeScaleTone!=1 || FtHaloRemoval>0 || FtDarkHalos>0)) {
      float2 mUV=pack_uv(uv+(Padding2?JitterUV:float2(0,0)));
      float2 invM=1.0/float2(ModelSize);
-     float mid1=0, low=0;
+     float mid1=0, low=0; float midW=0, lowW=0;
      [unroll] for(int t=0;t<4;++t) {
       float2 dir=(t==0?float2(1,1):t==1?float2(-1,1):t==2?float2(1,-1):float2(-1,-1));
       float2 u1=saturate(mUV+dir*1.5*invM);
       float3 r1=sample_model(Aux1,u1), e1=sample_model(Aux2,u1);
-      float3 b1=LinearHdr?(Padding2?r1:hdr_linear(r1)):hdr_linear(saturate(r1));
-      float3 a1=LinearHdr?(Padding2?e1:hdr_linear(e1)):hdr_linear(saturate(e1));
-      mid1+=linear_to_oklab(max(a1,0)).x-linear_to_oklab(max(b1,0)).x;
+      if(all(isfinite(r1)) && all(isfinite(e1))) {
+       float3 b1=LinearHdr?(Padding2?r1:hdr_linear(r1)):hdr_linear(saturate(r1));
+       float3 a1=LinearHdr?(Padding2?e1:hdr_linear(e1)):hdr_linear(saturate(e1));
+       if(LinearHdr && !Padding2) {
+        float3 gain1=clamp((a1-b1)/max(b1,max(.01,abs(baseLin)*.25)),-.75,3);
+        mid1+=linear_to_oklab(max(baseLin*(1+gain1),0)).x-labBase.x;
+       } else {
+        mid1+=linear_to_oklab(max(a1,0)).x-linear_to_oklab(max(b1,0)).x;
+       }
+       midW+=1;
+      }
       float2 u2=saturate(mUV+dir*10.0*invM);
       float3 r2=sample_model(Aux1,u2), e2=sample_model(Aux2,u2);
-      float3 b2=LinearHdr?(Padding2?r2:hdr_linear(r2)):hdr_linear(saturate(r2));
-      float3 a2=LinearHdr?(Padding2?e2:hdr_linear(e2)):hdr_linear(saturate(e2));
-      low+=linear_to_oklab(max(a2,0)).x-linear_to_oklab(max(b2,0)).x;
+      if(all(isfinite(r2)) && all(isfinite(e2))) {
+       float3 b2=LinearHdr?(Padding2?r2:hdr_linear(r2)):hdr_linear(saturate(r2));
+       float3 a2=LinearHdr?(Padding2?e2:hdr_linear(e2)):hdr_linear(saturate(e2));
+       if(LinearHdr && !Padding2) {
+        float3 gain2=clamp((a2-b2)/max(b2,max(.01,abs(baseLin)*.25)),-.75,3);
+        low+=linear_to_oklab(max(baseLin*(1+gain2),0)).x-labBase.x;
+       } else {
+        low+=linear_to_oklab(max(a2,0)).x-linear_to_oklab(max(b2,0)).x;
+       }
+       lowW+=1;
+      }
      }
-     mid1*=.25; low*=.25;
+     mid1=midW>0?(mid1/midW):dL; low=lowW>0?(low/lowW):mid1;
      float bandTex=dL-mid1;
      float bandClr=mid1-low;
      float bandLrg=low;
@@ -640,7 +673,7 @@ float3 resolve_residual(float2 uv, uint2 id) {
    result=clean.rgb+detail*(luma.xxx+colour*(delta-luma.xxx));
   }
  }
- if(MatchTones!=0 && all(isfinite(result))) {
+ if(MatchTones!=0 && detail!=0 && all(isfinite(result))) {
   float4 st=SceneStateIn.Load(int3(0,0,0));
   if(st.w>.5) {
    float strength=MatchTones==1?.45:(MatchTones==2?.75:1.0);
@@ -682,9 +715,9 @@ float3 from_rcas(float3 r) {
  float limit=.25-(1.0/16.0);
  float w=max(-limit,min(lobe,0.0))*saturate(RcasStrength);
  float3 outR=(w*(b+d+f+h)+e)/(4.0*w+1.0);
- float3 nbMin=min(e,min(min(b,h),min(d,f)));
- float3 nbMax=max(e,max(max(b,h),max(d,f)));
- outR=clamp(outR,nbMin,nbMax);
+ // RCAS's hitMin/hitMax lobe already bounds sharpening without clipping;
+ // removing the [nbMin, nbMax] clamp preserves crisp edges, peaks, and valleys.
+ outR=LinearHdr?clamp(outR,0.0,1.0-1e-4):saturate(outR);
  float3 finalRgb=from_rcas(outR);
  Composed[id.xy]=float4(all(isfinite(finalRgb))?finalRgb:cC.rgb,cC.a);
 }
@@ -1234,8 +1267,13 @@ bool Images::Composite(ID3D11Device *device, const SourceFrame &f, unsigned mw, 
     ID3D11Texture2D *final_src = (use_rcas && s.rcas_tex) ? s.rcas_tex.Get() : s.composite.Get();
     s.context->CopySubresourceRegion(f.color, 0, f.output_x, f.output_y, 0, final_src, 0, &box);
     if (use_temporal) {
-        s.history_index = 1 - s.history_index;
-        s.history_valid = true;
+        if (vm == 0) {
+            s.history_index = 1 - s.history_index;
+            s.history_valid = true;
+        } else {
+            // Diagnostic view modes return early without writing NextHistory/NextLuma.
+            s.history_valid = false;
+        }
     }
     return true;
 }

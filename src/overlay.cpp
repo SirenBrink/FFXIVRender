@@ -177,6 +177,9 @@ void request_inter(reshade::api::effect_runtime *runtime) {
 // Names of the fonts in ReShade's atlas, for the Menu font card when Inter is missing.
 std::string atlas_font_names() {
     std::string out;
+    // Guard raw ImFontAtlas/ImFont struct traversal against ABI mismatch (e.g. ReShade 6.9.1 / ImGui 1.93.1).
+    if (std::strcmp(ImGui::GetVersion(), IMGUI_VERSION) != 0)
+        return out;
     ImFontAtlas *atlas = ImGui::GetIO().Fonts;
     if (!atlas || atlas->Fonts.Size <= 0 || atlas->Fonts.Size > 64)
         return out;
@@ -195,6 +198,9 @@ std::string atlas_font_names() {
 }
 // Looked up every frame: ReShade can rebuild its atlas, so no pointer is kept.
 ImFont *find_inter_font() {
+    // Guard raw ImFontAtlas/ImFont struct traversal against ABI mismatch (e.g. ReShade 6.9.1 / ImGui 1.93.1).
+    if (std::strcmp(ImGui::GetVersion(), IMGUI_VERSION) != 0)
+        return nullptr;
     ImFontAtlas *atlas = ImGui::GetIO().Fonts;
     if (!atlas || atlas->Fonts.Size <= 0 || atlas->Fonts.Size > 64)
         return nullptr;
@@ -1913,8 +1919,24 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                     "ReshadeEffectShaderToggler.addon64 is still loaded in memory, causing Lightwarden to pause its pre-UI / Tonemap pipeline.",
                     "Quit FFXIV and remove/rename ReshadeEffectShaderToggler.addon64 (or click below to add it to ReShade.ini DisabledAddons for next launch).",
                     0, 0, true);
-                if (ImGui::SmallButton("Add REST to ReShade.ini DisabledAddons"))
-                    lightwarden::disable_rest_in_reshade_ini({}, rest_fix_note);
+                if (ImGui::SmallButton("Add REST to ReShade.ini DisabledAddons")) {
+                    char existing[4096]{};
+                    size_t esize = sizeof(existing) - 1;
+                    reshade::get_config_value(runtime, "ADDON", "DisabledAddons", existing, &esize);
+                    std::string cur(existing);
+                    const std::string entry = "@" + lightwarden::rest_addon_filename();
+                    std::string cur_lower = cur, entry_lower = entry;
+                    for (char &c : cur_lower) c = char(std::tolower(static_cast<unsigned char>(c)));
+                    for (char &c : entry_lower) c = char(std::tolower(static_cast<unsigned char>(c)));
+                    if (cur_lower.find(entry_lower) != std::string::npos) {
+                        rest_fix_note = "REST is already listed in DisabledAddons (restart FFXIV to apply)";
+                    } else {
+                        if (!cur.empty() && cur.back() != ',') cur += ',';
+                        cur += entry;
+                        reshade::set_config_value(runtime, "ADDON", "DisabledAddons", cur.c_str());
+                        rest_fix_note = "Added " + entry + " to ReShade DisabledAddons — restart FFXIV to apply";
+                    }
+                }
                 if (!rest_fix_note.empty())
                     colored_wrapped(C::Muted, rest_fix_note.c_str());
             }
@@ -2348,7 +2370,8 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                     const bool typed_changed = value_field(val, typed, 0.0, 500.0, 1);
                     ImGui::PopID();
                     const float bw = ImGui::CalcTextSize("Auto VRR").x + ImGui::GetStyle().FramePadding.x * 2;
-                    bool limit_changed = track_slider("##maxout", &output_limit, 0.0f, 500.0f, w - bw - ImGui::GetStyle().ItemSpacing.x);
+                    const float slider_w = std::max(40.0f * s, w - bw - ImGui::GetStyle().ItemSpacing.x);
+                    bool limit_changed = track_slider("##maxout", &output_limit, 0.0f, 500.0f, slider_w);
                     if (typed_changed) {
                         output_limit = float(typed);
                         limit_changed = true;

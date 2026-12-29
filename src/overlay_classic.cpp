@@ -310,6 +310,8 @@ bool nr_shortcut(Settings &s) {
         for (const auto &key : keys)
             if (ImGui::Selectable(key.name.c_str(), key.code == s.nr_toggle_key)) {
                 s.nr_toggle_key = key.code;
+                if (key.code == 0)
+                    s.nr_toggle_modifiers = 0;
                 changed = true;
             }
         ImGui::EndCombo();
@@ -708,8 +710,24 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                     "ReshadeEffectShaderToggler.addon64 is still loaded in memory, causing Lightwarden to pause its pre-UI / Tonemap pipeline.",
                     "Quit FFXIV and remove/rename ReshadeEffectShaderToggler.addon64 (or click below to add it to ReShade.ini DisabledAddons for next launch).",
                     0, 0, true);
-                if (ImGui::SmallButton("Add REST to ReShade.ini DisabledAddons"))
-                    lightwarden::disable_rest_in_reshade_ini({}, rest_fix_note);
+                if (ImGui::SmallButton("Add REST to ReShade.ini DisabledAddons")) {
+                    char existing[4096]{};
+                    size_t esize = sizeof(existing) - 1;
+                    reshade::get_config_value(runtime, "ADDON", "DisabledAddons", existing, &esize);
+                    std::string cur(existing);
+                    const std::string entry = "@" + lightwarden::rest_addon_filename();
+                    std::string cur_lower = cur, entry_lower = entry;
+                    for (char &c : cur_lower) c = char(std::tolower(static_cast<unsigned char>(c)));
+                    for (char &c : entry_lower) c = char(std::tolower(static_cast<unsigned char>(c)));
+                    if (cur_lower.find(entry_lower) != std::string::npos) {
+                        rest_fix_note = "REST is already listed in DisabledAddons (restart FFXIV to apply)";
+                    } else {
+                        if (!cur.empty() && cur.back() != ',') cur += ',';
+                        cur += entry;
+                        reshade::set_config_value(runtime, "ADDON", "DisabledAddons", cur.c_str());
+                        rest_fix_note = "Added " + entry + " to ReShade DisabledAddons — restart FFXIV to apply";
+                    }
+                }
                 if (!rest_fix_note.empty())
                     ImGui::TextWrapped("%s", rest_fix_note.c_str());
             }
@@ -1512,6 +1530,11 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 if (ImGui::SliderFloat("Video peak brightness", &video_peak, 300, video_max, "%.0f nits",
                                        ImGuiSliderFlags_AlwaysClamp)) {
                     settings.hdr.video_peak_nits = video_peak;
+                    changed = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Reset##video_peak")) {
+                    settings.hdr.video_peak_nits = std::min(1000.f, video_max);
                     changed = true;
                 }
                 tooltip("Brightness of the brightest parts of a video, up to your HDR peak brightness.");

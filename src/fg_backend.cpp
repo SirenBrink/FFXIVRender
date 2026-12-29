@@ -117,6 +117,7 @@ class Plain final : public Backend {
     ComPtr<ID3D12Device> latency_device;
     ComPtr<IDXGIFactory> latency_factory;
     std::atomic<bool> latency_started{false};
+    std::shared_ptr<std::atomic<bool>> marker_gate = std::make_shared<std::atomic<bool>>(false);
     bool latency_failed = false;
 
     void resume_latency() noexcept {
@@ -125,6 +126,7 @@ class Plain final : public Backend {
         std::string error;
         try {
             latency_started = latency->start_latency(latency_device.Get(), latency_factory.Get(), error);
+            marker_gate->store(latency_started.load(std::memory_order_relaxed), std::memory_order_release);
             if (!latency_started) {
                 latency->stop();
                 latency_failed = true;
@@ -134,6 +136,7 @@ class Plain final : public Backend {
             }
         } catch (const std::exception &e) {
             latency->stop();
+            marker_gate->store(false, std::memory_order_release);
             latency_failed = true;
             report_failure(std::string("Latency reduction unavailable during ordinary presentation: ") +
                            e.what());
@@ -145,8 +148,8 @@ class Plain final : public Backend {
         : latency(std::move(controller)), output(std::move(renderer)) {
         if (output) {
             output->use_native_latency(false);
-            output->set_present_markers([controller = latency](unsigned marker, std::uint64_t frame) {
-                if (controller) controller->marker(marker, frame);
+            output->set_present_markers([controller = latency, gate = marker_gate](unsigned marker, std::uint64_t frame) {
+                if (controller && gate->load(std::memory_order_acquire)) controller->marker(marker, frame);
             });
         }
     }
@@ -195,8 +198,12 @@ class Plain final : public Backend {
         // Resize/drain retires latency calls as well as GPU work. Restore the
         // selected controller without creating any FG resources.
         resume_latency();
-        if (latency_started && latency)
-            latency->set_max_fps(packet.max_output_fps);
+        if (latency_started && latency) {
+            // Do not pass unscaled output FPS cap to a standalone latency SDK
+            // when wrapping a non-capping interpolator (e.g. classic FSR 3.1).
+            const bool output_caps = !output || output->enforces_output_cap();
+            latency->set_max_fps(output_caps ? packet.max_output_fps : 0.0f);
+        }
         return !output || output->prepare(cmd, packet, factor, enabled, error);
     }
     void marker(unsigned m, std::uint64_t frame) override {
@@ -215,10 +222,19 @@ class Plain final : public Backend {
         return true;
     }
     void stop() override {
-        if (output) output->stop();
+        if (output) {
+            std::string ignored;
+            output->drain_output(3000, ignored);
+            output->stop();
+        }
+        marker_gate->store(false, std::memory_order_release);
         if (latency)
             latency->stop();
         latency_started = false;
+    }
+    bool enforces_output_cap() const override {
+        if (output) return output->enforces_output_cap();
+        return latency_started && latency && latency->enforces_output_cap();
     }
     bool latency_available() const override {
         return latency_started && latency->latency_available();
@@ -416,7 +432,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.5.5";
+        p.engineVersion = "XIVRender-0.5.6";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -998,6 +1014,9 @@ class Streamline final : public Backend {
         diagnostics::event("dlssg.preset",0,requested);
         return true;
     }
+    bool enforces_output_cap() const override {
+        return reflex_on;
+    }
     bool native_dynamic_supported() const override {
         return supports_dynamic && !native_dynamic_rejected;
     }
@@ -1273,7 +1292,9 @@ class Xe final : public Backend {
         // the 15-frame period median and trigger recovery twice).
         if (!active)
             xefg_set_output_limit(0, 0, configured_factor);
-        else if (!factor_changed || p.max_output_fps > 0)
+        else if (!factor_changed && source_ms > 0)
+            xefg_set_output_limit(p.max_output_fps, source_ms, configured_factor);
+        else if (p.max_output_fps > 0)
             xefg_set_output_limit(p.max_output_fps, factor_changed ? 0 : source_ms, configured_factor);
         const bool want_ui_comp = !p.hud_interpolation;
         bool ui_mode_changed = false;
@@ -1462,6 +1483,9 @@ class Xe final : public Backend {
                                int(result), 0, 0, 0, "xellSetSleepMode(false)");
         }
     }
+    bool enforces_output_cap() const override {
+        return context != nullptr && pacing_active;
+    }
     unsigned maximum() const override {
         return limit;
     }
@@ -1507,6 +1531,7 @@ class Fsr final : public Backend {
     ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 swap_desc{};
     ffxCreateContextDescFrameGenerationSwapChainVersionDX12 swap_version{};
     ffxOverrideVersion override_version{};
+    uint64_t fsr4_id = 0, fsr31_id = 0;
     DXGI_SWAP_CHAIN_DESC1 output_desc{};
     static ffxReturnCode_t generate(ffxDispatchDescFrameGeneration *p, void *context) {
         auto *s = static_cast<Fsr *>(context);
@@ -1664,13 +1689,13 @@ class Fsr final : public Backend {
                                          ids.data(),
                                          names.data()};
         if (query(nullptr, &versions.header) == FFX_API_RETURN_OK) {
-            uint64_t fsr4_id = 0, fsr31_id = 0;
+            fsr4_id = 0; fsr31_id = 0;
             for (unsigned i = 0; i < std::min<uint64_t>(count, ids.size()); ++i) {
                 if (!names[i]) continue;
                 const std::string_view vname(names[i]);
-                if (!fsr4_id && vname.find("4.") != std::string_view::npos)
+                if (!fsr4_id && vname.starts_with("4."))
                     fsr4_id = ids[i];
-                if (!fsr31_id && vname.find("3.1") != std::string_view::npos)
+                if (!fsr31_id && vname.starts_with("3.1"))
                     fsr31_id = ids[i];
             }
             const uint64_t picked = fsr4_id ? fsr4_id : fsr31_id;
@@ -1697,8 +1722,6 @@ class Fsr final : public Backend {
     }
     bool prepare(ID3D12GraphicsCommandList *cmd, const Packet &p, unsigned, bool active,
                  std::string &error) override {
-        if (active && anti_lag)
-            latency_on.store(true, std::memory_order_release);
         if (active) {
             const auto depth_flags = (p.camera.inverted ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED : 0u) |
                                      (p.camera.infinite ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE : 0u);
@@ -1729,11 +1752,25 @@ class Fsr final : public Backend {
             }
             if (!model) {
                 model_desc.flags = (model_desc.flags & ~depth_mask) | depth_flags;
-                if (create_context(&model, &model_desc.header, nullptr) != FFX_API_RETURN_OK) {
+                auto rc = create_context(&model, &model_desc.header, nullptr);
+                if (rc != FFX_API_RETURN_OK && fsr4_id && fsr31_id && override_version.versionId == fsr4_id) {
+                    override_version.versionId = fsr31_id;
+                    rc = create_context(&model, &model_desc.header, nullptr);
+                }
+                if (rc != FFX_API_RETURN_OK) {
                     error = "FSR frame interpolation context failed";
                     return false;
                 }
             }
+        }
+        if (active && anti_lag && !latency_on.exchange(true, std::memory_order_acq_rel) && chain) {
+            struct Data {
+                AMD::AntiLag2DX12::Context *context;
+                bool enabled;
+            };
+            const Data data{&lag, true};
+            const GUID id{0x5083ae5b, 0x8070, 0x4fca, {0x8e, 0xe5, 0x35, 0x82, 0xdd, 0x36, 0x7d, 0x13}};
+            chain->SetPrivateData(id, sizeof(data), &data);
         }
         if (!model)
             return true;
@@ -1878,6 +1915,9 @@ class Fsr final : public Backend {
         (void)error;
         last_configuration = {};
         return true;
+    }
+    bool enforces_output_cap() const override {
+        return native_latency && anti_lag && latency_on.load(std::memory_order_acquire);
     }
     bool latency_available() const override {
         return anti_lag;

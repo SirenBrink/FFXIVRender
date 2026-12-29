@@ -467,7 +467,7 @@ void Vertex(uint id:SV_VertexID,out float4 p:SV_Position){p=float4(id==2?3:-1,id
 float4 Pixel(float4 position:SV_Position):SV_Target{
  uint2 p=uint2(position.xy);float3 s=Source.Load(int3(p,0)).rgb;
  float3 rgb=Decode(saturate(s))*Paper;
- if(HasScene){float3 h=Scene.Load(int3(p,0)).rgb,r=Decode(saturate(Reference.Load(int3(p,0)).rgb));float trans=HasMask?saturate(Mask.Load(int3(p,0)).r):1;uint useEffects=HasEffects&1u;uint uiGuard=(HasEffects>>1)&3u;float3 before=(useEffects || uiGuard==2)?Decode(saturate(Effects.Load(int3(p,0)).rgb)):0;
+ if(HasScene){float3 h=Scene.Load(int3(p,0)).rgb,r=Decode(saturate(Reference.Load(int3(p,0)).rgb));if(HasScene==2)h=Decode(h);float trans=HasMask?saturate(Mask.Load(int3(p,0)).r):1;uint useEffects=HasEffects&1u;uint uiGuard=(HasEffects>>1)&3u;float3 before=(useEffects || uiGuard==2)?Decode(saturate(Effects.Load(int3(p,0)).rgb)):0;
  rgb=hdr_compose(rgb/Paper,h,r,trans,before,useEffects,Paper,Peak,Grade,uiGuard,UiPaper);}
  if(Video){float world=HasMask?saturate(Mask.Load(int3(p,0)).r):1;rgb*=lerp(UiPaper>0?UiPaper/Paper:1,1,world);
  if(VideoPeak>Paper){float3 v=Decode(saturate(s));
@@ -1020,10 +1020,11 @@ void begin_effects(ID3D11Texture2D *t, bool before_ui) {
         return;
     D3D11_TEXTURE2D_DESC d{};
     t->GetDesc(&d);
-    if (!allocate(s, s.effects, d.Width, d.Height, scene::Typed(d.Format), false))
+    if (d.SampleDesc.Count != 1 ||
+        !allocate(s, s.effects, d.Width, d.Height, scene::Typed(d.Format), false))
         return;
     Entry guard;
-    s.context->CopyResource(s.effects.texture.Get(), t);
+    s.context->CopySubresourceRegion(s.effects.texture.Get(), 0, 0, 0, 0, t, 0, nullptr);
     s.effects_valid = true;
 }
 void end_effects() {
@@ -1075,7 +1076,7 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
             if (fallback_ref) {
                 scene_srv = fallback_slot->srv.Get();
                 ref_srv = fallback_ref.Get();
-                b.has_scene = 1u;
+                b.has_scene = 2u; // fallback_slot->srv holds gamma-2.2 encoded extended HDR
             }
         }
     }
@@ -1095,7 +1096,13 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
     }
     if (!hudless) presented_scene = b.has_scene && (fallback_slot ? true : s.scene_matched);
     b.has_mask = mask ? 1u : 0u;
-    const bool have_before = effects_before ? bool(effects) : s.effects_valid;
+    bool effects_size_ok = s.effects_valid && s.effects.texture != nullptr;
+    if (effects_size_ok && !effects_before) {
+        D3D11_TEXTURE2D_DESC ed{};
+        s.effects.texture->GetDesc(&ed);
+        effects_size_ok = (ed.Width == w && ed.Height == h);
+    }
+    const bool have_before = effects_before ? bool(effects) : effects_size_ok;
     const bool use_effects = have_before && options().preserve_reshade_highlights;
     unsigned ui_guard = 0;
     if (!hudless && b.has_scene) {

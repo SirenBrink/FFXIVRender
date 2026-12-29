@@ -134,7 +134,9 @@ bool can_render(const Owner& owner){return active()&&(!owner||owner->runtime);}
 bool needs_reset(const Owner& owner){
     if(!owner)return false;
     if(!enabled())return true;
-    std::lock_guard lock(mutex);return !current.active || !current.has_effects || !current.error.empty() || owner->revision!=current.revision;
+    std::lock_guard lock(mutex);
+    if(!owner->runtime) return !current.active || !current.has_effects || owner->revision!=current.revision;
+    return !current.active || !current.has_effects || !current.error.empty() || owner->revision!=current.revision;
 }
 void retain_for_exit(Owner& owner){
     // ReShade's destructor joins shader compilers and waits for the entire
@@ -212,7 +214,12 @@ void render(Owner& owner,ID3D11Device* device,ID3D11DeviceContext* context,ID3D1
             View& view;
             ~FailedInitialization(){if(!view.runtime){view.srgb.Reset();view.linear.Reset();view.chain.Reset();view.scratch.Reset();}}
         } failed{*v};
-        auto record_init_error=[&](const char* reason){std::lock_guard lock(mutex);current.error=reason;};
+        auto record_init_error=[&](const char* reason){
+            // Keep failure latched on this owner until revision changes so we
+            // never enter a 1 Hz reallocation/retry storm across all views.
+            std::lock_guard lock(mutex);
+            if(current.error.empty()) current.error=reason;
+        };
         desc.Format=DXGI_FORMAT_R8G8B8A8_TYPELESS;desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
         if(FAILED(device->CreateTexture2D(&desc,nullptr,&v->scratch))){record_init_error("Preview effects failed to allocate offscreen scratch texture");return;}
         v->chain.Attach(new OffscreenChain(device,v->scratch.Get()));
@@ -240,6 +247,10 @@ void render(Owner& owner,ID3D11Device* device,ID3D11DeviceContext* context,ID3D1
     if(owner->revision!=snapshot.revision){
         // The owner retires behind the preview's completion query. Rebuild on
         // the next safe cycle rather than destroying resources under queued draws.
+        return;
+    }
+    if(owner->width!=desc.Width || owner->height!=desc.Height){
+        // Target dimensions changed before owner retirement completed.
         return;
     }
     r->update_texture_bindings("DEPTH",{reinterpret_cast<uint64_t>(depth)},{reinterpret_cast<uint64_t>(depth)});

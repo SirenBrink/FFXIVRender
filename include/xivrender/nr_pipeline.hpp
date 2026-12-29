@@ -54,7 +54,7 @@ class Pipeline {
     bool BeginAsync(const FrameInput &, const NeuralRenderingSettings &, bool focused);
     bool FinishAsync();
     void CancelAsync();
-    void NoteCachedFrame(unsigned edit_cadence);
+    void NoteCachedFrame(unsigned edit_cadence, std::uint64_t frame_id);
     void Service(bool enabled);
     bool NeedsService() const;
     void Fault(const std::string &);

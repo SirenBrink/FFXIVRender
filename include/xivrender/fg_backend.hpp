@@ -85,6 +85,10 @@ class Backend {
     }
     virtual bool drain_output(unsigned, std::string &) { return true; }
     virtual bool asynchronous_presentation() const { return false; }
+    // True when this backend already enforces max_output_fps internally (e.g.
+    // Reflex frameLimitUs, XeFG output limiter, Enabler display loop, or
+    // Anti-Lag 2), so simulation_begin() must not double-sleep in OutputLimit.
+    virtual bool enforces_output_cap() const { return false; }
     virtual void set_present_markers(std::function<void(unsigned, std::uint64_t)>) {}
     virtual void stop() = 0;
     // Caller first retires GPU input use and all latency calls. This releases

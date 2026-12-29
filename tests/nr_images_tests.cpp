@@ -724,6 +724,57 @@ void run() {
         // Disoccluded pixel cleanly falls back to native clean color (0.5, zero ghosting).
         assert(std::abs(rep[2 * n + (n - 2)][0] - 0.5f) < 0.01f);
     }
+    // 100%-scale Post-SR Linear HDR must ignore unwritten NaN sentinels in Aux2
+    // instead of converting NaN -> 0 via saturate() and crushing pixels to black.
+    {
+        constexpr unsigned n = 4;
+        using Px = std::array<float, 4>;
+        const std::vector<Px> base(n * n, Px{1.0f, 1.0f, 1.0f, 1.0f});
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const std::vector<Px> nan_edit(n * n, Px{qnan, qnan, qnan, 0.0f});
+        auto out_tex = image(device.Get(), n, n, DXGI_FORMAT_R32G32B32A32_FLOAT, n * 16, base.data(), false);
+        auto ref_tex = image(device.Get(), n, n, DXGI_FORMAT_R32G32B32A32_FLOAT, n * 16, base.data(), false);
+        auto edit_tex = image(device.Get(), n, n, DXGI_FORMAT_R32G32B32A32_FLOAT, n * 16, nan_edit.data(), false);
+        xivrender::nr::SourceFrame sf;
+        sf.color = out_tex.texture.Get();
+        sf.output_width = sf.output_height = n;
+        sf.linear_hdr = true;
+        xivrender::nr::Images img;
+        if (!img.Composite(device.Get(), sf, n, n, ref_tex.srv.Get(), edit_tex.srv.Get(), error))
+            throw std::runtime_error(error);
+        const auto bytes = read(device.Get(), context.Get(), out_tex.texture.Get(), 16);
+        assert(bytes.size() == n * n * 16);
+        std::vector<Px> actual(n * n);
+        std::memcpy(actual.data(), bytes.data(), bytes.size());
+        for (const auto &px : actual)
+            assert(std::abs(px[0] - 1.0f) < 1e-4f && std::abs(px[1] - 1.0f) < 1e-4f &&
+                   std::abs(px[2] - 1.0f) < 1e-4f);
+    }
+    // RCAS must actually sharpen step edges/peaks (not cancel them via [nbMin, nbMax] clamp).
+    {
+        constexpr unsigned n = 8;
+        using Px = std::array<float, 4>;
+        std::vector<Px> base(n * n, Px{0.25f, 0.25f, 0.25f, 1.0f});
+        for (unsigned y = 0; y < n; ++y)
+            for (unsigned x = n / 2; x < n; ++x)
+                base[y * n + x] = Px{0.75f, 0.75f, 0.75f, 1.0f};
+        auto out_tex = image(device.Get(), n, n, DXGI_FORMAT_R32G32B32A32_FLOAT, n * 16, base.data(), false);
+        auto ref_tex = image(device.Get(), n, n, DXGI_FORMAT_R32G32B32A32_FLOAT, n * 16, base.data(), false);
+        xivrender::nr::SourceFrame sf;
+        sf.color = out_tex.texture.Get();
+        sf.output_width = sf.output_height = n;
+        xivrender::NeuralRenderingSettings cfg;
+        cfg.rcas_sharpening = 1.0f;
+        xivrender::nr::Images img;
+        if (!img.Composite(device.Get(), sf, n, n, ref_tex.srv.Get(), ref_tex.srv.Get(), error, &cfg))
+            throw std::runtime_error(error);
+        const auto bytes = read(device.Get(), context.Get(), out_tex.texture.Get(), 16);
+        std::vector<Px> actual(n * n);
+        std::memcpy(actual.data(), bytes.data(), bytes.size());
+        // Bright side of step edge must sharpen above 0.75; dark side below 0.25.
+        assert(actual[4 * n + (n / 2)][0] > 0.755f);
+        assert(actual[4 * n + (n / 2 - 1)][0] < 0.245f);
+    }
 }
 } // namespace
 int main() {

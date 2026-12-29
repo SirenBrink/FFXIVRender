@@ -82,6 +82,8 @@ class Enabler final : public Backend {
     bool initialized = false, reset_next = true;
     double frame_ms = 16.67;
     float max_output_fps=0;
+    bool allow_tearing = false;
+    bool prepared_current = false;
     double previous_queue_wait_ms = 0;
     EnablerCadence cadence;
     EnablerCameraHistory camera_history;
@@ -480,10 +482,11 @@ class Enabler final : public Backend {
         n.SampleDesc.Count = 1; n.BufferCount = 3; n.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         n.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         ComPtr<IDXGIFactory5> f5;
-        BOOL allow_tearing = FALSE;
+        BOOL tearing_flag = FALSE;
         const bool tearing_ok = SUCCEEDED(f->QueryInterface(IID_PPV_ARGS(&f5))) &&
-                                SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow_tearing, sizeof(allow_tearing))) &&
-                                allow_tearing != FALSE;
+                                SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing_flag, sizeof(tearing_flag))) &&
+                                tearing_flag != FALSE;
+        allow_tearing = tearing_ok;
         n.Flags = tearing_ok ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
         ComPtr<IDXGISwapChain1> chain;
         if (!checked(factory->CreateSwapChainForHwnd(display_queue.Get(), window, &n, nullptr, nullptr, &chain), "Enabler swapchain", error) ||
@@ -513,6 +516,7 @@ class Enabler final : public Backend {
     }
     bool prepare(ID3D12GraphicsCommandList *cmd, const Packet &p, unsigned factor, bool active, std::string &error) override {
         ready = 0;
+        prepared_current = false;
         const unsigned count = std::clamp(factor, 2u, maximum_factor) - 1;
         current_frame = p.frame;
         const auto wait_started = TimingClock::now();
@@ -566,11 +570,22 @@ class Enabler final : public Backend {
         if (!active) {
             transition(cmd, real.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
             groups[current].reset=true;record_completion(cmd);
+            prepared_current = true;
             reset_next = true; return true;
         }
         if (!feature) {
             if (!ngx_checked(create_feature(cmd, NVSDK_NGX_Feature_FrameGeneration, &parameters, &feature), "Enabler feature", error)) {
-                transition(cmd, real.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+                if (owned_ui && p.backbuffer) {
+                    // Restore full HUD/backbuffer image into real so fallback
+                    // presentation never flashes a HUDless frame.
+                    transition(cmd, real.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                    transition(cmd, p.backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    cmd->CopyResource(real.Get(), p.backbuffer);
+                    transition(cmd, p.backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+                    transition(cmd, real.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+                } else {
+                    transition(cmd, real.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+                }
                 return false;
             }
         }
@@ -688,25 +703,56 @@ class Enabler final : public Backend {
         reset_next = false;
         return true;
     }
+    bool enforces_output_cap() const override { return true; }
     HRESULT present(IDXGISwapChain4 *chain, unsigned interval, unsigned flags) override {
         if (flags & DXGI_PRESENT_TEST) return chain->Present(interval, flags);
         if (FAILED(worker_result.load())) return worker_result.load();
         std::string error;
         if (!audit(error)) { report_failure(error); return E_FAIL; }
+        bool was_prepared = prepared_current;
+        prepared_current = false;
+        unsigned safe_flags = flags & ~DXGI_PRESENT_ALLOW_TEARING;
+        if (!interval && allow_tearing) {
+            BOOL fullscreen = TRUE;
+            if (SUCCEEDED(chain->GetFullscreenState(&fullscreen, nullptr)) && !fullscreen)
+                safe_flags |= DXGI_PRESENT_ALLOW_TEARING;
+        }
         {
             std::lock_guard lock(mutex);
             auto &group = groups[current];
-            if (!group.real || group.busy) return E_FAIL;
+            if (!was_prepared || !group.real || group.busy) {
+                // Ordinary fallback (e.g. prepare() failed or quarantined): keep
+                // presenting carrier directly instead of crashing with E_FAIL
+                // or freezing on a stale group frame.
+                if (carrier) {
+                    ComPtr<ID3D12Resource> back;
+                    if (SUCCEEDED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)))) {
+                        auto &ds = display_slots[display_cursor++ % display_slots.size()];
+                        if (SUCCEEDED(display_wait(ds.done, current_frame, 0)) &&
+                            SUCCEEDED(ds.allocator->Reset()) &&
+                            SUCCEEDED(ds.commands->Reset(ds.allocator.Get(), nullptr))) {
+                            transition(ds.commands.Get(), carrier.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            transition(ds.commands.Get(), back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+                            ds.commands->CopyResource(back.Get(), carrier.Get());
+                            transition(ds.commands.Get(), back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+                            transition(ds.commands.Get(), carrier.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                            if (SUCCEEDED(ds.commands->Close())) {
+                                ID3D12CommandList *list = ds.commands.Get();
+                                display_queue->ExecuteCommandLists(1, &list);
+                                ds.done = ++display_serial;
+                                display_queue->Signal(display_fence.Get(), ds.done);
+                                return chain->Present(interval, safe_flags);
+                            }
+                        }
+                    }
+                }
+                return chain->Present(interval, safe_flags);
+            }
             group.produced=++serial;
             const auto produced_result=queue->Signal(fence.Get(),group.produced);
             if(FAILED(produced_result))return produced_result;
-            group.count = ready; group.interval = interval; group.flags = flags;
+            group.count = ready; group.interval = interval; group.flags = safe_flags;
             group.frame = current_frame;
-            if (!interval) {
-                BOOL fullscreen = TRUE;
-                if (SUCCEEDED(chain->GetFullscreenState(&fullscreen, nullptr)) && !fullscreen)
-                    group.flags |= DXGI_PRESENT_ALLOW_TEARING;
-            } else group.flags &= ~DXGI_PRESENT_ALLOW_TEARING;
             group.milliseconds = frame_ms;group.max_output_fps=max_output_fps;
             group.busy = true;
             pending.push_back(current);

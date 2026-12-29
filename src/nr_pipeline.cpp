@@ -306,8 +306,11 @@ struct Pipeline::Impl {
         return true;
     }
     bool publish(interop::Frame &frame, std::string &error) {
-        if (!bridge.Submit(frame, error))
+        if (!bridge.Submit(frame, error)) {
+            if (!frame.completion_value && engine.HasPendingSubmission())
+                engine.DiscardUnsubmitted();
             return fail(error);
+        }
         if (engine.HasPendingSubmission()) {
             pending_completion = bridge.completion_fence();
             pending_completion_value = frame.completion_value;
@@ -792,11 +795,13 @@ bool Pipeline::FinishAsync() {
 void Pipeline::CancelAsync() {
     impl_->cancel_inflight();
 }
-void Pipeline::NoteCachedFrame(unsigned edit_cadence) {
+void Pipeline::NoteCachedFrame(unsigned edit_cadence, std::uint64_t frame_id) {
     auto &s = *impl_;
     auto &report = s.status;
     if (report.gpu_timing_valid)
         report.effective_ms = report.gpu_ms / static_cast<float>(std::clamp(edit_cadence, 1u, 4u));
+    if (frame_id)
+        s.previous_frame = frame_id;
     report.active = true;
     report.paused = false;
     report.failed = false;
@@ -811,10 +816,16 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     auto &report = s.status;
     // Fast path: Temporal Edit Cache reprojection in Post-SR mode skips D3D12
     // interop and nvngx_dlssnr.dll completely on intermediate cadence frames.
+    // Disable when FineTune spatial frequency/halo controls are active so
+    // cached frames never strobe against full NR frames.
+    const bool ft_spatial = cfg.fine_tune.enabled &&
+                            (cfg.fine_tune.texture != 1.0f || cfg.fine_tune.clarity != 1.0f ||
+                             cfg.fine_tune.large_scale_tone != 1.0f || cfg.fine_tune.halo_removal > 0.0f ||
+                             cfg.fine_tune.dark_halos > 0.0f);
     auto prev_cmp = s.previous_settings;
     prev_cmp.view_mode = cfg.view_mode;
     if (cfg.enabled && (!cfg.pause_on_focus_loss || focused) && !s.failed && !s.recreate && !s.reset_next &&
-        !input.reset && !input.images.color_jittered && cfg.edit_cadence > 1 &&
+        !input.reset && !input.images.color_jittered && !ft_spatial && cfg.edit_cadence > 1 &&
         s.cadence_remaining > 0 && s.images.HasHistory() && s.frame_seen &&
         input.frame_id == s.previous_frame + 1 && input.sr_feature == s.previous_sr &&
         input.images.guide_width == s.previous_guide_width &&
@@ -835,6 +846,9 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
                 report.effective_ms = report.gpu_ms / static_cast<float>(std::clamp(cfg.edit_cadence, 1u, 4u));
             --s.cadence_remaining;
             s.previous_frame = input.frame_id;
+            s.previous_jitter_x = f.jitter_x;
+            s.previous_jitter_y = f.jitter_y;
+            s.have_previous_jitter = std::isfinite(f.jitter_x) && std::isfinite(f.jitter_y);
             report.active = true;
             report.paused = false;
             report.failed = false;

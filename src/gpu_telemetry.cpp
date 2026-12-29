@@ -173,10 +173,10 @@ struct NvmlBackend {
 // ---------------------------------------------------------------------------
 struct AdlBackend {
     static constexpr int kOk = 0;
-    static constexpr int kSensorTempEdge = 7;
-    static constexpr int kSensorTempHotspot = 8;
-    static constexpr int kSensorAsicPower = 27;
-    static constexpr int kSensorBoardPower = 29;
+    static constexpr int kSensorTempEdge = 8;      // ADL_PMLOG_TEMPERATURE_EDGE
+    static constexpr int kSensorTempHotspot = 27;  // ADL_PMLOG_TEMPERATURE_HOTSPOT
+    static constexpr int kSensorAsicPower = 23;    // ADL_PMLOG_ASIC_POWER
+    static constexpr int kSensorBoardPower = 73;   // ADL_PMLOG_BOARD_POWER
 
     struct AdapterInfo {
         int iSize;
@@ -345,6 +345,8 @@ struct IgclBackend {
         ApplicationId ApplicationUID;
     };
     struct PowerEnergyCounter {
+        uint32_t Size;      // ctl_power_energy_counter_t header
+        uint8_t Version;
         uint64_t energy;    // microjoules
         uint64_t timestamp; // microseconds
     };
@@ -436,6 +438,8 @@ struct IgclBackend {
         }
         if (power_domain && pow_energy_fn) {
             PowerEnergyCounter cur{};
+            cur.Size = sizeof(cur);
+            cur.Version = 0;
             if (pow_energy_fn(power_domain, &cur) == kSuccess) {
                 if (have_prev_energy && cur.timestamp > prev_energy.timestamp && cur.energy >= prev_energy.energy) {
                     const double dt_s = static_cast<double>(cur.timestamp - prev_energy.timestamp) * 1e-6;

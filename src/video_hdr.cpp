@@ -95,11 +95,11 @@ bool bound(ID3D11DeviceContext *c) {
     ComPtr<ID3D11Texture2D> texture;
     if (FAILED(resource.As(&texture)))
         return false;
+    if (!playing())
+        return false;
     UINT marked = 0, bytes = sizeof(marked);
     if (SUCCEEDED(texture->GetPrivateData(video_tag, &bytes, &marked)) && marked)
         return true;
-    if (!playing())
-        return false;
     D3D11_TEXTURE2D_DESC d{};
     texture->GetDesc(&d);
     const bool bgra = d.Format == DXGI_FORMAT_B8G8R8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||

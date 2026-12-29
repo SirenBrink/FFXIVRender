@@ -69,6 +69,7 @@ void render_begin();
 void capture(const nr::FrameInput &);
 void before_effects(ID3D11Texture2D *);
 void rest_capture(ID3D11Texture2D *, std::uint64_t);
+std::uint64_t active_rest_frame();
 void report(const std::string &);
 void report_failure(const std::string &) noexcept;
 // Native SR release must retire its dependent FG work before the game can

@@ -76,9 +76,8 @@ inline constexpr std::size_t kAtmosHdrOwnStatus = 756;
 inline constexpr std::size_t kAtmosStackState = 784;
 
 inline std::uint32_t read_u32(const std::uint8_t *base, std::size_t offset) {
-    std::uint32_t v = 0;
-    std::memcpy(&v, base + offset, sizeof(v));
-    return v;
+    // Acquire-ordered aligned 32-bit read on concurrently updated shared memory.
+    return *reinterpret_cast<const volatile std::uint32_t *>(base + offset);
 }
 
 inline std::atomic<bool> g_dlss_yielded{false};
@@ -90,7 +89,7 @@ inline ULONGLONG g_last_poll_tick = 0;
 inline LiveState parse_blocks(const std::uint8_t *dof, std::size_t dof_size,
                               const std::uint8_t *atmos, std::size_t atmos_size) {
     LiveState st{};
-    if (dof && dof_size >= kMinMappingSize && read_u32(dof, kDofMagic) == kLwshMagic) {
+    if (dof && dof_size >= (kDofToneStatus + 4) && read_u32(dof, kDofMagic) == kLwshMagic) {
         st.dof_bridge_valid = true;
         st.addon_minor = read_u32(dof, kDofAddonMinor);
         st.scene_flags = read_u32(dof, kDofSceneFlags);
@@ -107,7 +106,7 @@ inline LiveState parse_blocks(const std::uint8_t *dof, std::size_t dof_size,
         st.second_runtime_blocked = (post_low == 7u) || (scene_low == 11u);
         st.tonemap_active = (st.tone_status & 0xFFu) == 1u;
     }
-    if (atmos && atmos_size >= kMinMappingSize && read_u32(atmos, kAtmosMagic) == kLwatMagic) {
+    if (atmos && atmos_size >= (kAtmosStackState + 4) && read_u32(atmos, kAtmosMagic) == kLwatMagic) {
         st.atmos_valid = true;
         st.hdr_flags = read_u32(atmos, kAtmosHdrFlags);
         st.dlss_ctl = read_u32(atmos, kAtmosDlssCtl);
@@ -205,13 +204,24 @@ inline void poll_live(bool force = false) {
             return;
         detail::g_last_poll_tick = now;
     }
-    const auto map_readonly = [](const wchar_t *name, HANDLE &h, const void *&view) {
+    const auto map_readonly = [](const wchar_t *name, HANDLE &h, const void *&view, std::size_t &size_out) {
+        size_out = 0;
         h = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
         if (!h)
             return false;
-        view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, detail::kMinMappingSize);
+        view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
         if (!view) {
             CloseHandle(h);
+            h = nullptr;
+            return false;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(view, &mbi, sizeof(mbi)) == sizeof(mbi))
+            size_out = mbi.RegionSize;
+        if (!size_out) {
+            UnmapViewOfFile(view);
+            CloseHandle(h);
+            view = nullptr;
             h = nullptr;
             return false;
         }
@@ -219,11 +229,12 @@ inline void poll_live(bool force = false) {
     };
     HANDLE dof_h = nullptr, atmos_h = nullptr;
     const void *dof_v = nullptr, *atmos_v = nullptr;
-    map_readonly(L"Local\\FFXIVDofBridge.v1", dof_h, dof_v);
-    map_readonly(L"Local\\Lightwarden.Atmos.v1", atmos_h, atmos_v);
+    std::size_t dof_sz = 0, atmos_sz = 0;
+    map_readonly(L"Local\\FFXIVDofBridge.v1", dof_h, dof_v, dof_sz);
+    map_readonly(L"Local\\Lightwarden.Atmos.v1", atmos_h, atmos_v, atmos_sz);
     const LiveState next = detail::parse_blocks(
-        static_cast<const std::uint8_t *>(dof_v), dof_v ? detail::kMinMappingSize : 0,
-        static_cast<const std::uint8_t *>(atmos_v), atmos_v ? detail::kMinMappingSize : 0);
+        static_cast<const std::uint8_t *>(dof_v), dof_sz,
+        static_cast<const std::uint8_t *>(atmos_v), atmos_sz);
     if (dof_v)
         UnmapViewOfFile(dof_v);
     if (dof_h)
@@ -302,8 +313,18 @@ inline bool follow_scene_size_disabled() {
     return st.dof_bridge_valid && !st.follow_scene_size;
 }
 
-// One-click mitigation: appends ReshadeEffectShaderToggler.addon64 to
-// [ADDON] DisabledAddons in ReShade.ini for the next launch.
+inline std::string rest_addon_filename() {
+    if (GetModuleHandleW(L"ReshadeEffectShaderToggler.addon") != nullptr &&
+        GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64") == nullptr)
+        return "ReshadeEffectShaderToggler.addon";
+    return "ReshadeEffectShaderToggler.addon64";
+}
+
+// ReShade matches [ADDON] DisabledAddons entries split on '@': entries with a
+// leading '@' match by filename (e.g. "@ReshadeEffectShaderToggler.addon64").
+// Callers with a ReShade runtime should update via reshade::set_config_value so
+// ReShade does not overwrite the change on exit; this helper updates the file
+// directly as a fallback.
 inline bool disable_rest_in_reshade_ini(const std::filesystem::path &addon_dir, std::string &status_out) {
     const auto exe_dir = game_exe_directory();
     std::filesystem::path ini;
@@ -316,25 +337,103 @@ inline bool disable_rest_in_reshade_ini(const std::filesystem::path &addon_dir, 
         status_out = "ReShade.ini not found beside ffxiv_dx11.exe";
         return false;
     }
-    wchar_t existing[4096]{};
-    GetPrivateProfileStringW(L"ADDON", L"DisabledAddons", L"", existing, DWORD(std::size(existing)),
-                             ini.c_str());
-    std::wstring current(existing);
-    std::wstring lower = current;
-    for (wchar_t &ch : lower)
-        ch = static_cast<wchar_t>(std::towlower(ch));
-    if (lower.find(L"reshadeeffectshadertoggler") != std::wstring::npos) {
-        status_out = "REST is already listed in DisabledAddons (restart FFXIV to apply)";
-        return true;
+    std::ifstream in(ini, std::ios::binary);
+    if (!in.is_open()) {
+        status_out = "Failed to read ReShade.ini";
+        return false;
     }
-    if (!current.empty() && current.back() != L',')
-        current += L',';
-    current += L"ReshadeEffectShaderToggler.addon64";
-    if (!WritePrivateProfileStringW(L"ADDON", L"DisabledAddons", current.c_str(), ini.c_str())) {
+    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    const bool has_bom = raw.size() >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF &&
+                         static_cast<unsigned char>(raw[1]) == 0xBB && static_cast<unsigned char>(raw[2]) == 0xBF;
+    std::string content = has_bom ? raw.substr(3) : raw;
+    const std::string entry = "@" + rest_addon_filename();
+    std::string entry_lower = entry;
+    for (char &c : entry_lower)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    std::vector<std::string> lines;
+    std::size_t pos = 0;
+    while (pos <= content.size()) {
+        const auto nl = content.find('\n', pos);
+        std::string line = nl == std::string::npos ? content.substr(pos) : content.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (nl != std::string::npos || !line.empty())
+            lines.push_back(std::move(line));
+        if (nl == std::string::npos)
+            break;
+        pos = nl + 1;
+    }
+    bool in_addon = false;
+    int addon_header = -1;
+    int disabled_line = -1;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const auto s = lines[i].find_first_not_of(" \t");
+        if (s == std::string::npos || lines[i][s] == ';' || lines[i][s] == '#')
+            continue;
+        if (lines[i][s] == '[') {
+            const auto e = lines[i].find(']', s + 1);
+            std::string sec = e != std::string::npos ? lines[i].substr(s + 1, e - s - 1) : std::string{};
+            for (char &c : sec)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            in_addon = (sec == "addon");
+            if (in_addon && addon_header < 0)
+                addon_header = static_cast<int>(i);
+            continue;
+        }
+        if (!in_addon)
+            continue;
+        const auto eq = lines[i].find('=');
+        if (eq == std::string::npos)
+            continue;
+        std::string key = lines[i].substr(s, eq - s);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t'))
+            key.pop_back();
+        for (char &c : key)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (key == "disabledaddons") {
+            disabled_line = static_cast<int>(i);
+            std::string val = lines[i].substr(eq + 1);
+            std::string vlower = val;
+            for (char &c : vlower)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (vlower.find(entry_lower) != std::string::npos) {
+                status_out = "REST is already listed in DisabledAddons (restart FFXIV to apply)";
+                return true;
+            }
+            if (!val.empty() && val.back() != ',')
+                val += ',';
+            val += entry;
+            lines[i] = lines[i].substr(0, eq + 1) + val;
+            break;
+        }
+    }
+    if (disabled_line < 0) {
+        if (addon_header >= 0) {
+            lines.insert(lines.begin() + addon_header + 1, "DisabledAddons=" + entry);
+        } else {
+            if (!lines.empty() && !lines.back().empty())
+                lines.emplace_back();
+            lines.emplace_back("[ADDON]");
+            lines.emplace_back("DisabledAddons=" + entry);
+        }
+    }
+    std::ofstream out(ini, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
         status_out = "Failed to write ReShade.ini (check folder permissions)";
         return false;
     }
-    status_out = "Added REST to ReShade.ini DisabledAddons — restart FFXIV to apply";
+    if (has_bom)
+        out.write("\xEF\xBB\xBF", 3);
+    for (const auto &l : lines)
+        out << l << "\r\n";
+    out.flush();
+    if (!out) {
+        status_out = "Failed to write ReShade.ini (check folder permissions)";
+        return false;
+    }
+    status_out = "Added " + entry + " to ReShade.ini DisabledAddons — restart FFXIV to apply";
     return true;
 }
 

@@ -238,18 +238,18 @@ bool Feedback::Begin(ID3D12Resource *a, ID3D12Resource *b, unsigned passes,
         msrv.Format = DXGI_FORMAT_R16_FLOAT;
         auto muav = uav;
         muav.Format = DXGI_FORMAT_R16_FLOAT;
-        // Table 0 (pass 0): t0=output(L1), t1=face_twin(F1), t2=face_mask(unused), u0=scratch, u1=face_mask
+        // Table 0 (pass 0): t0=output(L1), t1=face_twin(F1), t2=null, u0=scratch, u1=face_mask
         s.device->CreateShaderResourceView(b, &srv, handle); handle.ptr += s.stride;
         s.device->CreateShaderResourceView(s.face_twin.Get(), &srv, handle); handle.ptr += s.stride;
-        s.device->CreateShaderResourceView(s.face_mask.Get(), &msrv, handle); handle.ptr += s.stride;
+        s.device->CreateShaderResourceView(nullptr, &msrv, handle); handle.ptr += s.stride;
         s.device->CreateUnorderedAccessView(s.scratch.Get(), nullptr, &uav, handle); handle.ptr += s.stride;
         s.device->CreateUnorderedAccessView(s.face_mask.Get(), nullptr, &muav, handle); handle.ptr += s.stride;
-        // Table 1 (later passes): t0=output(Ln), t1=scratch(Ref), t2=face_mask(M), u0=face_twin, u1=face_mask(unused)
+        // Table 1 (later passes): t0=output(Ln), t1=scratch(Ref), t2=face_mask(M), u0=face_twin, u1=null
         s.device->CreateShaderResourceView(b, &srv, handle); handle.ptr += s.stride;
         s.device->CreateShaderResourceView(s.scratch.Get(), &srv, handle); handle.ptr += s.stride;
         s.device->CreateShaderResourceView(s.face_mask.Get(), &msrv, handle); handle.ptr += s.stride;
         s.device->CreateUnorderedAccessView(s.face_twin.Get(), nullptr, &uav, handle); handle.ptr += s.stride;
-        s.device->CreateUnorderedAccessView(s.face_mask.Get(), nullptr, &muav, handle); handle.ptr += s.stride;
+        s.device->CreateUnorderedAccessView(nullptr, nullptr, &muav, handle); handle.ptr += s.stride;
     }
     return true;
 }

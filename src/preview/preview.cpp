@@ -119,11 +119,14 @@ void Blit(Data& s,ID3D11DeviceContext* c,ID3D11PixelShader* ps,Texture& target,I
     Setup(s,c,w,h);c->OMSetRenderTargets(1,target.target.GetAddressOf(),nullptr);c->PSSetShader(ps,nullptr,0);c->PSSetShaderResources(0,1,&input);c->Draw(3,0);
     ID3D11ShaderResourceView* empty[6]{};c->PSSetShaderResources(0,6,empty);c->OMSetRenderTargets(0,nullptr,nullptr);
 }
-bool EnsureTaau(Slot& slot,ID3D11Device* d,UINT w,UINT h,bool inverted){
+bool EnsureTaau(Slot& slot,ID3D11Device* d,ID3D11DeviceContext* c,UINT w,UINT h,bool inverted){
     const bool hdr=xivrender::preview::main_hdr.load();
     if(slot.taau && slot.width==w && slot.height==h && slot.hdr==hdr && slot.input.texture && slot.output.texture && slot.taauHistory.texture){
         slot.inverted=inverted;return true;
     }
+    if(slot.width && !Ready(slot,c))return false;
+    slot.effects={};
+    slot.effectColour={};slot.effectDepth={};slot.effectMotion={};
     if(!slot.done){D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};if(FAILED(d->CreateQuery(&q,&slot.done)))return false;}
     slot.hdr=hdr;slot.taau=true;slot.taauHistoryValid=false;
     if(!Make(slot.input,d,w,h,slot.hdr?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_R8G8B8A8_UNORM) ||
@@ -138,17 +141,25 @@ bool EnsureTaau(Slot& slot,ID3D11Device* d,UINT w,UINT h,bool inverted){
 }
 bool CreateFeature(Data& s,Slot& slot,ID3D11DeviceContext* c,UINT w,UINT h,bool inverted){
     if(!NVNGXProxy::InitDx11(s.device.Get()) || !NVNGXProxy::D3D11_AllocateParameters() || !NVNGXProxy::D3D11_CreateFeature() || !NVNGXProxy::D3D11_EvaluateFeature())return false;
-    if(NVNGXProxy::D3D11_AllocateParameters()(&slot.params)!=NVSDK_NGX_Result_Success || !slot.params)return false;
-    D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};if(FAILED(s.device->CreateQuery(&q,&slot.done)))return false;
+    // Clear any prior TAAU fallback state/history when switching back to DLSS.
+    slot.taau=false;slot.taauHistoryValid=false;slot.taauHistory={};
+    auto cleanup_fail=[&]{
+        if(slot.handle && NVNGXProxy::D3D11_ReleaseFeature()){NVNGXProxy::D3D11_ReleaseFeature()(slot.handle);slot.handle=nullptr;}
+        if(slot.params && NVNGXProxy::D3D11_DestroyParameters()){NVNGXProxy::D3D11_DestroyParameters()(slot.params);slot.params=nullptr;}
+        slot.input={};slot.depth={};slot.motion={};slot.output={};slot.composed={};
+        return false;
+    };
+    if(NVNGXProxy::D3D11_AllocateParameters()(&slot.params)!=NVSDK_NGX_Result_Success || !slot.params)return cleanup_fail();
+    if(!slot.done){D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};if(FAILED(s.device->CreateQuery(&q,&slot.done)))return cleanup_fail();}
     auto p=slot.params;p->Set(NVSDK_NGX_Parameter_Width,w);p->Set(NVSDK_NGX_Parameter_Height,h);
     p->Set(NVSDK_NGX_Parameter_OutWidth,w*2);p->Set(NVSDK_NGX_Parameter_OutHeight,h*2);
     p->Set(NVSDK_NGX_Parameter_PerfQualityValue,int(NVSDK_NGX_PerfQuality_Value_MaxPerf));
     slot.hdr=xivrender::preview::main_hdr.load();
     p->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,int(NVSDK_NGX_DLSS_Feature_Flags_MVLowRes|NVSDK_NGX_DLSS_Feature_Flags_AutoExposure|(inverted?NVSDK_NGX_DLSS_Feature_Flags_DepthInverted:0)|(slot.hdr?NVSDK_NGX_DLSS_Feature_Flags_IsHDR:0)));
-    if(NVNGXProxy::D3D11_CreateFeature()(c,NVSDK_NGX_Feature_SuperSampling,p,&slot.handle)!=NVSDK_NGX_Result_Success)return false;
+    if(NVNGXProxy::D3D11_CreateFeature()(c,NVSDK_NGX_Feature_SuperSampling,p,&slot.handle)!=NVSDK_NGX_Result_Success)return cleanup_fail();
     if(!Make(slot.input,s.device.Get(),w,h,slot.hdr?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_R8G8B8A8_UNORM) || !Make(slot.depth,s.device.Get(),w,h,DXGI_FORMAT_R32_FLOAT) ||
        !Make(slot.motion,s.device.Get(),w,h,DXGI_FORMAT_R16G16_FLOAT) || !Make(slot.output,s.device.Get(),w*2,h*2,DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-       !Make(slot.composed,s.device.Get(),w*2,h*2,DXGI_FORMAT_R8G8B8A8_UNORM))return false;
+       !Make(slot.composed,s.device.Get(),w*2,h*2,DXGI_FORMAT_R8G8B8A8_UNORM))return cleanup_fail();
     slot.width=w;slot.height=h;slot.inverted=inverted;
     LOG_INFO("CharaView DLSS: isolated feature {}x{} -> {}x{}, main HDR {}, native alpha retained",w,h,w*2,h*2,slot.hdr);return true;
 }
@@ -170,7 +181,7 @@ void Finish(Data& s,ID3D11DeviceContext* c,ID3D11Texture2D* native,UINT w,UINT h
     }
     const bool force_taau=xivrender::preview::taau_forced.load() || !xivrender::preview::ngx_ready.load();
     Guard guard;ContextState state(s,c);if(!state){slot->valid=false;++fallbacks;return;}
-    if(slot->handle && (force_taau || slot->width!=w || slot->height!=h || slot->inverted!=s.inverted || slot->hdr!=xivrender::preview::main_hdr.load())){
+    if((slot->handle || slot->taau) && ((slot->handle && force_taau) || slot->width!=w || slot->height!=h || slot->inverted!=s.inverted || slot->hdr!=xivrender::preview::main_hdr.load())){
         if(!Ready(*slot,c)){slot->valid=false;++fallbacks;return;}if(!Release(*slot)){slot->valid=false;return;}slot->native=native;slot->lastUsed=now;
     }
     bool use_taau=force_taau;
@@ -199,7 +210,7 @@ void Finish(Data& s,ID3D11DeviceContext* c,ID3D11Texture2D* native,UINT w,UINT h
         LOG_WARN("CharaView DLSS unavailable: feature creation failed; using 2X TAAU backup");
         slot->failed=true;use_taau=true;
     }
-    if(use_taau && !EnsureTaau(*slot,s.device.Get(),w,h,s.inverted)){slot->valid=false;++fallbacks;return;}
+    if(use_taau && !EnsureTaau(*slot,s.device.Get(),c,w,h,s.inverted)){slot->valid=false;++fallbacks;return;}
     // NGX owns its compute bindings. Unbind them inside our private state
     // before reading/writing the same textures in fullscreen passes.
     c->ClearState();
@@ -234,7 +245,7 @@ void Finish(Data& s,ID3D11DeviceContext* c,ID3D11Texture2D* native,UINT w,UINT h
             s.diag.retry_attempts=std::min(slot->retry.attempts,slot->retry.max_attempts);
             s.diag.max_retries=slot->retry.max_attempts;s.diag.retries_exhausted=slot->retry.exhausted();
             ++fallbacks;LOG_WARN("CharaView DLSS evaluate {:X}; switching to 2X TAAU backup",UINT(result));slot->failed=true;
-            use_taau=EnsureTaau(*slot,s.device.Get(),w,h,s.inverted);
+            use_taau=EnsureTaau(*slot,s.device.Get(),c,w,h,s.inverted);
         }
     }
     if(use_taau){
@@ -378,10 +389,10 @@ void Draw(ID3D11DeviceContext* c,const std::function<void()>& draw){
         if(count!=1 || vp.Width!=desc.Width || vp.Height!=desc.Height){lock.unlock();draw();return;}
         if(!s.building){
             s.building=true;s.prepassSeen=depthWrites && freshDepth;s.motion=false;s.cameraCaptured=false;s.width=desc.Width;s.height=desc.Height;++s.serial;
-            s.requested=std::any_of(s.slots.begin(),s.slots.end(),[&](const Slot& slot){return slot.native && !slot.failed && now-slot.lastUsed<250;});
+            s.requested=std::any_of(s.slots.begin(),s.slots.end(),[&](const Slot& slot){return slot.native && (slot.taau || !slot.failed || xivrender::preview::taau_forced.load() || !xivrender::preview::ngx_ready.load()) && now-slot.lastUsed<250;});
             // Bootstrap and all failed feature paths keep native rasterisation
-            // unchanged. Start temporal jitter only after NGX has evaluated.
-            const bool historyReady=std::any_of(s.slots.begin(),s.slots.end(),[](const Slot& slot){return slot.valid && !slot.failed;});
+            // unchanged. Start temporal jitter only after NGX or TAAU has evaluated.
+            const bool historyReady=std::any_of(s.slots.begin(),s.slots.end(),[](const Slot& slot){return slot.valid && (slot.taau || !slot.failed);});
             const bool running=FfxivPreviewRaster::CanJitter(s.requested,historyReady,freshDepth,depthWrites);
             // All previews in one real frame share the phase. Advancing once
             // per portrait can otherwise make each view sample only a subset

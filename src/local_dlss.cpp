@@ -22,6 +22,7 @@ std::wstring local_path, cache_path;
 bool started = false, setting_hook = false;
 std::string initial_status;
 thread_local bool inside = false;
+thread_local unsigned filter_bypass_depth = 0;
 
 // Compare path components in place. This also runs on third-party loader
 // threads, whose remaining stack can be much smaller than the game's.
@@ -68,7 +69,8 @@ NTSTATUS NTAPI load(PWSTR search, PULONG flags, PUNICODE_STRING name, PHANDLE mo
 NvAPI_Status __cdecl get_setting(NvDRSSessionHandle session, NvDRSProfileHandle profile,
                                   NvU32 id, NVDRS_SETTING *value) {
     const auto result = original_setting(session, profile, id, value);
-    if (active.load(std::memory_order_acquire) && filter_sr_setting(result, id, value)) ++filtered;
+    if (!filter_bypass_depth && active.load(std::memory_order_acquire) && filter_sr_setting(result, id, value))
+        ++filtered;
     return result;
 }
 bool local_identity(const std::filesystem::path &path) {
@@ -164,6 +166,8 @@ bool start(const std::filesystem::path &local, const std::filesystem::path &cach
     return true;
 }
 void stop() noexcept { active = false; }
+FilterBypassGuard::FilterBypassGuard() noexcept { ++filter_bypass_depth; }
+FilterBypassGuard::~FilterBypassGuard() noexcept { --filter_bypass_depth; }
 std::string status() {
     return initial_status + "; redirected=" + std::to_string(redirected.load()) +
         "; failed=" + std::to_string(failed.load()) + "; last loader status=" + std::to_string(last_error.load()) +
