@@ -131,19 +131,25 @@ float PS(float4 pos:SV_Position):SV_Target {
             if (FAILED(D3DCompile(code, sizeof(code), nullptr, nullptr, nullptr, "VS", "vs_5_0",
                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &error)) ||
                 FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr,
-                                                  &vs)))
+                                                  &vs))) {
+                Reset();
                 return false;
+            }
             blob.Reset();
             if (FAILED(D3DCompile(code, sizeof(code), nullptr, nullptr, nullptr, "PS", "ps_5_0",
                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &error)) ||
                 FAILED(
-                    device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &ps)))
+                    device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &ps))) {
+                Reset();
                 return false;
+            }
             D3D11_BUFFER_DESC cb{};
             cb.ByteWidth = 32;
             cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            if (FAILED(device->CreateBuffer(&cb, nullptr, &constants)))
+            if (FAILED(device->CreateBuffer(&cb, nullptr, &constants))) {
+                Reset();
                 return false;
+            }
         }
         if (!vs || !ps || !constants)
             return false;

@@ -418,9 +418,14 @@ void STDMETHODCALLTYPE on_clear(ID3D11DeviceContext *c, ID3D11RenderTargetView *
 HRESULT STDMETHODCALLTYPE on_finish(ID3D11DeviceContext *c, BOOL restore, ID3D11CommandList **out) {
     Call call;
     const auto hr = originals(c).finish(c, restore, out);
-    if (FAILED(hr) || !out || !*out || (!active() && !fg_ui))
+    if (FAILED(hr))
         return hr;
     auto source = recording(c);
+    if (!out || !*out || (!active() && !fg_ui)) {
+        if (source)
+            source->graph = {};
+        return hr;
+    }
     if (!source)
         return hr;
     auto data = new Recording;

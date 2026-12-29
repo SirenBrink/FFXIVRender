@@ -307,7 +307,7 @@ struct Pipeline::Impl {
     }
     bool publish(interop::Frame &frame, std::string &error) {
         if (!bridge.Submit(frame, error)) {
-            if (!frame.completion_value && engine.HasPendingSubmission())
+            if (!frame.executed && !frame.completion_value && engine.HasPendingSubmission())
                 engine.DiscardUnsubmitted();
             return fail(error);
         }

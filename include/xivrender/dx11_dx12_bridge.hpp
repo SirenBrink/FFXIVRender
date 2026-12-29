@@ -23,6 +23,7 @@ struct Frame {
     SharedTexture colour_in, colour_out, depth, motion;
     ID3D12GraphicsCommandList *commands = nullptr;
     std::uint64_t completion_value = 0;
+    bool executed = false;
 };
 
 enum class BeginResult { Ready, Busy, Unavailable };

@@ -701,6 +701,7 @@ class Enabler final : public Backend {
         record_completion(cmd);
         if(camera_valid)camera_history.commit();
         reset_next = false;
+        prepared_current = true;
         return true;
     }
     bool enforces_output_cap() const override { return true; }
@@ -717,45 +718,63 @@ class Enabler final : public Backend {
             if (SUCCEEDED(chain->GetFullscreenState(&fullscreen, nullptr)) && !fullscreen)
                 safe_flags |= DXGI_PRESENT_ALLOW_TEARING;
         }
+        bool use_fallback = false;
         {
             std::lock_guard lock(mutex);
             auto &group = groups[current];
-            if (!was_prepared || !group.real || group.busy) {
-                // Ordinary fallback (e.g. prepare() failed or quarantined): keep
-                // presenting carrier directly instead of crashing with E_FAIL
-                // or freezing on a stale group frame.
-                if (carrier) {
-                    ComPtr<ID3D12Resource> back;
-                    if (SUCCEEDED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)))) {
-                        auto &ds = display_slots[display_cursor++ % display_slots.size()];
-                        if (SUCCEEDED(display_wait(ds.done, current_frame, 0)) &&
-                            SUCCEEDED(ds.allocator->Reset()) &&
-                            SUCCEEDED(ds.commands->Reset(ds.allocator.Get(), nullptr))) {
-                            transition(ds.commands.Get(), carrier.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                            transition(ds.commands.Get(), back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-                            ds.commands->CopyResource(back.Get(), carrier.Get());
-                            transition(ds.commands.Get(), back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-                            transition(ds.commands.Get(), carrier.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-                            if (SUCCEEDED(ds.commands->Close())) {
-                                ID3D12CommandList *list = ds.commands.Get();
-                                display_queue->ExecuteCommandLists(1, &list);
-                                ds.done = ++display_serial;
-                                display_queue->Signal(display_fence.Get(), ds.done);
-                                return chain->Present(interval, safe_flags);
-                            }
+            use_fallback = !was_prepared || !group.real || group.busy;
+            if (!use_fallback) {
+                group.produced=++serial;
+                const auto produced_result=queue->Signal(fence.Get(),group.produced);
+                if(FAILED(produced_result))return produced_result;
+                group.count = ready; group.interval = interval; group.flags = safe_flags;
+                group.frame = current_frame;
+                group.milliseconds = frame_ms;group.max_output_fps=max_output_fps;
+                group.busy = true;
+                pending.push_back(current);
+            }
+        }
+        if (use_fallback) {
+            // Drain display_loop() without holding mutex so it cannot race on
+            // display_cursor, display_slots, display_serial, display_event, or chain.
+            std::string drain_err;
+            if (!drain_output(3000, drain_err)) {
+                report_failure(drain_err);
+                return E_FAIL;
+            }
+            if (carrier) {
+                const auto prod = ++serial;
+                if (FAILED(queue->Signal(fence.Get(), prod)) ||
+                    FAILED(display_queue->Wait(fence.Get(), prod)))
+                    return E_FAIL;
+                ComPtr<ID3D12Resource> back;
+                if (SUCCEEDED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)))) {
+                    auto &ds = display_slots[display_cursor++ % display_slots.size()];
+                    if (SUCCEEDED(display_wait(ds.done, current_frame, 0)) &&
+                        SUCCEEDED(ds.allocator->Reset()) &&
+                        SUCCEEDED(ds.commands->Reset(ds.allocator.Get(), nullptr))) {
+                        transition(ds.commands.Get(), carrier.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        transition(ds.commands.Get(), back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+                        ds.commands->CopyResource(back.Get(), carrier.Get());
+                        transition(ds.commands.Get(), back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+                        transition(ds.commands.Get(), carrier.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                        if (SUCCEEDED(ds.commands->Close())) {
+                            ID3D12CommandList *list = ds.commands.Get();
+                            display_queue->ExecuteCommandLists(1, &list);
+                            ds.done = ++display_serial;
+                            if (FAILED(display_queue->Signal(display_fence.Get(), ds.done)) ||
+                                FAILED(queue->Wait(display_fence.Get(), ds.done)))
+                                return E_FAIL;
+                            const HRESULT hr = chain->Present(interval, safe_flags);
+                            if (SUCCEEDED(hr)) { ++total; last.store(1); }
+                            return hr;
                         }
                     }
                 }
-                return chain->Present(interval, safe_flags);
             }
-            group.produced=++serial;
-            const auto produced_result=queue->Signal(fence.Get(),group.produced);
-            if(FAILED(produced_result))return produced_result;
-            group.count = ready; group.interval = interval; group.flags = safe_flags;
-            group.frame = current_frame;
-            group.milliseconds = frame_ms;group.max_output_fps=max_output_fps;
-            group.busy = true;
-            pending.push_back(current);
+            const HRESULT hr = chain->Present(interval, safe_flags);
+            if (SUCCEEDED(hr)) { ++total; last.store(1); }
+            return hr;
         }
         ready = 0;
         available.notify_all();

@@ -190,8 +190,11 @@ public:
 #define XIV_NGX_OVERLOAD(T) \
     void Set(const char *key,T value) override { values_.Set(key,value); } \
     NVSDK_NGX_Result Get(const char *key,T *out) const override { \
-        const auto result=values_.Get(key,out); \
-        return result==NVSDK_NGX_Result_Success || !source_ ? result : source_->Get(key,out); }
+        if (!key || !out) return NVSDK_NGX_Result_FAIL_InvalidParameter; \
+        T local{}; \
+        const auto result=values_.Get(key,&local); \
+        if (result==NVSDK_NGX_Result_Success) { *out=local; return result; } \
+        return source_ ? source_->Get(key,out) : result; }
     XIV_NGX_OVERLOAD(unsigned long long)
     XIV_NGX_OVERLOAD(float)
     XIV_NGX_OVERLOAD(double)

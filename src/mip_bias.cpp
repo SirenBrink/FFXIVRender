@@ -13,8 +13,8 @@ struct State {
     std::recursive_mutex mutex;
     ComPtr<ID3D11DeviceContext> context;
     detail::Binder binder;
-    std::array<Set, detail::Stages> setters{};
-    std::array<Get, detail::Stages> getters{};
+    std::array<std::atomic<Set>, detail::Stages> setters{};
+    std::array<std::atomic<Get>, detail::Stages> getters{};
     std::vector<void *> targets;
     std::atomic<bool> active{false};
     std::atomic<unsigned> calls{0};
@@ -41,8 +41,8 @@ void STDMETHODCALLTYPE set_hook(ID3D11DeviceContext *context, UINT start, UINT c
     Callback entered(s.calls);
     if (s.active.load(std::memory_order_acquire))
         s.binder.Bind(Stage, context, start, count, samplers);
-    else
-        s.setters[Stage](context, start, count, samplers);
+    else if (auto fn = s.setters[Stage].load(std::memory_order_acquire))
+        fn(context, start, count, samplers);
 }
 template <unsigned Stage>
 void STDMETHODCALLTYPE get_hook(ID3D11DeviceContext *context, UINT start, UINT count,
@@ -51,8 +51,8 @@ void STDMETHODCALLTYPE get_hook(ID3D11DeviceContext *context, UINT start, UINT c
     Callback entered(s.calls);
     if (s.active.load(std::memory_order_acquire))
         s.binder.Read(Stage, context, start, count, samplers);
-    else
-        s.getters[Stage](context, start, count, samplers);
+    else if (auto fn = s.getters[Stage].load(std::memory_order_acquire))
+        fn(context, start, count, samplers);
 }
 constexpr std::array<Set, detail::Stages> set_hooks{set_hook<0>, set_hook<1>, set_hook<2>,
                                                     set_hook<3>, set_hook<4>, set_hook<5>};
@@ -72,6 +72,13 @@ bool rollback(State &s) {
         Sleep(1);
     if (s.calls.load(std::memory_order_acquire))
         return false;
+    if (!s.targets.empty()) {
+        // Brief grace period so any thread preempted between the disabled
+        // prologue and Callback entry finishes before trampolines are freed.
+        Sleep(15);
+        if (s.calls.load(std::memory_order_acquire))
+            return false;
+    }
     // If draining timed out, preserve the context, sampler references and all
     // disabled trampolines. A later lifecycle call can finish the cleanup.
     if (s.context)
@@ -129,7 +136,7 @@ bool attach(ID3D11DeviceContext *context, std::string &error) {
             return false;
         }
         s.targets.push_back(set);
-        s.setters[stage] = reinterpret_cast<Set>(original);
+        s.setters[stage].store(reinterpret_cast<Set>(original), std::memory_order_release);
         original = nullptr;
         result = MH_CreateHook(get, reinterpret_cast<void *>(get_hooks[stage]), &original);
         if (result != MH_OK) {
@@ -139,9 +146,15 @@ bool attach(ID3D11DeviceContext *context, std::string &error) {
             return false;
         }
         s.targets.push_back(get);
-        s.getters[stage] = reinterpret_cast<Get>(original);
+        s.getters[stage].store(reinterpret_cast<Get>(original), std::memory_order_release);
     }
-    s.binder.Attach(context, s.setters, s.getters);
+    std::array<Set, detail::Stages> setter_snapshot{};
+    std::array<Get, detail::Stages> getter_snapshot{};
+    for (unsigned stage = 0; stage < detail::Stages; ++stage) {
+        setter_snapshot[stage] = s.setters[stage].load(std::memory_order_acquire);
+        getter_snapshot[stage] = s.getters[stage].load(std::memory_order_acquire);
+    }
+    s.binder.Attach(context, setter_snapshot, getter_snapshot);
     // Make the complete trampoline table available before enabling any target.
     // If enabling fails, in-flight calls can still pass through these originals.
     for (auto *target : s.targets) {

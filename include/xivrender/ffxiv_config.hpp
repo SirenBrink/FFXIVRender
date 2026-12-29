@@ -76,14 +76,17 @@ inline bool parse_int_token(std::string_view sv, int &out) {
 }
 
 inline std::filesystem::path find_ffxiv_cfg_path() {
-    static std::mutex s_path_mutex;
-    static std::filesystem::path s_cached_path;
-    static bool s_resolved = false;
-    std::lock_guard lock(s_path_mutex);
-    if (s_resolved && !s_cached_path.empty()) {
+    struct PathCache {
+        std::mutex mutex;
+        std::filesystem::path cached_path;
+        bool resolved = false;
+    };
+    static auto &cache = *new PathCache{};
+    std::lock_guard lock(cache.mutex);
+    if (cache.resolved && !cache.cached_path.empty()) {
         std::error_code ec;
-        if (std::filesystem::is_regular_file(s_cached_path, ec))
-            return s_cached_path;
+        if (std::filesystem::is_regular_file(cache.cached_path, ec))
+            return cache.cached_path;
     }
     const auto free_task_mem = [](PWSTR raw) {
         if (!raw) return;
@@ -123,13 +126,13 @@ inline std::filesystem::path find_ffxiv_cfg_path() {
     std::error_code ec;
     for (const auto &c : candidates) {
         if (std::filesystem::is_regular_file(c, ec) && !ec) {
-            s_cached_path = c;
-            s_resolved = true;
-            return s_cached_path;
+            cache.cached_path = c;
+            cache.resolved = true;
+            return cache.cached_path;
         }
         ec.clear();
     }
-    s_resolved = true;
+    cache.resolved = true;
     return candidates.empty() ? std::filesystem::path{} : candidates.front();
 }
 
@@ -195,41 +198,44 @@ inline Snapshot parse_string(std::string_view text) {
 }
 
 inline Snapshot read(bool force_refresh = false) {
-    static std::mutex s_mutex;
-    static Snapshot s_cached;
-    static FILETIME s_last_write{};
-    static bool s_have_write = false;
-    static ULONGLONG s_last_stat = 0;
+    struct ReadCache {
+        std::mutex mutex;
+        Snapshot cached;
+        FILETIME last_write{};
+        bool have_write = false;
+        ULONGLONG last_stat = 0;
+    };
+    static auto &rc = *new ReadCache{};
 
-    std::lock_guard lock(s_mutex);
+    std::lock_guard lock(rc.mutex);
     const ULONGLONG now = GetTickCount64();
-    if (!force_refresh && s_last_stat != 0 && (now - s_last_stat) < 5000)
-        return s_cached;
-    s_last_stat = now;
+    if (!force_refresh && rc.last_stat != 0 && (now - rc.last_stat) < 5000)
+        return rc.cached;
+    rc.last_stat = now;
 
     const auto path = detail::find_ffxiv_cfg_path();
     if (path.empty())
-        return s_cached;
+        return rc.cached;
 
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
-        return s_cached;
+        return rc.cached;
 
-    if (!force_refresh && s_have_write && fad.ftLastWriteTime.dwLowDateTime == s_last_write.dwLowDateTime &&
-        fad.ftLastWriteTime.dwHighDateTime == s_last_write.dwHighDateTime)
-        return s_cached;
+    if (!force_refresh && rc.have_write && fad.ftLastWriteTime.dwLowDateTime == rc.last_write.dwLowDateTime &&
+        fad.ftLastWriteTime.dwHighDateTime == rc.last_write.dwHighDateTime)
+        return rc.cached;
 
     std::ifstream in(path, std::ios::binary);
     if (!in)
-        return s_cached;
+        return rc.cached;
     std::ostringstream buf;
     buf << in.rdbuf();
     Snapshot next = parse_string(buf.str());
     next.path = xivrender::utf8_path(path);
-    s_cached = std::move(next);
-    s_last_write = fad.ftLastWriteTime;
-    s_have_write = true;
-    return s_cached;
+    rc.cached = std::move(next);
+    rc.last_write = fad.ftLastWriteTime;
+    rc.have_write = true;
+    return rc.cached;
 }
 
 } // namespace xivrender::ffxiv_config

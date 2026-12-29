@@ -102,7 +102,7 @@ bool PreSr::Generate(ID3D11Device *d, Pipeline &pipeline, const FrameInput &inpu
     auto work=input;
     work.reset = !continuous || !same_crop;
     reset_transfer = work.reset;
-    if (continuous && same_crop) {
+    if (continuous && same_crop && !input.motion_jittered) {
         work.images.motion_jitter_uv_x = (previous_jitter_x - f.jitter_x) / f.output_width;
         work.images.motion_jitter_uv_y = (previous_jitter_y - f.jitter_y) / f.output_height;
     }

@@ -11,6 +11,7 @@
 #include "settings.hpp"
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
@@ -811,37 +812,33 @@ inline Report run_audit_sync(const AuditContext &ctx) {
 
 } // namespace detail
 
-// Non-blocking snapshot API: refreshes on a detached background worker so
-// NvAPI_DRS_LoadSettings + registry/file I/O never stall the Present/ImGui thread.
-inline Report audit(const AuditContext &ctx) {
-    static std::mutex s_mutex;
-    static Report s_cached;
-    static ULONGLONG s_last_tick = 0;
-    static AuditContext s_last_ctx{};
-    static std::atomic<bool> s_running{false};
+struct AuditWorker {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::thread thread;
+    Report cached;
+    ULONGLONG last_tick = 0;
+    AuditContext last_ctx{};
+    AuditContext pending_ctx{};
+    bool pending = false;
+    bool stop = false;
 
-    std::lock_guard lock(s_mutex);
-    if (s_cached.vendor_name == "Unknown" && ctx.vendor_id != 0)
-        detail::populate_vendor_tips(ctx.vendor_id, s_cached);
-
-    const ULONGLONG now = GetTickCount64();
-    const bool state_changed = ctx.vendor_id != s_last_ctx.vendor_id || ctx.fg_enabled != s_last_ctx.fg_enabled ||
-                               ctx.fg_backend != s_last_ctx.fg_backend ||
-                               ctx.has_xiv_fps_cap != s_last_ctx.has_xiv_fps_cap ||
-                               ctx.vsync_overridden != s_last_ctx.vsync_overridden ||
-                               ctx.vsync_conflict != s_last_ctx.vsync_conflict ||
-                               ctx.exclusive_fullscreen != s_last_ctx.exclusive_fullscreen ||
-                               ctx.nr_enabled != s_last_ctx.nr_enabled ||
-                               ctx.hdr_enabled != s_last_ctx.hdr_enabled ||
-                               ctx.dlss_enabled != s_last_ctx.dlss_enabled ||
-                               ctx.live_upscaler_mode != s_last_ctx.live_upscaler_mode ||
-                               ctx.live_drs_enabled != s_last_ctx.live_drs_enabled;
-    const bool need_refresh = ctx.force_refresh || state_changed || s_last_tick == 0 || (now - s_last_tick) >= 10000;
-    if (need_refresh && !s_running.exchange(true, std::memory_order_acq_rel)) {
-        s_last_tick = now;
-        s_last_ctx = ctx;
-        const AuditContext job = ctx;
-        std::thread([job] {
+    void ensure_started() {
+        if (!thread.joinable() && !stop) {
+            thread = std::thread([this] { run(); });
+        }
+    }
+    void run() {
+        for (;;) {
+            AuditContext job;
+            {
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [this] { return stop || pending; });
+                if (stop)
+                    return;
+                job = pending_ctx;
+                pending = false;
+            }
             Report next;
             try {
                 next = detail::run_audit_sync(job);
@@ -850,13 +847,65 @@ inline Report audit(const AuditContext &ctx) {
                 detail::populate_vendor_tips(job.vendor_id, next);
             }
             {
-                std::lock_guard guard(s_mutex);
-                s_cached = std::move(next);
+                std::lock_guard lock(mutex);
+                cached = std::move(next);
             }
-            s_running.store(false, std::memory_order_release);
-        }).detach();
+        }
     }
-    return s_cached;
+    void shutdown() {
+        std::thread to_join;
+        {
+            std::lock_guard lock(mutex);
+            stop = true;
+            pending = false;
+            to_join = std::move(thread);
+        }
+        cv.notify_all();
+        if (to_join.joinable())
+            to_join.join();
+    }
+};
+
+inline AuditWorker &worker() {
+    static auto *w = new AuditWorker{};
+    return *w;
+}
+
+inline void shutdown() {
+    worker().shutdown();
+}
+
+// Non-blocking snapshot API: refreshes on a single joinable background worker so
+// NvAPI_DRS_LoadSettings + registry/file I/O never stall the Present/ImGui thread
+// and shutdown() cleanly joins before DLL unload or process exit.
+inline Report audit(const AuditContext &ctx) {
+    auto &w = worker();
+    std::lock_guard lock(w.mutex);
+    if (w.cached.vendor_name == "Unknown" && ctx.vendor_id != 0)
+        detail::populate_vendor_tips(ctx.vendor_id, w.cached);
+
+    const ULONGLONG now = GetTickCount64();
+    const bool state_changed = ctx.vendor_id != w.last_ctx.vendor_id || ctx.fg_enabled != w.last_ctx.fg_enabled ||
+                               ctx.fg_backend != w.last_ctx.fg_backend ||
+                               ctx.has_xiv_fps_cap != w.last_ctx.has_xiv_fps_cap ||
+                               ctx.vsync_overridden != w.last_ctx.vsync_overridden ||
+                               ctx.vsync_conflict != w.last_ctx.vsync_conflict ||
+                               ctx.exclusive_fullscreen != w.last_ctx.exclusive_fullscreen ||
+                               ctx.nr_enabled != w.last_ctx.nr_enabled ||
+                               ctx.hdr_enabled != w.last_ctx.hdr_enabled ||
+                               ctx.dlss_enabled != w.last_ctx.dlss_enabled ||
+                               ctx.live_upscaler_mode != w.last_ctx.live_upscaler_mode ||
+                               ctx.live_drs_enabled != w.last_ctx.live_drs_enabled;
+    const bool need_refresh = ctx.force_refresh || state_changed || w.last_tick == 0 || (now - w.last_tick) >= 10000;
+    if (need_refresh && !w.stop) {
+        w.last_tick = now;
+        w.last_ctx = ctx;
+        w.pending_ctx = ctx;
+        w.pending = true;
+        w.ensure_started();
+        w.cv.notify_one();
+    }
+    return w.cached;
 }
 
 } // namespace xivrender::system_audit

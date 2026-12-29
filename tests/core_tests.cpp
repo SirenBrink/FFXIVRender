@@ -4,6 +4,7 @@
 #include "xivrender/frame_pacing.hpp"
 #include "xivrender/lightwarden_compat.hpp"
 #include "xivrender/nr_shortcut.hpp"
+#include "xivrender/pointer_lease.hpp"
 #include "xivrender/policies.hpp"
 #include "xivrender/utf8_path.hpp"
 
@@ -480,6 +481,45 @@ int main() {
             const auto dev_removed = xivrender::diagnose_failure("D3D12 device removed during reset", 0x887a0005u);
             check(dev_removed.category == xivrender::FailureCategory::TransientRuntime && dev_removed.retryable,
                   "Device removed / reset should classify as retryable TransientRuntime");
+        }
+        {
+            void *orig_fn = reinterpret_cast<void *>(0x1111);
+            void *ours_fn = reinterpret_cast<void *>(0x2222);
+            void *foreign_fn = reinterpret_cast<void *>(0x3333);
+            void *slot = orig_fn;
+            xivrender::PointerLease lease;
+            check(lease.acquire(&slot, orig_fn, ours_fn) && slot == ours_fn,
+                  "PointerLease::acquire failed");
+            // Simulate a foreign addon chaining over our slot.
+            slot = foreign_fn;
+            check(!lease.release() && lease.slot == &slot && slot == foreign_fn,
+                  "PointerLease::release must retain slot and return false when foreign hook is present");
+            // Once foreign hook unloads, release restores orig_fn and clears slot.
+            slot = ours_fn;
+            check(lease.release() && lease.slot == nullptr && slot == orig_fn,
+                  "PointerLease::release must restore original when uncontested");
+        }
+        {
+            // Complete settings profile omitting the 5 newly optional keys must load cleanly.
+            const auto legacy_path = folder / "legacy_profile.ini";
+            std::string error;
+            check(xivrender::save_settings(legacy_path, xivrender::Settings{}, error),
+                  "Failed to save baseline settings profile");
+            std::string text = read(legacy_path);
+            for (const char *drop : {"ui_scale=", "native_jitter=", "dynamic_min_factor=",
+                                     "dynamic_max_factor=", "ui_white_nits="}) {
+                auto pos = text.find(drop);
+                while (pos != std::string::npos) {
+                    auto end = text.find('\n', pos);
+                    text.erase(pos, end == std::string::npos ? text.size() - pos : end - pos + 1);
+                    pos = text.find(drop, pos);
+                }
+            }
+            write(legacy_path, text);
+            const auto loaded = xivrender::load_settings(legacy_path, true);
+            for (const auto &w : loaded.warnings)
+                check(w.find("Incomplete settings profile") == std::string::npos,
+                      "Legacy profile missing optional keys was rejected as incomplete");
         }
         check(std::filesystem::weakly_canonical(folder).parent_path() ==
                   std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()),

@@ -775,6 +775,53 @@ void run() {
         assert(actual[4 * n + (n / 2)][0] > 0.755f);
         assert(actual[4 * n + (n / 2 - 1)][0] < 0.245f);
     }
+    {
+        // SceneCut must fire on large luminance jumps even when MatchTones == Off (default),
+        // resetting stale Post-SR temporal residual history instead of carrying it across cuts.
+        constexpr unsigned n = 16;
+        using Px = std::array<float, 4>;
+        std::vector<Px> base(n * n, Px{0.05f, 0.05f, 0.05f, 1.0f});
+        std::vector<Px> ref(n * n, Px{0.05f, 0.05f, 0.05f, 1.0f});
+        std::vector<Px> edit(n * n, Px{0.20f, 0.20f, 0.20f, 1.0f});
+        std::vector<float> z_data(n * n, 0.5f);
+        std::vector<std::array<float, 2>> mv_data(n * n, {0.0f, 0.0f});
+        auto out_tex = image(device.Get(), n, n, DXGI_FORMAT_R32G32B32A32_FLOAT, n * 16, base.data(), false);
+        auto ref_tex = image(device.Get(), n, n, DXGI_FORMAT_R32G32B32A32_FLOAT, n * 16, ref.data(), false);
+        auto edit_tex = image(device.Get(), n, n, DXGI_FORMAT_R32G32B32A32_FLOAT, n * 16, edit.data(), false);
+        auto z_tex = image(device.Get(), n, n, DXGI_FORMAT_R32_FLOAT, n * 4, z_data.data(), false);
+        auto mv_tex = image(device.Get(), n, n, DXGI_FORMAT_R32G32_FLOAT, n * 8, mv_data.data(), false);
+        xivrender::nr::SourceFrame sf;
+        sf.color = out_tex.texture.Get();
+        sf.depth = z_tex.texture.Get();
+        sf.motion = mv_tex.texture.Get();
+        sf.output_width = sf.output_height = sf.guide_width = sf.guide_height = sf.motion_width = sf.motion_height = n;
+        sf.temporal_residual = true;
+        sf.history_weight = 0.85f;
+        xivrender::NeuralRenderingSettings cfg;
+        cfg.match_game_tones = xivrender::NrMatchTones::Off;
+        xivrender::nr::Images img_cut, img_fresh;
+        auto run_one = [&](xivrender::nr::Images &img, bool reset) {
+            sf.reset_residual = reset;
+            context->UpdateSubresource(out_tex.texture.Get(), 0, nullptr, base.data(), n * 16, 0);
+            context->UpdateSubresource(ref_tex.texture.Get(), 0, nullptr, ref.data(), n * 16, 0);
+            context->UpdateSubresource(edit_tex.texture.Get(), 0, nullptr, edit.data(), n * 16, 0);
+            if (!img.Composite(device.Get(), sf, n, n, ref_tex.srv.Get(), edit_tex.srv.Get(), error, &cfg))
+                throw std::runtime_error(error);
+            const auto bytes = read(device.Get(), context.Get(), out_tex.texture.Get(), 16);
+            std::vector<Px> px(n * n);
+            std::memcpy(px.data(), bytes.data(), bytes.size());
+            return px;
+        };
+        // Seed dark frame history with strong positive residual (+0.15).
+        run_one(img_cut, true);
+        // Jump to bright frame (>1.5 stops) with small negative residual (-0.02).
+        std::fill(base.begin(), base.end(), Px{0.80f, 0.80f, 0.80f, 1.0f});
+        std::fill(ref.begin(), ref.end(), Px{0.80f, 0.80f, 0.80f, 1.0f});
+        std::fill(edit.begin(), edit.end(), Px{0.78f, 0.78f, 0.78f, 1.0f});
+        const auto after_cut = run_one(img_cut, false);
+        const auto fresh = run_one(img_fresh, true);
+        assert(std::abs(after_cut[8 * n + 8][0] - fresh[8 * n + 8][0]) < 1e-4f);
+    }
 }
 } // namespace
 int main() {

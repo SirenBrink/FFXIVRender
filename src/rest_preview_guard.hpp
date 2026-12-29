@@ -20,13 +20,25 @@ inline std::atomic<bool> suppressed_for_lightwarden{false};
 inline std::atomic<int> lightwarden_on_disk{-1};
 inline std::atomic<uint64_t> suppressed{0};
 inline std::atomic<uint64_t> forwarded{0};
-inline std::atomic<uint64_t> in_flight_calls{0};
+inline std::atomic<uint64_t> rest_in_flight{0};
+inline std::atomic<uint64_t> lw_in_flight{0};
+inline std::atomic<uint64_t> export_in_flight{0};
 inline std::atomic<HMODULE> owner{nullptr};
 inline std::atomic<HMODULE> lw_owner{nullptr};
+inline thread_local unsigned tl_rest_depth=0;
+inline thread_local unsigned tl_lw_depth=0;
 
-struct InFlightGuard {
-    InFlightGuard() noexcept { in_flight_calls.fetch_add(1, std::memory_order_acquire); }
-    ~InFlightGuard() noexcept { in_flight_calls.fetch_sub(1, std::memory_order_release); }
+struct RestInFlightGuard {
+    RestInFlightGuard() noexcept { ++tl_rest_depth; rest_in_flight.fetch_add(1, std::memory_order_acq_rel); }
+    ~RestInFlightGuard() noexcept { rest_in_flight.fetch_sub(1, std::memory_order_acq_rel); --tl_rest_depth; }
+};
+struct LwInFlightGuard {
+    LwInFlightGuard() noexcept { ++tl_lw_depth; lw_in_flight.fetch_add(1, std::memory_order_acq_rel); }
+    ~LwInFlightGuard() noexcept { lw_in_flight.fetch_sub(1, std::memory_order_acq_rel); --tl_lw_depth; }
+};
+struct ExportInFlightGuard {
+    ExportInFlightGuard() noexcept { export_in_flight.fetch_add(1, std::memory_order_acq_rel); }
+    ~ExportInFlightGuard() noexcept { export_in_flight.fetch_sub(1, std::memory_order_acq_rel); }
 };
 
 inline bool addon_disabled_in_reshade_ini(const std::filesystem::path &dir, const std::string &needle_lower) {
@@ -129,17 +141,21 @@ inline std::vector<void*> callbacks;
 inline std::vector<void*> lw_callbacks;
 inline std::vector<void(*)()> resetters;
 inline std::vector<void(*)()> lw_resetters;
+inline std::vector<void*> pending_retire_rest;
+inline std::vector<void(*)()> pending_reset_rest;
+inline std::vector<void*> pending_retire_lw;
+inline std::vector<void(*)()> pending_reset_lw;
 inline std::array<void*,5> exports{};
 using Register=void(*)(reshade::addon_event,void*);
 using RegisterForAddon=void(*)(void*,reshade::addon_event,void*);
 using Overlay=void(*)(const char*,void(*)(reshade::api::effect_runtime*));
 using OverlayForAddon=void(*)(void*,const char*,void(*)(reshade::api::effect_runtime*));
 using Unregister=void(*)(void*);
-inline Register original_register=nullptr;
-inline RegisterForAddon original_register_for_addon=nullptr;
-inline Overlay original_overlay=nullptr;
-inline OverlayForAddon original_overlay_for_addon=nullptr;
-inline Unregister original_unregister=nullptr;
+inline std::atomic<Register> original_register{nullptr};
+inline std::atomic<RegisterForAddon> original_register_for_addon{nullptr};
+inline std::atomic<Overlay> original_overlay{nullptr};
+inline std::atomic<OverlayForAddon> original_overlay_for_addon{nullptr};
+inline std::atomic<Unregister> original_unregister{nullptr};
 thread_local bool in_register_event=false;
 thread_local bool in_register_overlay=false;
 
@@ -148,6 +164,11 @@ thread_local bool in_register_overlay=false;
 template<class... Args> bool foreign_device(Args...) { return false; }
 inline bool foreign_device(reshade::api::device *device) {
     return device && device->get_api() != reshade::api::device_api::d3d11;
+}
+template<class... Rest>
+inline bool foreign_device(reshade::api::effect_runtime *runtime, Rest...) {
+    return runtime && runtime->get_device() &&
+           runtime->get_device()->get_api() != reshade::api::device_api::d3d11;
 }
 inline bool module_matches_lower(void* address,const wchar_t* needle,std::atomic<HMODULE>* record=nullptr){
     HMODULE module=nullptr;wchar_t path[32768]{};
@@ -175,7 +196,7 @@ template<class R,class... A> struct Bank<R(*)(A...)>{
     inline static std::array<std::atomic<Fn>,32> originals{};
     inline static size_t count=0;
     template<size_t I> static R call(A... args){
-        InFlightGuard guard;
+        RestInFlightGuard guard;
         if(private_depth || foreign_device(args...) || lightwarden_loaded()){++suppressed;if constexpr(!std::is_void_v<R>)return R{};else return;}
         if(auto fn=originals[I].load()){++forwarded;return fn(std::forward<A>(args)...);}
         if constexpr(!std::is_void_v<R>)return R{};
@@ -205,7 +226,7 @@ template<class R,class... A> struct PreviewOnlyBank<R(*)(A...)>{
     inline static std::array<std::atomic<Fn>,16> originals{};
     inline static size_t count=0;
     template<size_t I> static R call(A... args){
-        InFlightGuard guard;
+        LwInFlightGuard guard;
         if(private_depth){++suppressed;if constexpr(!std::is_void_v<R>)return R{};else return;}
         if(auto fn=originals[I].load()){++forwarded;return fn(std::forward<A>(args)...);}
         if constexpr(!std::is_void_v<R>)return R{};
@@ -276,73 +297,115 @@ bool filter_event(reshade::addon_event event,void* callback){
     return true;
 }
 void register_event(reshade::addon_event event,void* callback){
+    ExportInFlightGuard guard;
+    auto fn=original_register.load(std::memory_order_acquire);
+    if(!fn)return;
     if(!in_register_event){
         in_register_event=true;
         const bool forward=filter_event(event,callback);
-        if(forward)original_register(event,callback);
+        if(forward)fn(event,callback);
         in_register_event=false;
         return;
     }
-    original_register(event,callback);
+    fn(event,callback);
 }
 void register_event_for_addon(void* module,reshade::addon_event event,void* callback){
+    ExportInFlightGuard guard;
+    auto fn=original_register_for_addon.load(std::memory_order_acquire);
+    if(!fn)return;
     if(!in_register_event){
         in_register_event=true;
         const bool forward=filter_event(event,callback);
-        if(forward)original_register_for_addon(module,event,callback);
+        if(forward)fn(module,event,callback);
         in_register_event=false;
         return;
     }
-    original_register_for_addon(module,event,callback);
+    fn(module,event,callback);
 }
 void register_overlay(const char* name,void(*callback)(reshade::api::effect_runtime*)){
+    ExportInFlightGuard guard;
+    auto fn=original_overlay.load(std::memory_order_acquire);
+    if(!fn)return;
     if(!in_register_overlay){
         in_register_overlay=true;
         if(from_rest(reinterpret_cast<void*>(callback))){
             if(lightwarden_loaded()){++suppressed;in_register_overlay=false;return;}
             protect<decltype(callback)>(reinterpret_cast<void*>(callback));
         }
-        original_overlay(name,callback);
+        fn(name,callback);
         in_register_overlay=false;
         return;
     }
-    original_overlay(name,callback);
+    fn(name,callback);
 }
 void register_overlay_for_addon(void* module,const char* name,void(*callback)(reshade::api::effect_runtime*)){
+    ExportInFlightGuard guard;
+    auto fn=original_overlay_for_addon.load(std::memory_order_acquire);
+    if(!fn)return;
     if(!in_register_overlay){
         in_register_overlay=true;
         if(from_rest(reinterpret_cast<void*>(callback))){
             if(lightwarden_loaded()){++suppressed;in_register_overlay=false;return;}
             protect<decltype(callback)>(reinterpret_cast<void*>(callback));
         }
-        original_overlay_for_addon(module,name,callback);
+        fn(module,name,callback);
         in_register_overlay=false;
         return;
     }
-    original_overlay_for_addon(module,name,callback);
+    fn(module,name,callback);
 }
-void drain_and_remove(std::vector<void*>& list, std::vector<void(*)()>& reset_list){
+void drain_detached(std::vector<void*>& list, std::vector<void(*)()>& reset_list,
+                    std::atomic<uint64_t>& counter, unsigned self_depth,
+                    std::vector<void*>& pending_list, std::vector<void(*)()>& pending_reset){
     for(auto target:list) MH_DisableHook(target);
-    const auto deadline=GetTickCount64()+500;
-    while(in_flight_calls.load(std::memory_order_acquire)!=0 && GetTickCount64()<deadline) Sleep(1);
-    if(in_flight_calls.load(std::memory_order_acquire)==0){
+    bool drained=false;
+    if(self_depth==0){
+        const auto deadline=GetTickCount64()+500;
+        while(counter.load(std::memory_order_acquire)!=0 && GetTickCount64()<deadline) Sleep(1);
+        drained=counter.load(std::memory_order_acquire)==0;
+    }
+    if(drained){
         for(auto target:list) MH_RemoveHook(target);
         for(auto reset:reset_list) reset();
+    } else if(!list.empty() || !reset_list.empty()){
+        std::lock_guard lock(mutex);
+        pending_list.insert(pending_list.end(),list.begin(),list.end());
+        pending_reset.insert(pending_reset.end(),reset_list.begin(),reset_list.end());
     }
-    list.clear();
 }
 void remove_callbacks(){
-    std::lock_guard lock(mutex);
-    drain_and_remove(callbacks, resetters);
-    owner=nullptr;
+    std::vector<void*> list;
+    std::vector<void(*)()> reset_list;
+    {
+        std::lock_guard lock(mutex);
+        list=std::move(callbacks);callbacks.clear();
+        reset_list=std::move(resetters);resetters.clear();
+        list.insert(list.end(),pending_retire_rest.begin(),pending_retire_rest.end());
+        pending_retire_rest.clear();
+        reset_list.insert(reset_list.end(),pending_reset_rest.begin(),pending_reset_rest.end());
+        pending_reset_rest.clear();
+        owner=nullptr;
+    }
+    drain_detached(list,reset_list,rest_in_flight,tl_rest_depth,pending_retire_rest,pending_reset_rest);
 }
 void remove_lightwarden_callbacks(){
-    std::lock_guard lock(mutex);
-    drain_and_remove(lw_callbacks, lw_resetters);
-    lw_owner=nullptr;
+    std::vector<void*> list;
+    std::vector<void(*)()> reset_list;
+    {
+        std::lock_guard lock(mutex);
+        list=std::move(lw_callbacks);lw_callbacks.clear();
+        reset_list=std::move(lw_resetters);lw_resetters.clear();
+        list.insert(list.end(),pending_retire_lw.begin(),pending_retire_lw.end());
+        pending_retire_lw.clear();
+        reset_list.insert(reset_list.end(),pending_reset_lw.begin(),pending_reset_lw.end());
+        pending_reset_lw.clear();
+        lw_owner=nullptr;
+    }
+    drain_detached(list,reset_list,lw_in_flight,tl_lw_depth,pending_retire_lw,pending_reset_lw);
 }
 void unregister_addon(void* module){
-    original_unregister(module);
+    ExportInFlightGuard guard;
+    if(auto fn=original_unregister.load(std::memory_order_acquire)) fn(module);
     if(module==owner.load())remove_callbacks();
     if(module==lw_owner.load())remove_lightwarden_callbacks();
 }
@@ -365,23 +428,33 @@ bool initialize(HMODULE host){
         reinterpret_cast<void*>(&unregister_addon),
         reinterpret_cast<void*>(&register_event_for_addon),
         reinterpret_cast<void*>(&register_overlay_for_addon)};
-    const std::array<void**,5> originals{
-        reinterpret_cast<void**>(&original_register),
-        reinterpret_cast<void**>(&original_overlay),
-        reinterpret_cast<void**>(&original_unregister),
-        reinterpret_cast<void**>(&original_register_for_addon),
-        reinterpret_cast<void**>(&original_overlay_for_addon)};
+    std::array<void*,5> trampolines{};
+    const auto store_orig=[&](size_t i,void* p){
+        switch(i){
+        case 0:original_register.store(reinterpret_cast<Register>(p),std::memory_order_release);break;
+        case 1:original_overlay.store(reinterpret_cast<Overlay>(p),std::memory_order_release);break;
+        case 2:original_unregister.store(reinterpret_cast<Unregister>(p),std::memory_order_release);break;
+        case 3:original_register_for_addon.store(reinterpret_cast<RegisterForAddon>(p),std::memory_order_release);break;
+        case 4:original_overlay_for_addon.store(reinterpret_cast<OverlayForAddon>(p),std::memory_order_release);break;
+        default:break;
+        }
+    };
     // First 3 exports are mandatory; *ForAddon hooks are optional (ReShade 6.9.1+ primary entry points).
     for(size_t i=0;i<3;++i){
-        if(MH_CreateHook(exports[i],replacements[i],originals[i])!=MH_OK){
-            for(size_t j=0;j<i;++j){MH_DisableHook(exports[j]);MH_RemoveHook(exports[j]);*originals[j]=nullptr;}
+        if(MH_CreateHook(exports[i],replacements[i],&trampolines[i])!=MH_OK){
+            for(size_t j=0;j<i;++j){MH_DisableHook(exports[j]);MH_RemoveHook(exports[j]);store_orig(j,nullptr);}
             exports={};return false;
         }
+        store_orig(i,trampolines[i]);
     }
     for(size_t i=3;i<exports.size();++i){
-        if(exports[i] && MH_CreateHook(exports[i],replacements[i],originals[i])!=MH_OK){
-            exports[i]=nullptr;
-            *originals[i]=nullptr;
+        if(exports[i]){
+            if(MH_CreateHook(exports[i],replacements[i],&trampolines[i])!=MH_OK){
+                exports[i]=nullptr;
+                store_orig(i,nullptr);
+            } else {
+                store_orig(i,trampolines[i]);
+            }
         }
     }
     bool ok=true;
@@ -391,11 +464,11 @@ bool initialize(HMODULE host){
             if(i<3){ok=false;break;}
             MH_RemoveHook(exports[i]);
             exports[i]=nullptr;
-            *originals[i]=nullptr;
+            store_orig(i,nullptr);
         }
     }
     if(!ok){
-        for(size_t i=0;i<exports.size();++i)if(exports[i]){MH_DisableHook(exports[i]);MH_RemoveHook(exports[i]);*originals[i]=nullptr;}
+        for(size_t i=0;i<exports.size();++i)if(exports[i]){MH_DisableHook(exports[i]);MH_RemoveHook(exports[i]);store_orig(i,nullptr);}
         exports={};return false;
     }
     // Pin this DLL once hooks are installed so ReShade unload never frees active trampolines.
@@ -406,8 +479,17 @@ bool initialize(HMODULE host){
 }
 void shutdown(){
     ready=false;remove_callbacks();remove_lightwarden_callbacks();
-    for(auto target:exports)if(target){MH_DisableHook(target);MH_RemoveHook(target);}
-    exports={};original_register=nullptr;original_overlay=nullptr;original_unregister=nullptr;
-    original_register_for_addon=nullptr;original_overlay_for_addon=nullptr;
+    for(auto target:exports)if(target)MH_DisableHook(target);
+    const auto deadline=GetTickCount64()+500;
+    while(export_in_flight.load(std::memory_order_acquire)!=0 && GetTickCount64()<deadline) Sleep(1);
+    if(export_in_flight.load(std::memory_order_acquire)==0){
+        for(auto target:exports)if(target)MH_RemoveHook(target);
+        exports={};
+        original_register.store(nullptr,std::memory_order_release);
+        original_overlay.store(nullptr,std::memory_order_release);
+        original_unregister.store(nullptr,std::memory_order_release);
+        original_register_for_addon.store(nullptr,std::memory_order_release);
+        original_overlay_for_addon.store(nullptr,std::memory_order_release);
+    }
 }
 }

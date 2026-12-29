@@ -208,6 +208,12 @@ void begin_effects(api::effect_runtime *runtime, api::command_list *, api::resou
     if(effects.output_sized && !effects.manual) data.output_sized_consumer=true;
     if(!automatic) return;
     if (lightwarden::present()) {
+        if (guides_enabled && data.guide_consumer) {
+            const auto native = reinterpret_cast<ID3D11Device *>(runtime->get_device()->get_native());
+            data.consumer = true;
+            if (!data.out_width || (motion_width == data.out_width && motion_height == data.out_height))
+                data.native_device = native;
+        }
         data.message = "Deferred to Lightwarden depth (Generic Depth retained)";
         return;
     }
@@ -278,6 +284,7 @@ void forget_runtime(api::effect_runtime *runtime) {
         data.image.Reset();
         data.native_device.Reset();
         data.produced = 0;
+        data.out_width = data.out_height = 0;
         data.consumer = false;
         data.message = "Waiting for a ReShade depth consumer";
     }

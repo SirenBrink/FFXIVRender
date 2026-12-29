@@ -476,11 +476,13 @@ LoadResult load_settings(const std::filesystem::path &path, bool require_complet
     // Newer optional keys may be absent in older profiles; keep defaults / base values.
     const auto optional_key = [](const auto &f) {
         return (f.section == "general" && (f.key == "ui_accent" || f.key == "ui_font" || f.key == "ui_layout" ||
-                                           f.key == "vram_emergency_mip_cap")) ||
+                                           f.key == "ui_scale" || f.key == "vram_emergency_mip_cap")) ||
+               (f.section == "dlss" && f.key == "native_jitter") ||
                (f.section == "hdr" && (f.key.starts_with("video_") || f.key == "bloom_radius" ||
-                                       f.key == "vignette_strength")) ||
+                                       f.key == "vignette_strength" || f.key == "ui_white_nits")) ||
                (f.section == "frame_generation" &&
                 (f.key == "fsr_mfg" || f.key == "force_borderless" || f.key == "override_game_vsync" ||
+                 f.key == "dynamic_min_factor" || f.key == "dynamic_max_factor" ||
                  f.key.ends_with("_hud_interpolation"))) ||
                (f.section == "neural_rendering" &&
                 (f.key.starts_with("fine_tune_") || f.key == "rcas_sharpening" ||

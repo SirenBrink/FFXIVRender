@@ -78,7 +78,8 @@ void main(
   someColor.b = dot(filterB, colorAfterLut.xyzw);
 
   float luminance = injectedData.toneMapType > 0 ? dot(someColor.xyz, float3(0.2126390059,0.7151686788,0.0721923154)) : saturate(dot(someColor.xyz, float3(0.298909992,0.586610019,0.114480004)));  // fixed from wrong BT.601 values, and removed saturate
-  float somethingFromLuminance = luminance * 0.899999976 + 0.0500000007;
+  float darkLum = saturate(luminance);
+  float somethingFromLuminance = darkLum * 0.899999976 + 0.0500000007;
   float darkFilterParam1 = max(0, 0.5 * cDarkFilterParam.y);
   float somethingFromLuminancePlusParam = somethingFromLuminance + darkFilterParam1;
   float somethingFromLuminanceMinusParam = somethingFromLuminance - darkFilterParam1;
@@ -86,8 +87,10 @@ void main(
   float someMin = min(0.949999988, somethingFromLuminancePlusParam);
   float someMinMinusSomeMax = someMin - someMax;
 
-  float r0 = max(0, cDarkFilterParam.x) - someMax;
-  r0 = saturate(r0 * (1 / someMinMinusSomeMax));
+  float darkThresh = max(0, cDarkFilterParam.x);
+  float r0 = someMinMinusSomeMax > 1e-6
+      ? saturate((darkThresh - someMax) / someMinMinusSomeMax)
+      : (somethingFromLuminance <= darkThresh ? 1.0 : 0.0);
   r0 = (r0 * -2 + 3) * (r0 * r0);
   float filterForDarkIntensity = min(1, r0);
 

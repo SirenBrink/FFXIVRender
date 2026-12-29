@@ -32,6 +32,7 @@
 #include "xivrender/trace.hpp"
 #include "xivrender/utf8_path.hpp"
 #include "xivrender/frame_pacing.hpp"
+#include "xivrender/system_audit.hpp"
 #include <windows.h>
 #include <psapi.h>
 #include <wrl/client.h>
@@ -239,7 +240,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.5.6; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.5.7; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -941,7 +942,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
     configure_logging(app().settings.logging);
     vram_guard::set_enabled(app().settings.vram_emergency_mip_cap);
     native_nr::set_root(app().root);
-    log_message("0.5.6: Deep 5-subsystem audit fixes across DLSS, HDR, Preview, Telemetry, VRAM guard, Lightwarden, REST guard, FG/Enabler/Pacing, NR/D3D12 interop, and read-only system audit");
+    log_message("0.5.7: Deep 5-subsystem audit fixes (FSR MFG Enabler, XeFG pacing/unlock, RenoDX LUT HDR dark filter, Preview TAAU/effects/queries, Video AutoHDR, HDR output locking, REST guard, system audit worker, D3D12 interop, NR SceneCut, NgxOverlay, PointerLease, settings/installer)");
     check_folder_permissions();
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");
@@ -1057,6 +1058,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE) {
     local_dlss::stop();
     vram_guard::shutdown();
     gpu_telemetry::shutdown();
+    system_audit::shutdown();
     // Do not tear down another addon's hook library or free busy trampolines.
     reshade::unregister_addon(module);
     fg::diagnostics::event("addon.shutdown.end");

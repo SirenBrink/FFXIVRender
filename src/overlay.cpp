@@ -2722,10 +2722,11 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
                                       "image remains intact.");
                     if (n.foveated) {
                         if (slider_f("Central region", &n.central_fraction, .1f, .95f, "%.2f")) {
-                            n.work_fraction = std::max(n.work_fraction, n.central_fraction + .01f);
+                            n.work_fraction = std::max({n.work_fraction, 0.25f, n.central_fraction + .01f});
                             changed = true;
                         }
-                        changed |= slider_f("Peripheral work fraction", &n.work_fraction, n.central_fraction + .01f, 1.f,
+                        const float min_work = std::max(0.25f, n.central_fraction + .01f);
+                        changed |= slider_f("Peripheral work fraction", &n.work_fraction, min_work, 1.f,
                                             "%.2f");
                         char buf[64]{};
                         std::snprintf(buf, sizeof(buf), "NR grid: %.1f%% of uniform pixels",

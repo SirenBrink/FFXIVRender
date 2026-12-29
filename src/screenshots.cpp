@@ -32,7 +32,7 @@ void request(const std::filesystem::path &source,unsigned width,unsigned height)
     try{
     if(!width||!height||width>16384||height>16384){s.message="HDR screenshot dimensions are invalid";return;}
     auto path=source.parent_path()/(source.stem().wstring()+L"-HDR.png");
-    const auto valid=[](const auto&p){return p.filename().native().size()<=255&&p.native().size()<32760;};
+    const auto valid=[](const auto&p){return p.filename().native().size()<=251&&p.native().size()<32756;};
     if(!valid(path)){s.message="HDR screenshot path is too long; original ReShade screenshot retained";return;}
     // Never overwrite an earlier capture, including before/after effect pairs.
     std::error_code error;const bool exists=std::filesystem::exists(path,error);

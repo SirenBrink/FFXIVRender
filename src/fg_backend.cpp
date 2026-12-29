@@ -199,10 +199,10 @@ class Plain final : public Backend {
         // selected controller without creating any FG resources.
         resume_latency();
         if (latency_started && latency) {
-            // Do not pass unscaled output FPS cap to a standalone latency SDK
-            // when wrapping a non-capping interpolator (e.g. classic FSR 3.1).
-            const bool output_caps = !output || output->enforces_output_cap();
-            latency->set_max_fps(output_caps ? packet.max_output_fps : 0.0f);
+            // Never forward max_output_fps to a standalone latency controller when
+            // wrapping an interpolator; either the interpolator caps outputs or
+            // output_limit handles it.
+            latency->set_max_fps(!output ? packet.max_output_fps : 0.0f);
         }
         return !output || output->prepare(cmd, packet, factor, enabled, error);
     }
@@ -347,7 +347,8 @@ class Streamline final : public Backend {
     sl::Result bind_result = sl::Result::eErrorDeviceNotCreated;
     std::uint64_t presents = 0;
     unsigned last_count = 1;
-    bool running = false, reflex_on = false, supports_dynamic = false, native_dynamic_rejected = false;
+    bool running = false, supports_dynamic = false, native_dynamic_rejected = false;
+    std::atomic<bool> reflex_on{false};
     unsigned reflex_limit_us = 0;
     std::atomic<unsigned> desired_limit_us{0};
     void set_max_fps(float fps) override {
@@ -432,7 +433,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.5.6";
+        p.engineVersion = "XIVRender-0.5.7";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -1007,15 +1008,15 @@ class Streamline final : public Backend {
         if(!DlssgPresetCache::Ensure()) { error=DlssgPresetCache::UnavailableReason(); return false; }
         auto changed=DlssgPreset::Apply(requested,[&] {
             sl::DLSSGOptions off{}; off.mode=sl::DLSSGMode::eOff;
-            return set && set(viewport,off)==sl::Result::eOk;
-        },[&] { return free_resources && free_resources(sl::kFeatureDLSS_G,viewport)==sl::Result::eOk; });
+            return !have_options || (set && set(viewport,off)==sl::Result::eOk);
+        },[&] { return !have_options || (free_resources && free_resources(sl::kFeatureDLSS_G,viewport)==sl::Result::eOk); });
         if(changed==DlssgPreset::Change::RestartRequired) { error="Native preset reset failed; restart required"; return false; }
         have_options=false; have_previous=false; running=false;
         diagnostics::event("dlssg.preset",0,requested);
         return true;
     }
     bool enforces_output_cap() const override {
-        return reflex_on;
+        return reflex_on.load(std::memory_order_acquire);
     }
     bool native_dynamic_supported() const override {
         return supports_dynamic && !native_dynamic_rejected;
@@ -1050,13 +1051,24 @@ class Xe final : public Backend {
     decltype(&xellAddMarkerData) mark = nullptr;
     decltype(&xellSetSleepMode) sleep_mode = nullptr;
     std::atomic<bool> latency_on{false};
+    std::atomic<unsigned> active_latency_calls{0};
+    struct LatencyCallGuard {
+        std::atomic<unsigned> &counter;
+        explicit LatencyCallGuard(std::atomic<unsigned> &c) noexcept : counter(c) {
+            counter.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~LatencyCallGuard() noexcept {
+            counter.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    };
     // Simulation/render phases may overlap. Retain a small set of completed
     // sleeps rather than only the newest ID, and invalidate it after stop.
     std::array<std::atomic<std::uint64_t>, 64> slept_frames{};
     std::atomic<std::uint32_t> latency_epoch{1};
     bool unlocked = false;
     bool pacing_installed = false;
-    bool pacing_active = false;
+    std::atomic<bool> pacing_active{false};
+    float last_max_output_fps = 0.0f;
     bool ui_comp_enabled = true;
     bool exclusive_fullscreen = false;
     ULONGLONG last_fullscreen_check = 0;
@@ -1287,15 +1299,19 @@ class Xe final : public Backend {
         }
         // Intel can still present the old burst during its count call. Only
         // publish the new factor's output interval once that call has returned.
-        // On a dynamic factor-change frame with no output cap, keep the existing
-        // pacing interval rather than toggling it through 0 (which would wipe
-        // the 15-frame period median and trigger recovery twice).
+        // On a dynamic factor-change frame, immediately rescale using the
+        // pre-reset source_ms with the new factor so upshifts never leave a
+        // stale lower-factor interval active. Also ensure clearing max_output_fps
+        // to 0 always updates the limiter even when source_ms == 0.
         if (!active)
             xefg_set_output_limit(0, 0, configured_factor);
-        else if (!factor_changed && source_ms > 0)
+        else if (factor_changed)
             xefg_set_output_limit(p.max_output_fps, source_ms, configured_factor);
-        else if (p.max_output_fps > 0)
-            xefg_set_output_limit(p.max_output_fps, factor_changed ? 0 : source_ms, configured_factor);
+        else if (source_ms > 0 || p.max_output_fps != last_max_output_fps)
+            xefg_set_output_limit(p.max_output_fps, source_ms, configured_factor);
+        else if (p.max_output_fps <= 0)
+            xefg_set_output_limit(0, 0, configured_factor);
+        last_max_output_fps = active ? p.max_output_fps : 0.0f;
         const bool want_ui_comp = !p.hud_interpolation;
         bool ui_mode_changed = false;
         if (ui_comp && ui_comp_enabled != want_ui_comp) {
@@ -1423,6 +1439,7 @@ class Xe final : public Backend {
         // With XeFG, prepare() owns the private DX12 submission boundary.
         // Standalone XeLL keeps the ordinary caller-supplied marker sequence.
         if (m == XELL_RENDERSUBMIT_START && context) return;
+        LatencyCallGuard guard(active_latency_calls);
         if (mark && m < 7 && latency_on.load(std::memory_order_acquire) && slept(id)) {
             const auto result = mark(latency, unsigned(id), static_cast<xell_latency_marker_type_t>(m));
             if (result != XELL_RESULT_SUCCESS)
@@ -1431,6 +1448,7 @@ class Xe final : public Backend {
     }
     void sleep(std::uint64_t id) override {
         const auto epoch = latency_epoch.load(std::memory_order_acquire);
+        LatencyCallGuard guard(active_latency_calls);
         if (do_sleep && latency_on.load(std::memory_order_acquire)) {
             const auto result = do_sleep(latency, unsigned(id));
             if (result != XELL_RESULT_SUCCESS) {
@@ -1462,15 +1480,18 @@ class Xe final : public Backend {
         return true;
     }
     void stop() override {
-        if (pacing_active) {
-            pacing_active = false;
+        if (pacing_active.exchange(false, std::memory_order_acq_rel)) {
             xefg_request_pacing_recovery();
         }
+        last_max_output_fps = 0.0f;
         xefg_set_output_limit(0);
         latency_on.store(false, std::memory_order_release);
         latency_epoch.fetch_add(1, std::memory_order_acq_rel);
         for (auto &frame : slept_frames)
             frame.store(0, std::memory_order_release);
+        const auto deadline = GetTickCount64() + 100;
+        while (active_latency_calls.load(std::memory_order_acquire) != 0 && GetTickCount64() < deadline)
+            Sleep(1);
         if (enable) {
             const auto result = enable(context, 0);
             diagnostics::event(result == XEFG_SWAPCHAIN_RESULT_SUCCESS ? "xefg.stop" : "api.failure", 0,
@@ -1484,7 +1505,7 @@ class Xe final : public Backend {
         }
     }
     bool enforces_output_cap() const override {
-        return context != nullptr && pacing_active;
+        return context != nullptr && pacing_installed && pacing_active.load(std::memory_order_acquire);
     }
     unsigned maximum() const override {
         return limit;
@@ -1514,6 +1535,16 @@ class Fsr final : public Backend {
     bool native_latency = true;
     std::string latency_failure;
     std::atomic<bool> latency_on{false};
+    std::atomic<unsigned> active_latency_calls{0};
+    struct LatencyCallGuard {
+        std::atomic<unsigned> &counter;
+        explicit LatencyCallGuard(std::atomic<unsigned> &c) noexcept : counter(c) {
+            counter.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~LatencyCallGuard() noexcept {
+            counter.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    };
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     std::uint64_t sdk_frame = 0;
     PresentationCount presented;
@@ -1792,7 +1823,7 @@ class Fsr final : public Backend {
         c.frameGenerationCallbackUserContext = this;
         c.frameID = frame;
         c.generationRect = {0, 0, int(p.width), int(p.height)};
-        c.HUDLessColor = p.hud_interpolation ? FfxApiResource{}
+        c.HUDLessColor = (!active || p.hud_interpolation) ? FfxApiResource{}
                                              : ffxApiGetResourceDX12(p.hudless, FFX_API_RESOURCE_STATE_COMMON);
         last_configuration = c;
         if (configure_context(&model, &c.header) != FFX_API_RETURN_OK) {
@@ -1808,6 +1839,7 @@ class Fsr final : public Backend {
             return false;
         }
     configured_ok:
+        set_max_fps(active ? p.max_output_fps : 0.0f);
         if (!active)
             return true;
         ffxDispatchDescFrameGenerationPrepareV2 d{};
@@ -1818,7 +1850,6 @@ class Fsr final : public Backend {
         d.jitterOffset = {p.jitter_x, p.jitter_y};
         d.motionVectorScale = {1, 1};
         d.frameTimeDelta = std::isfinite(p.milliseconds) ? std::clamp(p.milliseconds, 0.1f, 250.0f) : 16.67f;
-        set_max_fps(p.max_output_fps);
         const bool ui_mode_changed = ui_mode_known && last_hud_interpolation != p.hud_interpolation;
         ui_mode_known = true;
         last_hud_interpolation = p.hud_interpolation;
@@ -1851,10 +1882,12 @@ class Fsr final : public Backend {
         return true;
     }
     void marker(unsigned m, std::uint64_t) override {
+        LatencyCallGuard guard(active_latency_calls);
         if (anti_lag && m == 3 && latency_on.load(std::memory_order_acquire))
             AMD::AntiLag2DX12::MarkEndOfFrameRendering(&lag);
     }
     void sleep(std::uint64_t) override {
+        LatencyCallGuard guard(active_latency_calls);
         if (anti_lag && latency_on.load(std::memory_order_acquire))
             AMD::AntiLag2DX12::Update(&lag, true, max_fps_cap.load(std::memory_order_acquire));
     }
@@ -1888,6 +1921,9 @@ class Fsr final : public Backend {
                                int(result), 0, 0, 0, "ffxConfigure(frameGenerationEnabled=false)");
         }
         if (anti_lag) {
+            const auto deadline = GetTickCount64() + 100;
+            while (active_latency_calls.load(std::memory_order_acquire) != 0 && GetTickCount64() < deadline)
+                Sleep(1);
             AMD::AntiLag2DX12::Update(&lag, false, 0);
             if (chain) {
                 struct Data {

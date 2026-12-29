@@ -21,8 +21,8 @@ thread_local std::string setup_failure;
 bool is_hdr_format(DXGI_FORMAT format) {
     return format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
-void apply_borderless_window(HWND window) {
-    if (!window || !IsWindow(window))
+void apply_borderless_window(HWND window, bool activate_zorder = true) {
+    if (!window || !IsWindow(window) || IsIconic(window) || !IsWindowVisible(window))
         return;
     const HMONITOR mon = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
@@ -42,8 +42,11 @@ void apply_borderless_window(HWND window) {
             SetWindowLongPtrW(window, GWL_STYLE, want_style);
         if (ex != want_ex)
             SetWindowLongPtrW(window, GWL_EXSTYLE, want_ex);
-        SetWindowPos(window, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+        const UINT swp_flags = activate_zorder
+            ? (SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS)
+            : (SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+        SetWindowPos(window, activate_zorder ? HWND_TOP : nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     swp_flags);
     }
 }
 HRESULT fail(HRESULT hr, const char *where) {
@@ -280,7 +283,6 @@ class Output final : public IDXGISwapChain4 {
                 chain->SetFullscreenState(FALSE, nullptr);
                 logical.Windowed = TRUE;
             }
-            apply_borderless_window(logical.OutputWindow);
         }
         display_probe.poll(logical.OutputWindow);
         if (generator) {
@@ -490,6 +492,14 @@ class Output final : public IDXGISwapChain4 {
     HRESULT STDMETHODCALLTYPE Present(UINT sync, UINT flags) override {
         fg::diagnostics::Scope phase("output.present");
         const auto preparation_started = fg::TimingClock::now();
+        if (fg::options().force_borderless && !(flags & DXGI_PRESENT_TEST)) {
+            HWND hwnd = nullptr;
+            {
+                std::lock_guard hwnd_lock(output_mutex);
+                hwnd = logical.OutputWindow;
+            }
+            apply_borderless_window(hwnd, false);
+        }
         auto presentation =
             generator ? generator->lock_presentation() : std::unique_lock<std::recursive_mutex>{};
         d3d11_work::Guard context_owner;
@@ -517,9 +527,15 @@ class Output final : public IDXGISwapChain4 {
             return fg && (fg == logical.OutputWindow || IsChild(logical.OutputWindow, fg) ||
                           GetWindow(fg, GW_OWNER) == logical.OutputWindow);
         };
-        const auto hr = generator
-                            ? generator->present(sync, flags, is_focused(), release_render_context)
-                            : chain->Present(sync, flags);
+        HRESULT hr = S_OK;
+        if (generator) {
+            hr = generator->present(sync, flags, is_focused(), release_render_context);
+        } else {
+            ComPtr<IDXGISwapChain4> local_chain = chain;
+            context_owner.lock.unlock();
+            lock.unlock();
+            hr = local_chain->Present(sync, flags);
+        }
         if (!sealed && !(flags & DXGI_PRESENT_TEST) && SUCCEEDED(hr))
             finish_frame();
         return hr;
@@ -527,6 +543,14 @@ class Output final : public IDXGISwapChain4 {
     HRESULT STDMETHODCALLTYPE Present1(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS *) override {
         fg::diagnostics::Scope phase("output.present1");
         const auto preparation_started = fg::TimingClock::now();
+        if (fg::options().force_borderless && !(flags & DXGI_PRESENT_TEST)) {
+            HWND hwnd = nullptr;
+            {
+                std::lock_guard hwnd_lock(output_mutex);
+                hwnd = logical.OutputWindow;
+            }
+            apply_borderless_window(hwnd, false);
+        }
         auto presentation =
             generator ? generator->lock_presentation() : std::unique_lock<std::recursive_mutex>{};
         d3d11_work::Guard context_owner;
@@ -551,9 +575,15 @@ class Output final : public IDXGISwapChain4 {
             return fg && (fg == logical.OutputWindow || IsChild(logical.OutputWindow, fg) ||
                           GetWindow(fg, GW_OWNER) == logical.OutputWindow);
         };
-        const auto hr = generator
-                            ? generator->present(sync, flags, is_focused(), release_render_context)
-                            : chain->Present1(sync, flags, &full);
+        HRESULT hr = S_OK;
+        if (generator) {
+            hr = generator->present(sync, flags, is_focused(), release_render_context);
+        } else {
+            ComPtr<IDXGISwapChain4> local_chain = chain;
+            context_owner.lock.unlock();
+            lock.unlock();
+            hr = local_chain->Present1(sync, flags, &full);
+        }
         if (!sealed && !(flags & DXGI_PRESENT_TEST) && SUCCEEDED(hr))
             finish_frame();
         return hr;
@@ -625,6 +655,9 @@ class Output final : public IDXGISwapChain4 {
         }
         UINT private_flags = flags;
         DXGI_FORMAT target_format = output_format;
+        const bool ext_hdr_changed =
+            generator && (is_hdr_format(next.BufferDesc.Format) != is_hdr_format(logical.BufferDesc.Format));
+        const bool next_ext_hdr = is_hdr_format(next.BufferDesc.Format);
         if (generator) {
             // Provider chains can require immutable creation flags (notably
             // Enabler's waitable swapchain). Preserve the actual chain's flags
@@ -632,6 +665,14 @@ class Output final : public IDXGISwapChain4 {
             DXGI_SWAP_CHAIN_DESC1 actual{};
             hr = chain->GetDesc1(&actual);
             if (SUCCEEDED(hr)) private_flags = actual.Flags;
+            if (ext_hdr_changed) {
+                const auto cfg = options();
+                target_format = next_ext_hdr
+                    ? next.BufferDesc.Format
+                    : (cfg.enabled ? (cfg.output == HdrOutput::ScRgb16Float ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                                                           : DXGI_FORMAT_R10G10B10A2_UNORM)
+                                   : DXGI_FORMAT_R8G8B8A8_UNORM);
+            }
         } else {
             if (!is_hdr || is_hdr_format(next.BufferDesc.Format))
                 target_format = next.BufferDesc.Format;
@@ -653,6 +694,8 @@ class Output final : public IDXGISwapChain4 {
             return hr;
         }
         if (generator) {
+            if (ext_hdr_changed)
+                generator->set_external_hdr(next_ext_hdr, next.BufferDesc.Format, target_format);
             std::string error;
             if (!generator->resize(w, h, error)) {
                 fg::report(error);
@@ -738,7 +781,9 @@ class Output final : public IDXGISwapChain4 {
             logical.Windowed = TRUE;
             lock.unlock();
             context_owner.lock.unlock();
-            apply_borderless_window(hwnd);
+            if (presentation.owns_lock())
+                presentation.unlock();
+            apply_borderless_window(hwnd, true);
             return S_OK;
         }
         if (generator) {
@@ -945,23 +990,31 @@ bool eligible(IUnknown *d, HWND window, const DXGI_SWAP_CHAIN_DESC &desc, ComPtr
 HRESULT wrap(IDXGISwapChain *raw, IDXGISwapChain *sdr, std::unique_ptr<CarrierWindow> &host, ID3D11Device *d,
              const DXGI_SWAP_CHAIN_DESC &desc, IDXGISwapChain **out,
              std::unique_ptr<fg::Presenter> generator = {}) {
-    ComPtr<IDXGISwapChain4> chain;
-    if (FAILED(raw->QueryInterface(IID_PPV_ARGS(&chain))))
-        return E_NOINTERFACE;
     const bool owns_generator = (generator != nullptr);
+    const auto drop_caller_raw = [&] {
+        if (owns_generator && out && *out == raw) {
+            raw->Release();
+            *out = nullptr;
+        }
+    };
+    ComPtr<IDXGISwapChain4> chain;
+    if (FAILED(raw->QueryInterface(IID_PPV_ARGS(&chain)))) {
+        drop_caller_raw();
+        return E_NOINTERFACE;
+    }
     auto *proxy =
         new (std::nothrow) Output(chain.Get(), sdr, std::move(host), d, desc, std::move(generator));
-    if (!proxy)
+    if (!proxy) {
+        chain.Reset();
+        drop_caller_raw();
         return E_OUTOFMEMORY;
+    }
     const auto hr = proxy->initialize();
     if (FAILED(hr)) {
         // Release local/caller swapchain proxy references before ~Output()
         // destroys the owning fg::Presenter (prevents UAF on proxy Release).
         chain.Reset();
-        if (owns_generator && out && *out == raw) {
-            raw->Release();
-            *out = nullptr;
-        }
+        drop_caller_raw();
         proxy->Release();
         return hr;
     }

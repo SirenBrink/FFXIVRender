@@ -93,6 +93,7 @@ class Presenter {
     bool initialize(ID3D11Device *, IDXGIFactory *, HWND, const DXGI_SWAP_CHAIN_DESC &, DXGI_FORMAT,
                     std::string &, bool external_hdr = false);
     void set_external_color_space(DXGI_COLOR_SPACE_TYPE space);
+    void set_external_hdr(bool active, DXGI_FORMAT logical_format, DXGI_FORMAT output_format);
     IDXGISwapChain4 *chain() const;
     ID3D12Device *device() const {
         return device12_.Get();

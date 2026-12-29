@@ -2,6 +2,7 @@
 #include "xivrender/xefg_pacing.hpp"
 #include <array>
 #include <cstring>
+#include <mutex>
 namespace xivrender::fg {
 namespace {
 struct Patch { unsigned rva; std::vector<unsigned char> old, edit; };
@@ -11,8 +12,14 @@ const std::array<Patch, 5> patches{
      {0x1a517d, {0xbb, 3, 0, 0, 0}, {0xbb, 5, 0, 0, 0}},
      {0x1a45c2, {0xc7, 0x87, 0x6c, 1, 0, 0, 1, 0, 0, 0}, {0xc7, 0x87, 0x6c, 1, 0, 0, 5, 0, 0, 0}},
      {0x20973b, {0xb8, 1, 0, 0, 0}, {0xb8, 5, 0, 0, 0}}}};
+std::mutex g_unlock_mutex;
 HMODULE patched = nullptr;
 HMODULE paced = nullptr;
+void pin_self_module() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&pin_self_module), &self);
+}
 bool verify_xefg_runtime(HMODULE module, std::string &error) {
     if (!module) {
         error = "XeFG runtime is not loaded";
@@ -20,8 +27,10 @@ bool verify_xefg_runtime(HMODULE module, std::string &error) {
     }
     auto *base = reinterpret_cast<unsigned char *>(module);
     const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 4096)
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 4096) {
+        error = "XeFG runtime DOS header invalid";
         return false;
+    }
     const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
         nt->FileHeader.TimeDateStamp != 0x69cb0f4d || nt->OptionalHeader.SizeOfImage != 0x15ed000) {
@@ -30,13 +39,20 @@ bool verify_xefg_runtime(HMODULE module, std::string &error) {
     }
     return true;
 }
-}
-bool install_xefg_pacing(HMODULE module, std::string &error) {
+bool install_xefg_pacing_locked(HMODULE module, std::string &error) {
     if (!verify_xefg_runtime(module, error))
         return false;
-    if (paced == module)
-        return true;
     auto *base = reinterpret_cast<unsigned char *>(module);
+    if (paced != nullptr && paced != module) {
+        error = "XeFG pacing already installed for another module instance";
+        return false;
+    }
+    if (paced == module && XeFGPacing::IsInstalledFor(base))
+        return true;
+    // Pointer equality without live matching bytes indicates unload/reload at the
+    // same ASLR address; clear stale ownership before reinstalling.
+    paced = nullptr;
+    pin_self_module();
     if (!XeFGPacing::Install(base)) {
         error = "XeFG per-frame pacing could not be installed";
         return false;
@@ -44,7 +60,7 @@ bool install_xefg_pacing(HMODULE module, std::string &error) {
     paced = module;
     return true;
 }
-bool restore_xefg_pacing(HMODULE module, std::string &error) {
+bool restore_xefg_pacing_locked(HMODULE module, std::string &error) {
     if (!paced)
         return true;
     if (paced != module) {
@@ -57,6 +73,15 @@ bool restore_xefg_pacing(HMODULE module, std::string &error) {
     }
     paced = nullptr;
     return true;
+}
+}
+bool install_xefg_pacing(HMODULE module, std::string &error) {
+    std::lock_guard lock(g_unlock_mutex);
+    return install_xefg_pacing_locked(module, error);
+}
+bool restore_xefg_pacing(HMODULE module, std::string &error) {
+    std::lock_guard lock(g_unlock_mutex);
+    return restore_xefg_pacing_locked(module, error);
 }
 double xefg_render_time_ms() {
     return XeFGPacing::RenderTimeMs();
@@ -72,11 +97,27 @@ void xefg_note_factor_change() {
     XeFGPacing::NoteFactorChange();
 }
 bool unlock_xefg(HMODULE module, std::string &error) {
+    std::lock_guard lock(g_unlock_mutex);
     if (!verify_xefg_runtime(module, error))
         return false;
-    if (patched == module)
-        return true;
+    if (patched != nullptr && patched != module) {
+        error = "XeFG unlock already installed for another module instance";
+        return false;
+    }
     auto *base = reinterpret_cast<unsigned char *>(module);
+    if (patched == module) {
+        bool all_edited = true;
+        for (const auto &p : patches)
+            if (std::memcmp(base + p.rva, p.edit.data(), p.edit.size()) != 0) {
+                all_edited = false;
+                break;
+            }
+        if (all_edited)
+            return install_xefg_pacing_locked(module, error);
+        // Same ASLR base after an unload/reload: treat stale ownership as cleared.
+        patched = nullptr;
+    }
+    pin_self_module();
     const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
     const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
     // Exact build, executable section bounds and every pristine instruction are
@@ -104,7 +145,7 @@ bool unlock_xefg(HMODULE module, std::string &error) {
             return false;
         }
     }
-    if (!install_xefg_pacing(module, error)) {
+    if (!install_xefg_pacing_locked(module, error)) {
         for (const auto &p : patches)
             XeFGPacing::WriteVerified(base + p.rva, p.old.data(), unsigned(p.old.size()));
         return false;
@@ -113,10 +154,11 @@ bool unlock_xefg(HMODULE module, std::string &error) {
     return true;
 }
 bool restore_xefg(HMODULE module, std::string &error) {
+    std::lock_guard lock(g_unlock_mutex);
     if (!patched) return true;
     if (patched != module) { error = "XeFG patch owner mismatch"; return false; }
     auto *base = reinterpret_cast<unsigned char *>(module);
-    if (!restore_xefg_pacing(module, error)) return false;
+    if (!restore_xefg_pacing_locked(module, error)) return false;
     for (const auto &p : patches) {
         if (std::memcmp(base + p.rva, p.old.data(), p.old.size()) == 0) continue;
         if (std::memcmp(base + p.rva, p.edit.data(), p.edit.size()) ||

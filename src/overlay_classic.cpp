@@ -440,10 +440,11 @@ bool nr_controls(NeuralRenderingSettings &s) {
             "and residual composition use the same transform. The original DLSS image remains intact.");
     if (s.foveated) {
         if (nr_slider("Central region", s.central_fraction, .1f, .95f)) {
-            s.work_fraction = std::max(s.work_fraction, s.central_fraction + .01f);
+            s.work_fraction = std::max({s.work_fraction, 0.25f, s.central_fraction + .01f});
             changed = true;
         }
-        changed |= nr_slider("Peripheral work fraction", s.work_fraction, s.central_fraction + .01f, 1.f);
+        const float min_work = std::max(0.25f, s.central_fraction + .01f);
+        changed |= nr_slider("Peripheral work fraction", s.work_fraction, min_work, 1.f);
         ImGui::TextDisabled("NR grid: %.1f%% of uniform pixels", s.work_fraction * s.work_fraction * 100);
     }
     int reuse_interval = int(s.bottleneck_interval);
@@ -1486,7 +1487,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                                 "vignette; 1 keeps vanilla strength. Applies live in HDR and SDR.");
                     ImGui::SameLine();
                     if (ImGui::SmallButton("Reset")) {
-                        v = fallback;
+                        v = std::clamp(fallback, low, high);
                         edit = true;
                     }
                     ImGui::PopID();
@@ -1534,7 +1535,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 }
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Reset##video_peak")) {
-                    settings.hdr.video_peak_nits = std::min(1000.f, video_max);
+                    settings.hdr.video_peak_nits = std::min(600.f, video_max);
                     changed = true;
                 }
                 tooltip("Brightness of the brightest parts of a video, up to your HDR peak brightness.");

@@ -47,7 +47,7 @@ struct Bridge::Impl {
     std::vector<Slot> slots;
     Handle event;
     unsigned width = 0, height = 0, cursor = 0;
-    bool poisoned = false, reuse_surfaces = false;
+    bool poisoned = false, reuse_surfaces = false, unretired_execution = false;
 
     bool fail(const char *operation, HRESULT result, std::string &error) {
         poisoned = true;
@@ -326,6 +326,7 @@ BeginResult Bridge::TryBegin(Frame *&frame, std::string &error) {
         }
         slot.phase = Phase::Recording;
         slot.frame.completion_value = 0;
+        slot.frame.executed = false;
         slot.retired_value = 0;
         p.cursor = (index + 1) % static_cast<unsigned>(p.slots.size());
         frame = &slot.frame;
@@ -417,14 +418,18 @@ bool Bridge::Submit(Frame &frame, std::string &error) {
         return p.fail("Queue D3D12 input wait", result, error);
     ID3D12CommandList *lists[]{slot->commands.Get()};
     p.queue12->ExecuteCommandLists(1, lists);
+    frame.executed = true;
+    p.unretired_execution = true;
     const auto next_complete = p.complete.value + 1;
     result = p.queue12->Signal(p.complete.fence12.Get(), next_complete);
     if (FAILED(result)) {
         // ExecuteCommandLists already ran, so do NOT leave p.complete.value
-        // waiting on an unsignaled fence value.
+        // waiting on an unsignaled fence value, and keep p.unretired_execution
+        // true so Drain() knows an unfenced execution ran.
         slot->phase = Phase::Submitted;
         return p.fail("Signal D3D12 completion after execution", result, error);
     }
+    p.unretired_execution = false;
     p.complete.value = next_complete;
     frame.completion_value = next_complete;
     slot->phase = Phase::Submitted;
@@ -457,10 +462,11 @@ bool Bridge::EndFrame(Frame &frame, std::string &error) {
         return false;
     auto &p = *impl_;
     auto *slot = p.slot(frame, error);
-    const auto value = ++p.retire.value;
+    const auto value = p.retire.value + 1;
     const auto result = p.context11->Signal(p.retire.fence11.Get(), value);
     if (FAILED(result))
         return p.fail("Signal D3D11 consumer retirement", result, error);
+    p.retire.value = value;
     p.context11->Flush();
     slot->retired_value = value;
     slot->phase = Phase::Retiring;
@@ -483,10 +489,11 @@ bool Bridge::Abandon(Frame &frame, std::string &error) {
     const auto closed = slot->commands->Close();
     if (FAILED(closed))
         return p.fail("Close abandoned interop recording", closed, error);
-    const auto value = ++p.retire.value;
+    const auto value = p.retire.value + 1;
     const auto result = p.context11->Signal(p.retire.fence11.Get(), value);
     if (FAILED(result))
         return p.fail("Retire abandoned D3D11 writes", result, error);
+    p.retire.value = value;
     p.context11->Flush();
     slot->retired_value = value;
     slot->phase = Phase::Retiring;
@@ -508,6 +515,18 @@ bool Bridge::Drain(unsigned timeout_ms, std::string &error) {
             return false;
         }
         const auto deadline = GetTickCount64() + timeout_ms;
+        if (p.unretired_execution) {
+            const auto recovery_val = p.complete.value + 1;
+            if (SUCCEEDED(p.queue12->Signal(p.complete.fence12.Get(), recovery_val))) {
+                p.complete.value = recovery_val;
+                if (p.wait(p.complete, recovery_val, deadline, error))
+                    p.unretired_execution = false;
+            }
+            if (p.unretired_execution) {
+                error = "Interop execution retirement unknown; generation retained";
+                return false;
+            }
+        }
         return p.wait(p.producer, p.producer.value, deadline, error) &&
                p.wait(p.complete, p.complete.value, deadline, error) &&
                p.wait(p.retire, p.retire.value, deadline, error);

@@ -23,16 +23,19 @@ struct PointerLease {
         replacement = desired;
         return true;
     }
-    void release() {
+    bool release() {
         if (!slot)
-            return;
+            return true;
         DWORD protect = 0;
         if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &protect))
-            return;
-        InterlockedCompareExchangePointer(slot, original, replacement);
+            return false;
+        const auto prior = InterlockedCompareExchangePointer(slot, original, replacement);
         DWORD ignored = 0;
         VirtualProtect(slot, sizeof(void *), protect, &ignored);
+        if (prior != replacement)
+            return false;
         slot = nullptr;
+        return true;
     }
 };
 } // namespace xivrender

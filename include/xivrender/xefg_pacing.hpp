@@ -276,9 +276,14 @@ using PresentFn = int64_t (*)(void*, uint32_t, uint32_t, uint64_t, void*, void*,
 // How many real frame periods to keep for the median.
 constexpr int32_t SampleCount = 15;
 
-inline uint8_t* g_base = nullptr;
+inline std::atomic<uint8_t*> g_base{nullptr};
+inline std::atomic<uint32_t> g_inFlight{0};
+struct InFlightGuard {
+    InFlightGuard() noexcept { g_inFlight.fetch_add(1, std::memory_order_acq_rel); }
+    ~InFlightGuard() noexcept { g_inFlight.fetch_sub(1, std::memory_order_acq_rel); }
+};
 inline PresentFn g_native = nullptr;
-inline bool g_enabled = false;
+inline std::atomic<bool> g_enabled{false};
 
 // In the pinned runtime, dispatch(frame, outputs, total, ..., start, count)
 // normally generates 6X as 1+4. At 4K the second dispatch can miss the next
@@ -298,8 +303,10 @@ inline thread_local void *g_batchContext=nullptr;
 inline thread_local uint32_t g_batchFrame=0;
 inline int32_t KernelDetour(void *context,ID3D12GraphicsCommandList *commands,uint32_t frame,void *outputs,
                            uint32_t total,uint64_t timing,uint32_t history,uint32_t start,uint32_t count){
+    InFlightGuard in_flight;
     auto *caller=reinterpret_cast<uint8_t*>(_ReturnAddress());
-    if(caller==g_base+FirstKernelCallRva+sizeof(FirstKernelCall)){
+    auto *base = g_base.load(std::memory_order_acquire);
+    if(base && caller==base+FirstKernelCallRva+sizeof(FirstKernelCall)){
         g_batchContext=nullptr;
         if(g_balanceFirstBatch.load(std::memory_order_relaxed)&&total==5&&start==0&&count==1&&outputs&&commands){
             // The SDK already transitions image zero. Its output records are
@@ -322,7 +329,7 @@ inline int32_t KernelDetour(void *context,ID3D12GraphicsCommandList *commands,ui
             return result;
         }
     }
-    if(caller==g_base+SecondKernelCallRva+sizeof(SecondKernelCall)&&total==5&&start==1&&count==4&&g_batchContext==context&&g_batchFrame==frame){
+    if(base && caller==base+SecondKernelCallRva+sizeof(SecondKernelCall)&&total==5&&start==1&&count==4&&g_batchContext==context&&g_batchFrame==frame){
         g_batchContext=nullptr;
         return g_kernelNative(context,commands,frame,outputs,total,timing,history,FirstBatchCount,total-FirstBatchCount);
     }
@@ -348,14 +355,17 @@ inline WaitFn g_waitNative=nullptr;
 inline void *volatile *g_waitSlot=nullptr;
 struct PresentContext {unsigned frame=0,phase=3;int64_t started=0,helper_started=0;};
 inline thread_local PresentContext g_presentContext;
+inline int64_t NsFromQpc(int64_t delta);
 inline DWORD WINAPI OutputReadyWait(HANDLE handle,DWORD timeout){
+    InFlightGuard in_flight;
     const auto caller=reinterpret_cast<uint8_t*>(_ReturnAddress());
     LARGE_INTEGER entering;QueryPerformanceCounter(&entering);
     const auto result=::WaitForSingleObject(handle,timeout);
-    if(caller==g_base+OutputWaitReturnRva){
+    auto *base = g_base.load(std::memory_order_acquire);
+    if(base && caller==base+OutputWaitReturnRva){
         LARGE_INTEGER ready;QueryPerformanceCounter(&ready);
         const auto waited=g_presentContext.helper_started&&g_freq.QuadPart>0?
-            (ready.QuadPart-g_presentContext.helper_started)*1000000000LL/g_freq.QuadPart:0;
+            NsFromQpc(ready.QuadPart-g_presentContext.helper_started):0;
         const auto api_ms=double(ready.QuadPart-entering.QuadPart)*1000/g_freq.QuadPart;
         xivrender::fg::diagnostics::event("xefg.output.ready",g_presentContext.frame,g_presentContext.phase,waited/1e6,result,api_ms);
         if(g_outputIntervalNs.load()>0)g_nativeOutputLimit.wait(1);
@@ -533,9 +543,19 @@ inline int64_t g_statsDeadline = 0;
 
 constexpr int64_t StatsWindowNs = 5000000000LL; // 5 s
 
-inline int64_t NsFromQpc(int64_t delta) { return g_freq.QuadPart > 0 ? (delta * 1000000000LL) / g_freq.QuadPart : 0; }
+inline int64_t NsFromQpc(int64_t delta) {
+    const int64_t freq = g_freq.QuadPart;
+    if (freq <= 0) return 0;
+    if (delta < 0) return -NsFromQpc(-delta);
+    return (delta / freq) * 1000000000LL + ((delta % freq) * 1000000000LL) / freq;
+}
 
-inline int64_t QpcFromNs(int64_t ns) { return g_freq.QuadPart > 0 ? (ns * g_freq.QuadPart) / 1000000000LL : 0; }
+inline int64_t QpcFromNs(int64_t ns) {
+    const int64_t freq = g_freq.QuadPart;
+    if (freq <= 0) return 0;
+    if (ns < 0) return -QpcFromNs(-ns);
+    return (ns / 1000000000LL) * freq + ((ns % 1000000000LL) * freq) / 1000000000LL;
+}
 
 inline double MsFromQpc(int64_t qpc) { return g_freq.QuadPart > 0 ? (qpc * 1000.0) / g_freq.QuadPart : 0.0; }
 
@@ -1004,12 +1024,15 @@ inline void TryPace(void* ctx, void* arg5, void* arg6, uint64_t arg7, bool isLas
 
 inline int64_t Detour(void* ctx, uint32_t a2, uint32_t a3, uint64_t a4, void* arg5, void* arg6, uint64_t arg7)
 {
+    InFlightGuard in_flight;
     auto* caller = reinterpret_cast<uint8_t*>(_ReturnAddress());
-    const bool generated = g_enabled && (caller == g_base + PacedCallerRva || caller == g_base + LastFrameCallerRva);
-    if(generated)TryPace(ctx, arg5, arg6, arg7, caller == g_base + LastFrameCallerRva);
+    auto* base = g_base.load(std::memory_order_acquire);
+    const bool generated = g_enabled.load(std::memory_order_acquire) && base &&
+                           (caller == base + PacedCallerRva || caller == base + LastFrameCallerRva);
+    if(generated)TryPace(ctx, arg5, arg6, arg7, caller == base + LastFrameCallerRva);
     LARGE_INTEGER before, after;
     QueryPerformanceCounter(&before);
-    const auto phase=caller==g_base+0x220db2?0u:caller==g_base+PacedCallerRva?1u:caller==g_base+LastFrameCallerRva?2u:3u;
+    const auto phase = !base ? 3u : caller==base+0x220db2?0u:caller==base+PacedCallerRva?1u:caller==base+LastFrameCallerRva?2u:3u;
     const auto prior=g_presentContext;
     g_presentContext={unsigned(a4),phase,0,before.QuadPart};
     const auto result = g_native(ctx, a2, a3, a4, arg5, arg6, arg7);
@@ -1025,10 +1048,11 @@ inline int64_t Detour(void* ctx, uint32_t a2, uint32_t a3, uint64_t a4, void* ar
 // exactly once; our inserted intermediate calls invoke g_schedNative directly.
 inline bool SchedForwarder(void* ctx, void* burst, uint8_t gate, void* timing, uint32_t index)
 {
+    InFlightGuard in_flight;
     if (g_schedNative == nullptr)
         return false;
     const auto count = burst ? *reinterpret_cast<const uint64_t*>(static_cast<uint8_t*>(burst) + 8) : 0;
-    if (!g_enabled || !ctx || count < 2 || count > 5 || index != count)
+    if (!g_enabled.load(std::memory_order_acquire) || !ctx || count < 2 || count > 5 || index != count)
         return g_schedNative(ctx, burst, gate, timing, index);
 
     g_ring = static_cast<uint8_t*>(ctx) + RingOffset;
@@ -1057,6 +1081,7 @@ inline bool SchedForwarder(void* ctx, void* burst, uint8_t gate, void* timing, u
 // means the caller's contract does not differ between the two paths.
 inline void* TsDetour(void* a1, int64_t* out, void* lookup, void* timing, uint32_t index, uint32_t countPlus1)
 {
+    InFlightGuard in_flight;
     void* const result = g_tsNative(a1, out, lookup, timing, index, countPlus1);
 
     // With a GPU cadence estimate or cap, the common output gate owns spacing.
@@ -1190,13 +1215,26 @@ inline bool HookThunk(uint8_t* base, uint32_t rva, uint32_t targetRva, const uin
     return true;
 }
 
+inline bool IsInstalledFor(const uint8_t* base)
+{
+    if (!base || !g_enabled.load(std::memory_order_acquire) || g_base.load(std::memory_order_acquire) != base)
+        return false;
+    uint8_t expected[PresentThunkSize] = {0xFF, 0x25, 0, 0, 0, 0, 0xCC, 0xCC,
+                                          0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC};
+    const auto address = reinterpret_cast<uint64_t>(&Detour);
+    memcpy(expected + 6, &address, sizeof(address));
+    auto* const waitSlot = reinterpret_cast<void* const*>(base + WaitImportRva);
+    return memcmp(base + PresentThunkRva, expected, sizeof(expected)) == 0 &&
+           *waitSlot == reinterpret_cast<void*>(&OutputReadyWait);
+}
+
 // Redirects the present thunk at 0x25C0 through Detour. Safe to call more
 // than once, and a failure just leaves the provider presenting the way it
 // always did.
 inline bool Install(uint8_t* base)
 {
-    if (g_enabled)
-        return true;
+    if (g_enabled.load(std::memory_order_acquire))
+        return g_base.load(std::memory_order_acquire) == base && IsInstalledFor(base);
 
     if (base == nullptr)
         return false;
@@ -1209,7 +1247,15 @@ inline bool Install(uint8_t* base)
         return false;
     }
 
-    g_base = base;
+    if (memcmp(base+KernelThunkRva,KernelExpected,sizeof(KernelExpected))!=0||
+        memcmp(base+FirstKernelCallRva,FirstKernelCall,sizeof(FirstKernelCall))!=0||
+        memcmp(base+SecondKernelCallRva,SecondKernelCall,sizeof(SecondKernelCall))!=0)
+        return false;
+
+    if (memcmp(base+OutputWaitCallRva,OutputWaitExpected,sizeof(OutputWaitExpected))!=0)
+        return false;
+
+    g_base.store(base, std::memory_order_release);
     g_lastBurstQpc = 0;
     g_periodNs = 0;
     g_intervalQpc = 0;
@@ -1239,25 +1285,22 @@ inline bool Install(uint8_t* base)
     g_tsRebased = 0;
     g_tsClamped = 0;
     g_factorTransition.store(false, std::memory_order_relaxed);
-    if (!g_waitTimer)
-        g_waitTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     ResetStats(0);
 
     void* native = nullptr;
-
-    if(memcmp(base+KernelThunkRva,KernelExpected,sizeof(KernelExpected))!=0||
-       memcmp(base+FirstKernelCallRva,FirstKernelCall,sizeof(FirstKernelCall))!=0||
-       memcmp(base+SecondKernelCallRva,SecondKernelCall,sizeof(SecondKernelCall))!=0)return false;
-
-    if(memcmp(base+OutputWaitCallRva,OutputWaitExpected,sizeof(OutputWaitExpected))!=0)return false;
     g_waitSlot=reinterpret_cast<void *volatile *>(base+WaitImportRva);
     g_waitNative=&WaitForSingleObject;
-    if(!ReplaceWaitImport(reinterpret_cast<void*>(g_waitNative),reinterpret_cast<void*>(&OutputReadyWait)))
+    if(!ReplaceWaitImport(reinterpret_cast<void*>(g_waitNative),reinterpret_cast<void*>(&OutputReadyWait))){
+        g_base.store(nullptr, std::memory_order_release);
+        g_waitSlot = nullptr; g_waitNative = nullptr;
         return false;
+    }
 
     g_native = reinterpret_cast<PresentFn>(base + NativePresentRva);
     if (!HookThunk(base, PresentThunkRva, NativePresentRva, PresentThunkExpected, &Detour, &native)){
         RestoreWaitImport();
+        g_base.store(nullptr, std::memory_order_release);
+        g_native = nullptr; g_waitSlot = nullptr; g_waitNative = nullptr;
         return false;
     }
 
@@ -1265,11 +1308,16 @@ inline bool Install(uint8_t* base)
     g_kernelNative=reinterpret_cast<KernelFn>(base+KernelFnRva);
     if(!HookThunk(base,KernelThunkRva,KernelFnRva,KernelExpected,&KernelDetour,&native)){
         WriteVerified(base+PresentThunkRva,PresentThunkExpected,PresentThunkSize);
-        RestoreWaitImport();return false;
+        RestoreWaitImport();
+        g_base.store(nullptr, std::memory_order_release);
+        g_native = nullptr; g_kernelNative = nullptr; g_waitSlot = nullptr; g_waitNative = nullptr;
+        return false;
     }
     g_ringSnapshot = reinterpret_cast<RingSnapshotFn>(base + RingSnapshotFnRva);
+    if (!g_waitTimer)
+        g_waitTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 
-    g_enabled = true;
+    g_enabled.store(true, std::memory_order_release);
 
     XIV_XE_LOG("XeFG pacing: generated frames are paced above 2X (thunk {:#x} -> {:#x})", PresentThunkRva,
              reinterpret_cast<uint64_t>(&Detour));
@@ -1314,9 +1362,11 @@ inline bool Uninstall()
     g_balanceFirstBatch.store(false,std::memory_order_relaxed);
     g_outputIntervalNs.store(0);
     g_nativeOutputLimit.configure(0);
-    if (!g_enabled) return true;
-    const auto restore = [](uint32_t rva, const uint8_t* pristine, void* detour) {
-        auto* slot = g_base + rva;
+    if (!g_enabled.load(std::memory_order_acquire)) return true;
+    auto* const base = g_base.load(std::memory_order_acquire);
+    if (!base) return false;
+    const auto restore = [base](uint32_t rva, const uint8_t* pristine, void* detour) {
+        auto* slot = base + rva;
         if (memcmp(slot, pristine, PresentThunkSize) == 0) return true;
         uint8_t expected[PresentThunkSize] = {0xFF, 0x25, 0, 0, 0, 0, 0xCC, 0xCC,
                                             0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC};
@@ -1331,10 +1381,15 @@ inline bool Uninstall()
     okay = restore(SchedThunkRva, SchedThunkExpected, &SchedForwarder) && okay;
     okay = restore(PresentThunkRva, PresentThunkExpected, &Detour) && okay;
     if (!okay) return false;
-    g_enabled = false;
+    g_enabled.store(false, std::memory_order_release);
+    const auto deadline = GetTickCount64() + 1500;
+    while (g_inFlight.load(std::memory_order_acquire) != 0 && GetTickCount64() < deadline)
+        Sleep(1);
+    if (g_inFlight.load(std::memory_order_acquire) != 0)
+        return false;
     g_kernelNative=nullptr;
     g_batchContext=nullptr;g_batchFrame=0;
-    g_base = nullptr;
+    g_base.store(nullptr, std::memory_order_release);
     g_native = nullptr;
     g_schedNative = nullptr;
     g_tsNative = nullptr;

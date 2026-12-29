@@ -301,6 +301,7 @@ struct Presenter::Impl final : Global::Sink {
     std::uint64_t latency_frame = 0;
     std::uint64_t last_latency_present = 0;
     bool have_latency_capture = false;
+    unsigned missed_latency_captures = 0;
     bool guide_mode_known = false, variable_guides = false;
     FrameCohort cohort;
     FrameCohort::Counters reported_cohort;
@@ -639,6 +640,7 @@ struct Presenter::Impl final : Global::Sink {
         // markers, without allocating any interpolation guides or history.
         latency_frame = native.frame;
         have_latency_capture = true;
+        missed_latency_captures = 0;
         const auto input_status = [&](const char *message) {
             diagnostics::event("input", native.frame, 0, 0, 0, 0, message);
             auto &g = global();
@@ -989,10 +991,11 @@ struct Presenter::Impl final : Global::Sink {
             preset_pending=false;
             update([&](Status&s){s.applied_preset=backend->current_model_preset();s.preset_status="Preset read by NVIDIA; interpolation history reset";});
         }
-        if(provider==FrameGeneration::DlssG && !quarantined && submitted && processed_preset!=int(cfg.model_preset)) {
-            processed_preset=int(cfg.model_preset);
+        if(provider==FrameGeneration::DlssG && enabled && !quarantined && submitted && processed_preset!=int(cfg.model_preset)) {
             if(!drain(3000,error)) { report_failure(error); return E_FAIL; }
             const bool changed=backend->model_preset(cfg.model_preset,error);
+            if(changed || error.find("restart required")!=std::string::npos)
+                processed_preset=int(cfg.model_preset);
             preset_pending=changed;
             update([&](Status&s) {
                 if(changed) { s.preset_status="Preset requested; waiting for NVIDIA feature creation"; }
@@ -1128,11 +1131,6 @@ struct Presenter::Impl final : Global::Sink {
                                have_rest ? 1 : 0);
             logged_colour_route = colour_route;
         }
-        if (!ok(slot.allocator->Reset(), "FG allocator reset", error) ||
-            !ok(slot.copy_commands->Reset(slot.allocator.Get(), nullptr), "FG copy list reset", error)) {
-            report(error);
-            return E_FAIL;
-        }
         const auto serial_value = ++serial;
         if (!ok(context11->Signal(producer11.Get(), serial_value), "FG producer signal", error)) {
             report(error);
@@ -1148,6 +1146,11 @@ struct Presenter::Impl final : Global::Sink {
         ComPtr<ID3D12Resource> back;
         if (FAILED(backend->backbuffer(swapchain.Get(), back)))
             return E_FAIL;
+        if (!ok(slot.allocator->Reset(), "FG allocator reset", error) ||
+            !ok(slot.copy_commands->Reset(slot.allocator.Get(), nullptr), "FG copy list reset", error)) {
+            report(error);
+            return E_FAIL;
+        }
         const auto barrier_list = [&](ID3D12GraphicsCommandList *cl, ID3D12Resource *r,
                                       D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
             D3D12_RESOURCE_BARRIER b{};
@@ -1194,7 +1197,7 @@ struct Presenter::Impl final : Global::Sink {
         const unsigned dyn_min = std::clamp(cfg.dynamic_min_factor, 2u, dyn_max);
         packet.dynamic = fg::use_native_dynamic_fg(cfg.dynamic, backend->native_dynamic_supported(),
                                                    dyn_min, dyn_max, backend_max);
-        packet.max_output_fps = cfg.max_output_fps;
+        packet.max_output_fps = (cfg.enabled && provider != FrameGeneration::Off) ? cfg.max_output_fps : 0.0f;
         const unsigned base_target =
             cfg.max_output_fps > 0 ? std::min(cfg.target_fps, unsigned(cfg.max_output_fps)) : cfg.target_fps;
         const auto tick_now = GetTickCount64();
@@ -1267,6 +1270,14 @@ struct Presenter::Impl final : Global::Sink {
         const Packet presenting = packet;
         // Plain has no interpolation cohort: use the actual render frame,
         // rather than a newer simulation that may already be running ahead.
+        if (provider == FrameGeneration::Off) {
+            if (latency_frame == 0) {
+                if (++missed_latency_captures >= 2)
+                    have_latency_capture = false;
+            } else {
+                missed_latency_captures = 0;
+            }
+        }
         auto presenting_latency_frame = provider == FrameGeneration::Off
                                             ? (have_latency_capture ? latency_frame : simulation)
                                             : presenting.frame;
@@ -1428,14 +1439,18 @@ struct Presenter::Impl final : Global::Sink {
             ++s.real_frames;
             s.displayed = displayed_before + backend->displayed();
             const auto now = GetTickCount64();
-            const bool rate_enabled = cfg.enabled && cfg.backend == provider;
+            const bool rate_enabled = enabled && cfg.enabled && cfg.backend == provider;
+            if (!rate_enabled) {
+                last_rate_measured = false;
+                last_observed_ratio = 0;
+            }
             if (!rate_started || rate_request != rate_enabled || s.displayed < rate_displayed) {
                 rate_started = now;
                 rate_real = s.real_frames;
                 rate_displayed = s.displayed;
                 rate_request = rate_enabled;
                 s.rate_measured = false;
-            } else if (now - rate_started >= 500 && s.real_frames > rate_real) {
+            } else if (rate_enabled && now - rate_started >= 500 && s.real_frames > rate_real) {
                 const auto real = s.real_frames - rate_real, displayed = s.displayed - rate_displayed;
                 const double seconds = double(now - rate_started) / 1000;
                 s.observed_ratio = double(displayed) / double(real);
@@ -2355,5 +2370,16 @@ void Presenter::set_external_color_space(DXGI_COLOR_SPACE_TYPE space) {
     external_color_space_ = space;
     if (impl_)
         impl_->external_color_space = space;
+}
+void Presenter::set_external_hdr(bool active, DXGI_FORMAT logical_format, DXGI_FORMAT output_format) {
+    std::lock_guard presentation(presentation_mutex_);
+    auto &g = global();
+    std::lock_guard lock(g.engine_mutex);
+    external_hdr_ = active;
+    external_format_ = active ? logical_format : DXGI_FORMAT_UNKNOWN;
+    if (impl_) {
+        impl_->external_hdr = active;
+        impl_->format = output_format;
+    }
 }
 } // namespace xivrender::fg

@@ -223,16 +223,18 @@ groupshared float4 g_cut[64];
   float4 acc=g_cut[0];
   float mean=acc.y>0?acc.x/acc.y:0;
   float4 prev=SceneStateIn.Load(int3(0,0,0));
-  bool cut=(prev.w>.5 && abs(mean-prev.x)>1.5);
+  bool meanValid=(prev.w>.5);
+  bool toneWasValid=(prev.w>1.5);
+  bool cut=(meanValid && acc.y>0 && abs(mean-prev.x)>1.5);
   float toneDiff=prev.z;
-  float toneValid=prev.w;
+  float nextValid=(acc.y>0 || meanValid)?(toneWasValid?2.0:1.0):0.0;
   if(doMatch && acc.w>0) {
    float rawTone=acc.z/acc.w;
    const bool resetTone=(Temporal!=0 && HistoryValid==0) || cut;
-   toneDiff=(prev.w>.5 && !resetTone)?lerp(prev.z,rawTone,.20):rawTone;
-   toneValid=1.0;
+   toneDiff=(toneWasValid && !resetTone)?lerp(prev.z,rawTone,.20):rawTone;
+   nextValid=2.0;
   }
-  SceneStateOut[uint2(0,0)]=float4(mean,cut?1.0:0.0,toneDiff,toneValid);
+  SceneStateOut[uint2(0,0)]=float4(mean,cut?1.0:0.0,toneDiff,nextValid);
  }
 }
 [numthreads(8,8,1)] void Prepare(uint3 id:SV_DispatchThreadID) {
@@ -675,7 +677,7 @@ float3 resolve_residual(float2 uv, uint2 id) {
  }
  if(MatchTones!=0 && detail!=0 && all(isfinite(result))) {
   float4 st=SceneStateIn.Load(int3(0,0,0));
-  if(st.w>.5) {
+  if(st.w>1.5) {
    float strength=MatchTones==1?.45:(MatchTones==2?.75:1.0);
    float gain=lerp(1.0,exp2(clamp(st.z,-1.5,1.5)),strength);
    if(LinearHdr) result*=gain;

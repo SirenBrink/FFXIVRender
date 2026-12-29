@@ -129,14 +129,13 @@ void initialize(HMODULE host,const std::filesystem::path& directory){
 void configure(bool value){requested=value;}
 bool enabled(){return requested&&create&&destroy&&update&&bridge_scope&&bridge_ready&&bridge_ready();}
 bool private_call(){return nesting!=0;}
-bool active(){if(!enabled())return false;std::lock_guard lock(mutex);return current.active&&current.has_effects&&current.revision&&current.error.empty();}
+bool active(){if(!enabled())return false;std::lock_guard lock(mutex);return current.active&&current.has_effects&&current.revision;}
 bool can_render(const Owner& owner){return active()&&(!owner||owner->runtime);}
 bool needs_reset(const Owner& owner){
     if(!owner)return false;
     if(!enabled())return true;
     std::lock_guard lock(mutex);
-    if(!owner->runtime) return !current.active || !current.has_effects || owner->revision!=current.revision;
-    return !current.active || !current.has_effects || !current.error.empty() || owner->revision!=current.revision;
+    return !current.active || !current.has_effects || owner->revision!=current.revision;
 }
 void retain_for_exit(Owner& owner){
     // ReShade's destructor joins shader compilers and waits for the entire
@@ -191,8 +190,7 @@ void observe(api::effect_runtime* main){
     for(const char* key:{"ShowFPS","ShowClock","ShowFrameTime","ShowPresetName","ShowScreenshotMessage"})own["OVERLAY"][key]="0";
     for(const char* key:{"KeyOverlay","KeyScreenshot","KeyEffects","KeyReload"})own["INPUT"][key]="0,0,0,0";
     const auto p=write(preset),c=write(own);
-    if(p!=current.preset||c!=current.config){current.preset=p;current.config=c;++current.revision;}
-    current.error.clear();
+    if(p!=current.preset||c!=current.config){current.preset=p;current.config=c;++current.revision;current.error.clear();}
     }catch(...){std::lock_guard lock(mutex);current.active=false;current.error="Preview effects could not read preset/search paths; native preview retained";}
 }
 void render(Owner& owner,ID3D11Device* device,ID3D11DeviceContext* context,ID3D11Texture2D* colour,

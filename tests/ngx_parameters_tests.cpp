@@ -131,6 +131,33 @@ int main() {
     assert(parameters.Get("Unsigned",&integer)==NVSDK_NGX_Result_Success && integer==123456);
     overlay.Set("OnlyOverlay",8u);overlay.Reset();
     assert(overlay.Get("Unsigned",&integer)==NVSDK_NGX_Result_Success && integer==123456);
+    // Missing keys in NgxOverlay must not clobber the caller's default before falling through to source_.
+    struct DefaultPreservingParams final : NVSDK_NGX_Parameter {
+        void Set(const char *, unsigned long long) override {}
+        void Set(const char *, float) override {}
+        void Set(const char *, double) override {}
+        void Set(const char *, unsigned int) override {}
+        void Set(const char *, int) override {}
+        void Set(const char *, ID3D11Resource *) override {}
+        void Set(const char *, ID3D12Resource *) override {}
+        void Set(const char *, void *) override {}
+        NVSDK_NGX_Result Get(const char *, unsigned long long *) const override { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+        NVSDK_NGX_Result Get(const char *, float *) const override { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+        NVSDK_NGX_Result Get(const char *, double *) const override { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+        NVSDK_NGX_Result Get(const char *, unsigned int *) const override { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+        NVSDK_NGX_Result Get(const char *, int *) const override { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+        NVSDK_NGX_Result Get(const char *, ID3D11Resource **) const override { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+        NVSDK_NGX_Result Get(const char *, ID3D12Resource **) const override { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+        NVSDK_NGX_Result Get(const char *, void **) const override { return NVSDK_NGX_Result_FAIL_UnsupportedParameter; }
+        void Reset() override {}
+    } passthrough_source;
+    xivrender::NgxOverlay safe_overlay(&passthrough_source);
+    unsigned sentinel_u = 77u;
+    assert(safe_overlay.Get("Absent", &sentinel_u) == NVSDK_NGX_Result_FAIL_UnsupportedParameter &&
+           sentinel_u == 77u);
+    float sentinel_f = 3.5f;
+    assert(safe_overlay.Get("Absent", &sentinel_f) == NVSDK_NGX_Result_FAIL_UnsupportedParameter &&
+           sentinel_f == 3.5f);
     parameters.Reset();
     assert(owned.size() == 0 && other.size() == 1);
     missing(parameters, pointer);

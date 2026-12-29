@@ -201,16 +201,32 @@ extern "C" std::uint32_t __cdecl XIVNR_Evaluate(xivrender::nr::Session *session,
         return foreign_feature;
     if (!owned->ready)
         return invalid_argument;
-    unsigned interval=1, reset=1;
-    parameters->Get("XIVRender.BottleneckInterval",&interval);
-    parameters->Get("DLSSNR.Reset", &reset);
+    unsigned interval = 1, reset = 1;
+    {
+        unsigned tmp = 0;
+        if (parameters->Get("XIVRender.BottleneckInterval", &tmp) == NVSDK_NGX_Result_Success)
+            interval = tmp;
+        if (parameters->Get("DLSSNR.Reset", &tmp) == NVSDK_NGX_Result_Success)
+            reset = tmp;
+    }
     void *fence = nullptr;
     unsigned long long value = 0;
-    parameters->Get("XIVRender.PreviousFence", &fence);
-    parameters->Get("XIVRender.PreviousFenceValue", &value);
+    {
+        void *tmp_fence = nullptr;
+        unsigned long long tmp_val = 0;
+        if (parameters->Get("XIVRender.PreviousFence", &tmp_fence) == NVSDK_NGX_Result_Success)
+            fence = tmp_fence;
+        if (parameters->Get("XIVRender.PreviousFenceValue", &tmp_val) == NVSDK_NGX_Result_Success)
+            value = tmp_val;
+    }
     unsigned force_compute = 0, remaining = 1;
-    parameters->Get("XIVRender.RemainingPasses", &remaining);
-    parameters->Get("XIVRender.BottleneckCompute", &force_compute);
+    {
+        unsigned tmp = 0;
+        if (parameters->Get("XIVRender.RemainingPasses", &tmp) == NVSDK_NGX_Result_Success)
+            remaining = tmp;
+        if (parameters->Get("XIVRender.BottleneckCompute", &tmp) == NVSDK_NGX_Result_Success)
+            force_compute = tmp;
+    }
     reuse::begin(feature, reset != 0, force_compute != 0, interval, remaining,
                  static_cast<ID3D12Fence *>(fence), value);
     struct ReuseScope {

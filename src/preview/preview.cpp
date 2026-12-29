@@ -35,7 +35,7 @@ struct Slot {
     ComPtr<ID3D11Query> done;
     NVSDK_NGX_Parameter* params=nullptr;NVSDK_NGX_Handle* handle=nullptr;
     UINT width=0,height=0;UINT64 lastUsed=0,lastEval=0,serial=0;
-    bool valid=false,failed=false,inverted=false,hdr=false,taau=false,taauHistoryValid=false;
+    bool valid=false,failed=false,inverted=false,hdr=false,taau=false,taauHistoryValid=false,queryPending=false;
     xivrender::BoundedRetry retry;
 };
 struct Data {
@@ -77,7 +77,14 @@ bool Make(Texture& t,ID3D11Device* d,UINT w,UINT h,DXGI_FORMAT format){
     D3D11_RENDER_TARGET_VIEW_DESC rtv{};rtv.Format=srv.Format;rtv.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
     return SUCCEEDED(d->CreateTexture2D(&desc,nullptr,&t.texture)) && SUCCEEDED(d->CreateShaderResourceView(t.texture.Get(),&srv,&t.view)) && SUCCEEDED(d->CreateRenderTargetView(t.texture.Get(),&rtv,&t.target));
 }
-bool Ready(Slot& slot,ID3D11DeviceContext* c){return !slot.done || c->GetData(slot.done.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK;}
+bool Ready(Slot& slot,ID3D11DeviceContext* c){
+    if(!slot.done || !slot.queryPending)return true;
+    if(c->GetData(slot.done.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK){
+        slot.queryPending=false;
+        return true;
+    }
+    return false;
+}
 bool Release(Slot& slot){
     if(slot.handle){if(!NVNGXProxy::D3D11_ReleaseFeature() || NVNGXProxy::D3D11_ReleaseFeature()(slot.handle)!=NVSDK_NGX_Result_Success)return false;slot.handle=nullptr;}
     if(slot.params){if(!NVNGXProxy::D3D11_DestroyParameters() || NVNGXProxy::D3D11_DestroyParameters()(slot.params)!=NVSDK_NGX_Result_Success)return false;slot.params=nullptr;}
@@ -127,14 +134,20 @@ bool EnsureTaau(Slot& slot,ID3D11Device* d,ID3D11DeviceContext* c,UINT w,UINT h,
     if(slot.width && !Ready(slot,c))return false;
     slot.effects={};
     slot.effectColour={};slot.effectDepth={};slot.effectMotion={};
-    if(!slot.done){D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};if(FAILED(d->CreateQuery(&q,&slot.done)))return false;}
+    if(!slot.done){D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};if(FAILED(d->CreateQuery(&q,&slot.done)))return false;slot.queryPending=false;}
+    const auto matches=[](const Texture& t,UINT tw,UINT th,DXGI_FORMAT fmt){
+        if(!t.texture || !t.view || !t.target)return false;
+        D3D11_TEXTURE2D_DESC desc{};t.texture->GetDesc(&desc);
+        return desc.Width==tw && desc.Height==th && desc.Format==fmt;
+    };
+    const DXGI_FORMAT inFmt=hdr?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_R8G8B8A8_UNORM;
     slot.hdr=hdr;slot.taau=true;slot.taauHistoryValid=false;
-    if(!Make(slot.input,d,w,h,slot.hdr?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_R8G8B8A8_UNORM) ||
-       !Make(slot.depth,d,w,h,DXGI_FORMAT_R32_FLOAT) ||
-       !Make(slot.motion,d,w,h,DXGI_FORMAT_R16G16_FLOAT) ||
-       !Make(slot.taauHistory,d,w*2,h*2,DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-       !Make(slot.output,d,w*2,h*2,DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-       !Make(slot.composed,d,w*2,h*2,DXGI_FORMAT_R8G8B8A8_UNORM))return false;
+    if((!matches(slot.input,w,h,inFmt) && !Make(slot.input,d,w,h,inFmt)) ||
+       (!matches(slot.depth,w,h,DXGI_FORMAT_R32_FLOAT) && !Make(slot.depth,d,w,h,DXGI_FORMAT_R32_FLOAT)) ||
+       (!matches(slot.motion,w,h,DXGI_FORMAT_R16G16_FLOAT) && !Make(slot.motion,d,w,h,DXGI_FORMAT_R16G16_FLOAT)) ||
+       (!matches(slot.taauHistory,w*2,h*2,DXGI_FORMAT_R16G16B16A16_FLOAT) && !Make(slot.taauHistory,d,w*2,h*2,DXGI_FORMAT_R16G16B16A16_FLOAT)) ||
+       (!matches(slot.output,w*2,h*2,DXGI_FORMAT_R16G16B16A16_FLOAT) && !Make(slot.output,d,w*2,h*2,DXGI_FORMAT_R16G16B16A16_FLOAT)) ||
+       (!matches(slot.composed,w*2,h*2,DXGI_FORMAT_R8G8B8A8_UNORM) && !Make(slot.composed,d,w*2,h*2,DXGI_FORMAT_R8G8B8A8_UNORM)))return false;
     slot.width=w;slot.height=h;slot.inverted=inverted;
     LOG_INFO("CharaView 2X TAAU: isolated feature {}x{} -> {}x{}, main HDR {}",w,h,w*2,h*2,slot.hdr);
     return true;
@@ -150,7 +163,7 @@ bool CreateFeature(Data& s,Slot& slot,ID3D11DeviceContext* c,UINT w,UINT h,bool 
         return false;
     };
     if(NVNGXProxy::D3D11_AllocateParameters()(&slot.params)!=NVSDK_NGX_Result_Success || !slot.params)return cleanup_fail();
-    if(!slot.done){D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};if(FAILED(s.device->CreateQuery(&q,&slot.done)))return cleanup_fail();}
+    if(!slot.done){D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};if(FAILED(s.device->CreateQuery(&q,&slot.done)))return cleanup_fail();slot.queryPending=false;}
     auto p=slot.params;p->Set(NVSDK_NGX_Parameter_Width,w);p->Set(NVSDK_NGX_Parameter_Height,h);
     p->Set(NVSDK_NGX_Parameter_OutWidth,w*2);p->Set(NVSDK_NGX_Parameter_OutHeight,h*2);
     p->Set(NVSDK_NGX_Parameter_PerfQualityValue,int(NVSDK_NGX_PerfQuality_Value_MaxPerf));
@@ -214,11 +227,11 @@ void Finish(Data& s,ID3D11DeviceContext* c,ID3D11Texture2D* native,UINT w,UINT h
     // NGX owns its compute bindings. Unbind them inside our private state
     // before reading/writing the same textures in fullscreen passes.
     c->ClearState();
-    const bool reset_history=!slot->lastEval || now-slot->lastEval>250 || (use_taau && !slot->taauHistoryValid);
+    bool reset_history=!slot->lastEval || now-slot->lastEval>250 || (use_taau && !slot->taauHistoryValid);
     float settings[8]{s.jitterX,s.jitterY,1.0f/w,1.0f/h,float(slot->inverted),float(reset_history),0,0};c->UpdateSubresource(s.constants.Get(),0,nullptr,settings,0,0);
     Blit(s,c,slot->hdr?s.hdrInput.Get():s.copy.Get(),slot->input,source.Get(),w,h);
     auto& motion=FfxivPreviewMotion::Data();ComPtr<ID3D11ShaderResourceView> motionView;
-    if(FAILED(s.device->CreateShaderResourceView(motion.texture.Get(),nullptr,&motionView))){slot->valid=false;c->End(slot->done.Get());++fallbacks;return;}
+    if(FAILED(s.device->CreateShaderResourceView(motion.texture.Get(),nullptr,&motionView))){slot->valid=false;if(slot->done){c->End(slot->done.Get());slot->queryPending=true;}++fallbacks;return;}
     Setup(s,c,w,h);ID3D11RenderTargetView* rt[2]{slot->depth.target.Get(),slot->motion.target.Get()};c->OMSetRenderTargets(2,rt,nullptr);
     ID3D11ShaderResourceView* inputs[3]{nullptr,motionView.Get(),s.depthView.Get()};c->PSSetShaderResources(0,3,inputs);c->PSSetShader(s.guide.Get(),nullptr,0);c->Draw(3,0);
     ID3D11ShaderResourceView* empty[4]{};c->PSSetShaderResources(0,4,empty);c->OMSetRenderTargets(0,nullptr,nullptr);
@@ -245,7 +258,16 @@ void Finish(Data& s,ID3D11DeviceContext* c,ID3D11Texture2D* native,UINT w,UINT h
             s.diag.retry_attempts=std::min(slot->retry.attempts,slot->retry.max_attempts);
             s.diag.max_retries=slot->retry.max_attempts;s.diag.retries_exhausted=slot->retry.exhausted();
             ++fallbacks;LOG_WARN("CharaView DLSS evaluate {:X}; switching to 2X TAAU backup",UINT(result));slot->failed=true;
+            if(Ready(*slot,c)){
+                if(slot->handle && NVNGXProxy::D3D11_ReleaseFeature()){NVNGXProxy::D3D11_ReleaseFeature()(slot->handle);slot->handle=nullptr;}
+                if(slot->params && NVNGXProxy::D3D11_DestroyParameters()){NVNGXProxy::D3D11_DestroyParameters()(slot->params);slot->params=nullptr;}
+            }
             use_taau=EnsureTaau(*slot,s.device.Get(),c,w,h,s.inverted);
+            if(use_taau){
+                reset_history=true;
+                settings[5]=1.0f;
+                c->UpdateSubresource(s.constants.Get(),0,nullptr,settings,0,0);
+            }
         }
     }
     if(use_taau){
@@ -292,7 +314,7 @@ void Finish(Data& s,ID3D11DeviceContext* c,ID3D11Texture2D* native,UINT w,UINT h
     }else if(!use_taau){
         ++fallbacks;
     }
-    c->End(slot->done.Get());
+    if(slot->done){c->End(slot->done.Get());slot->queryPending=true;}
 }
 void Collect(Data& s,ID3D11DeviceContext* c,UINT64 now){
     PrivateWork work;if(!work)return;
@@ -307,7 +329,6 @@ void Collect(Data& s,ID3D11DeviceContext* c,UINT64 now){
         if(!xivrender::preview::effects::can_render(slot.effects) && slot.effectColour.texture && Ready(slot,c) && isolated()){
             // Keep a failed runtime's cheap latch, so cleanup cannot turn an
             // initialization failure into a per-frame allocation/retry loop.
-            if(!xivrender::preview::effects::active())slot.effects.reset();
             slot.effectColour={};slot.effectDepth={};slot.effectMotion={};
         }
         const bool retire=now-slot.lastUsed>1000 || !enabled || count>=xivrender::preview::limit.load();
