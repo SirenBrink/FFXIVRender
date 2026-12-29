@@ -1062,9 +1062,28 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
     auto b = constants(w, h);
     b.pq = pq ? 1u : 0u;
     b.has_scene = s.scene_valid && s.scene_w == w && s.scene_h == h;
+    ID3D11ShaderResourceView *scene_srv = b.has_scene ? s.scene.srv.Get() : nullptr;
+    ID3D11ShaderResourceView *ref_srv = b.has_scene ? s.reference.srv.Get() : nullptr;
+    ComPtr<ID3D11ShaderResourceView> fallback_ref;
+    std::shared_ptr<scene::Slot> fallback_slot;
+    if (!b.has_scene && !video::in_frame()) {
+        fallback_slot = scene::Find(source, 0, 0, w, h);
+        if (!fallback_slot)
+            fallback_slot = scene::Latest(w, h);
+        if (fallback_slot && fallback_slot->srv && fallback_slot->reference) {
+            fallback_ref = view(s, fallback_slot->reference.Get());
+            if (fallback_ref) {
+                scene_srv = fallback_slot->srv.Get();
+                ref_srv = fallback_ref.Get();
+                b.has_scene = 1u;
+            }
+        }
+    }
     if (video::in_frame()) {
         const auto cfg = options();
         b.has_scene = 0; // a world hidden behind the video must not add its highlights
+        scene_srv = nullptr;
+        ref_srv = nullptr;
         b.video_peak = cfg.video_boost ? std::min(cfg.video_peak_nits, cfg.peak_nits) : 0;
         b.video = 1;
         if (!hudless && s.before_overlay_valid) {
@@ -1074,7 +1093,7 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
                 b.video |= 2;
         }
     }
-    if (!hudless) presented_scene = b.has_scene && s.scene_matched;
+    if (!hudless) presented_scene = b.has_scene && (fallback_slot ? true : s.scene_matched);
     b.has_mask = mask ? 1u : 0u;
     const bool have_before = effects_before ? bool(effects) : s.effects_valid;
     const bool use_effects = have_before && options().preserve_reshade_highlights;
@@ -1089,8 +1108,8 @@ bool present(ID3D11DeviceContext *c, ID3D11Texture2D *source, ID3D11RenderTarget
     Guard guard(s);
     s.context->UpdateSubresource(s.constants.Get(), 0, nullptr, &b, 0, 0);
     ID3D11Buffer *buf = s.constants.Get();
-    ID3D11ShaderResourceView *inputs[]{src.Get(), b.has_scene ? s.scene.srv.Get() : nullptr,
-                                       b.has_scene ? s.reference.srv.Get() : nullptr, mask.Get(),
+    ID3D11ShaderResourceView *inputs[]{src.Get(), scene_srv,
+                                       ref_srv, mask.Get(),
                                        (use_effects || ui_guard == 2) ? effects.Get() : nullptr,
                                        (b.video & 2) ? s.before_overlay.srv.Get() : nullptr};
     s.context->PSSetShaderResources(0, 6, inputs);

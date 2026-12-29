@@ -60,8 +60,13 @@ class Enabler final : public Backend {
     Shutdown shutdown = nullptr;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue, display_queue;
-    ComPtr<ID3D12CommandAllocator> allocator;
-    ComPtr<ID3D12GraphicsCommandList> commands;
+    struct DisplaySlot {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> commands;
+        std::uint64_t done = 0;
+    };
+    std::array<DisplaySlot, 6> display_slots;
+    unsigned display_cursor = 0;
     ComPtr<ID3D12Fence> fence;
     HANDLE event = nullptr, timer = nullptr;
     std::uint64_t serial = 0, real_frames = 0;
@@ -178,37 +183,48 @@ class Enabler final : public Backend {
         D3D12_RANGE untouched{}; data->Unmap(0, &untouched);
         return true;
     }
-    HRESULT display_drain(std::uint64_t frame, unsigned stage) {
-        const auto value = ++display_serial;
-        auto result = display_queue->Signal(display_fence.Get(), value);
-        if (FAILED(result)) return result;
+    HRESULT display_wait(std::uint64_t value, std::uint64_t frame, unsigned stage) {
+        if (!value)
+            return S_OK;
         auto done = display_fence->GetCompletedValue();
-        if (done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (done == UINT64_MAX)
+            return DXGI_ERROR_DEVICE_REMOVED;
         if (done < value) {
-            result = display_fence->SetEventOnCompletion(value, display_event);
-            if (FAILED(result)) return result;
+            auto result = display_fence->SetEventOnCompletion(value, display_event);
+            if (FAILED(result))
+                return result;
             const auto started = GetTickCount64();
             bool slow = false;
             while (done < value) {
                 const auto waited = WaitForSingleObject(display_event, 100);
-                if (waited == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
+                if (waited == WAIT_FAILED)
+                    return HRESULT_FROM_WIN32(GetLastError());
                 done = display_fence->GetCompletedValue();
                 const auto removed = device->GetDeviceRemovedReason();
-                if (FAILED(removed)) return removed;
-                if (done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+                if (FAILED(removed))
+                    return removed;
+                if (done == UINT64_MAX)
+                    return DXGI_ERROR_DEVICE_REMOVED;
                 const auto elapsed = GetTickCount64() - started;
                 if (!slow && elapsed >= 3000) {
                     slow = true;
-                    diagnostics::event("enabler.gpu_wait", frame, stage, double(elapsed), double(done), double(value));
+                    diagnostics::event("enabler.gpu_wait", frame, stage, double(elapsed), double(done),
+                                       double(value));
                 }
-                // Model startup and residency can stall a healthy device.
-                // Keep ownership until the fence completes; a CPU deadline
-                // is not evidence that Windows removed the GPU device.
-                if (done < value && elapsed >= 10000) return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+                if (done < value && elapsed >= 10000)
+                    return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
             }
-            if (slow) diagnostics::event("enabler.gpu_wait_recovered", frame, stage, double(GetTickCount64()-started));
+            if (slow)
+                diagnostics::event("enabler.gpu_wait_recovered", frame, stage,
+                                   double(GetTickCount64() - started));
         }
         return S_OK;
+    }
+    HRESULT display_drain(std::uint64_t frame, unsigned stage) {
+        const auto value = ++display_serial;
+        auto result = display_queue->Signal(display_fence.Get(), value);
+        if (FAILED(result)) return result;
+        return display_wait(value, frame, stage);
     }
     void wait_until(std::chrono::steady_clock::time_point deadline) {
         enabler_wait_until(timer,deadline);
@@ -261,24 +277,28 @@ class Enabler final : public Backend {
             unsigned completed = 0;
             for (unsigned i = 0; i <= group.count && SUCCEEDED(result); ++i) {
                 ComPtr<ID3D12Resource> back;
-                result = output->GetBuffer(output->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back));
-                if (SUCCEEDED(result)) result = allocator->Reset();
-                if (SUCCEEDED(result)) result = commands->Reset(allocator.Get(), nullptr);
+                auto &ds = display_slots[display_cursor++ % display_slots.size()];
+                result = display_wait(ds.done, group.frame, 1);
+                if (SUCCEEDED(result))
+                    result = output->GetBuffer(output->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back));
+                if (SUCCEEDED(result)) result = ds.allocator->Reset();
+                if (SUCCEEDED(result)) result = ds.commands->Reset(ds.allocator.Get(), nullptr);
                 if (FAILED(result)) break;
                 auto *source = i < group.count ? group.generated[i].Get() : group.real.Get();
-                transition(commands.Get(), source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                transition(commands.Get(), back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-                commands->CopyResource(back.Get(), source);
-                transition(commands.Get(), source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-                transition(commands.Get(), back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-                result = commands->Close();
+                transition(ds.commands.Get(), source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                transition(ds.commands.Get(), back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+                ds.commands->CopyResource(back.Get(), source);
+                transition(ds.commands.Get(), source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                transition(ds.commands.Get(), back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+                result = ds.commands->Close();
                 if (FAILED(result)) break;
-                ID3D12CommandList *list = commands.Get(); display_queue->ExecuteCommandLists(1, &list);
-                // Finish the copy before its presentation deadline. If the GPU
-                // or Present was late, space later frames from the actual call
-                // instead of submitting a burst to catch up with old deadlines.
-                result=display_drain(group.frame,1);
-                if(FAILED(result))break;
+                ID3D12CommandList *list = ds.commands.Get(); display_queue->ExecuteCommandLists(1, &list);
+                const auto copy_done = ++display_serial;
+                result = display_queue->Signal(display_fence.Get(), copy_done);
+                if (FAILED(result)) break;
+                ds.done = copy_done;
+                // DXGI Present on display_queue is GPU-ordered after ExecuteCommandLists,
+                // so no synchronous per-frame CPU drain is needed before Present().
                 if((group.count||group.max_output_fps>0)&&!group.interval)wait_until(due);
                 const auto presented_at=std::chrono::steady_clock::now();
                 diagnostics::event("enabler.display_begin", group.frame, i, group.count + 1);
@@ -287,8 +307,9 @@ class Enabler final : public Backend {
                 if (SUCCEEDED(result)) { ++completed; ++total; }
                 due=presented_at+spacing;
             }
-            // Each iteration above already drained its CopyResource before Present,
-            // so group.generated[] and group.real are retired without an extra GPU round-trip.
+            // Wait for the last queued copy before releasing group images for reuse.
+            if (SUCCEEDED(result))
+                result = display_wait(display_serial, group.frame, 2);
             next_start = due;
             if (marked) present_markers(5, group.frame);
             last.store(std::max(1u, completed));
@@ -384,7 +405,8 @@ class Enabler final : public Backend {
             { std::lock_guard lock(mutex); quitting = true; }
             available.notify_all();
             if (worker.joinable()) worker.join();
-            device.Detach(); queue.Detach(); display_queue.Detach(); allocator.Detach(); commands.Detach();
+            device.Detach(); queue.Detach(); display_queue.Detach();
+            for (auto &ds : display_slots) { ds.allocator.Detach(); ds.commands.Detach(); }
             fence.Detach(); display_fence.Detach(); carrier.Detach(); output.Detach(); real.Detach();
             timing_heap.Detach();timing_readback.Detach();ui_compositor.abandon();
             for (auto &r : generated) r.Detach();
@@ -416,15 +438,26 @@ class Enabler final : public Backend {
         if (maximum < 3) { error = "DLSS Enabler does not advertise 4X support"; return false; }
         D3D12_COMMAND_QUEUE_DESC q{};
         if (!checked(d->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)), "Enabler queue", error)) return false;
-        // The addon coordinates separate NR/FG devices. Keep the previously
-        // stable queue scheduling while those devices exchange fenced work.
-        auto display_result = d->CreateCommandQueue(&q, IID_PPV_ARGS(&display_queue));
+        // Request HIGH priority for the display queue so paced copies aren't
+        // starved by saturated 3D/NR work; fall back to NORMAL if denied.
+        D3D12_COMMAND_QUEUE_DESC dq = q;
+        dq.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+        auto display_result = d->CreateCommandQueue(&dq, IID_PPV_ARGS(&display_queue));
+        if (FAILED(display_result)) {
+            dq.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            display_result = d->CreateCommandQueue(&dq, IID_PPV_ARGS(&display_queue));
+        }
         if (!checked(display_result, "Enabler display queue", error)) return false;
-        diagnostics::event("enabler.display_priority", 0, q.Priority);
-        if (!checked(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "Enabler allocator", error) ||
-            !checked(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&commands)), "Enabler commands", error) ||
-            !checked(commands->Close(), "Enabler commands close", error) ||
-            !checked(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "Enabler fence", error) ||
+        diagnostics::event("enabler.display_priority", 0, dq.Priority);
+        for (auto &ds : display_slots) {
+            if (!checked(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ds.allocator)), "Enabler allocator", error) ||
+                !checked(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ds.allocator.Get(), nullptr, IID_PPV_ARGS(&ds.commands)), "Enabler commands", error) ||
+                !checked(ds.commands->Close(), "Enabler commands close", error))
+                return false;
+            ds.done = 0;
+        }
+        display_cursor = 0;
+        if (!checked(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "Enabler fence", error) ||
             !checked(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&display_fence)), "Enabler display fence", error)) return false;
         D3D12_QUERY_HEAP_DESC timing_desc{};timing_desc.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;timing_desc.Count=unsigned(groups.size());
         D3D12_RESOURCE_DESC timing_buffer{};timing_buffer.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -446,7 +479,12 @@ class Enabler final : public Backend {
         n.Width = desc.BufferDesc.Width; n.Height = desc.BufferDesc.Height; n.Format = fmt;
         n.SampleDesc.Count = 1; n.BufferCount = 3; n.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         n.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        n.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        ComPtr<IDXGIFactory5> f5;
+        BOOL allow_tearing = FALSE;
+        const bool tearing_ok = SUCCEEDED(f->QueryInterface(IID_PPV_ARGS(&f5))) &&
+                                SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow_tearing, sizeof(allow_tearing))) &&
+                                allow_tearing != FALSE;
+        n.Flags = tearing_ok ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
         ComPtr<IDXGISwapChain1> chain;
         if (!checked(factory->CreateSwapChainForHwnd(display_queue.Get(), window, &n, nullptr, nullptr, &chain), "Enabler swapchain", error) ||
             !checked(chain.As(&out), "Enabler swapchain interface", error)) return false;
@@ -543,13 +581,32 @@ class Enabler final : public Backend {
         parameters.Set("DLSSG.Depth", static_cast<void *>(p.depth));
         parameters.Set("DLSSG.MVecs", static_cast<void *>(p.motion));
         parameters.Set("DLSSG.HUDLess", p.hud_interpolation ? nullptr : static_cast<void *>(p.hudless));
-        parameters.Set("DLSSG.ColorBuffersHDR", p.hdr ? 1u : 0u);
+        const bool is_hdr_format = format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        parameters.Set("DLSSG.ColorBuffersHDR", (p.hdr || is_hdr_format) ? 1u : 0u);
         parameters.Set("DLSSG.DepthInverted", p.camera.inverted ? 1u : 0u);
         parameters.Set("DLSSG.CameraNear", p.camera.near_plane);
-        parameters.Set("DLSSG.CameraFar", p.camera.infinite ? 0.f : p.camera.far_plane);
+        parameters.Set("DLSSG.CameraFar", p.camera.infinite ? (p.camera.near_plane + 100000.0f) : std::max(p.camera.far_plane, p.camera.near_plane + 1.0f));
         parameters.Set("DLSSG.CameraFOV", p.camera.fov);
         parameters.Set("DLSSG.CameraAspectRatio", p.camera.aspect);
         parameters.Set("DLSSG.CameraViewToClip", const_cast<float *>(p.camera.projection.data()));
+        {
+            using namespace DirectX;
+            XMFLOAT4X4 inv{};
+            XMStoreFloat4x4(&inv, XMMatrixInverse(nullptr, XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4 *>(p.camera.view.data()))));
+            const float fwd_sign = p.camera.projection[11] < 0.0f ? -1.0f : 1.0f;
+            parameters.Set("DLSSG.CameraPosX", inv._41);
+            parameters.Set("DLSSG.CameraPosY", inv._42);
+            parameters.Set("DLSSG.CameraPosZ", inv._43);
+            parameters.Set("DLSSG.CameraUpX", inv._21);
+            parameters.Set("DLSSG.CameraUpY", inv._22);
+            parameters.Set("DLSSG.CameraUpZ", inv._23);
+            parameters.Set("DLSSG.CameraRightX", inv._11);
+            parameters.Set("DLSSG.CameraRightY", inv._12);
+            parameters.Set("DLSSG.CameraRightZ", inv._13);
+            parameters.Set("DLSSG.CameraFwdX", inv._31 * fwd_sign);
+            parameters.Set("DLSSG.CameraFwdY", inv._32 * fwd_sign);
+            parameters.Set("DLSSG.CameraFwdZ", inv._33 * fwd_sign);
+        }
         const bool camera_valid=camera_history.prepare(p.camera.view,p.camera.projection,p.reset||reset_next);
         if(!camera_valid)reset_next=true;
         parameters.Set("DLSSG.ClipToPrevClip", static_cast<void *>(&camera_history.clip_to_previous));
@@ -722,7 +779,8 @@ class Enabler final : public Backend {
         initialized = false;
         for (auto &r : generated) r.Reset();
         for (auto &g : groups) { g.real.Reset(); for (auto &r : g.generated) r.Reset(); }
-        carrier.Reset(); real.Reset(); commands.Reset(); allocator.Reset(); fence.Reset(); display_fence.Reset(); display_queue.Reset(); queue.Reset(); device.Reset();
+        for (auto &ds : display_slots) { ds.commands.Reset(); ds.allocator.Reset(); ds.done = 0; }
+        carrier.Reset(); real.Reset(); fence.Reset(); display_fence.Reset(); display_queue.Reset(); queue.Reset(); device.Reset();
         timing_readback.Reset();timing_heap.Reset();previous_tick=0;ui_compositor.reset();
         return true;
     }

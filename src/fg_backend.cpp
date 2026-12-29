@@ -73,7 +73,16 @@ struct Library {
         return f;
     }
 };
-DXGI_SWAP_CHAIN_DESC1 chain_desc(const DXGI_SWAP_CHAIN_DESC &d, DXGI_FORMAT format) {
+bool dxgi_tearing_supported(IDXGIFactory *f) {
+    if (!f)
+        return false;
+    ComPtr<IDXGIFactory5> f5;
+    BOOL allow = FALSE;
+    return SUCCEEDED(f->QueryInterface(IID_PPV_ARGS(&f5))) &&
+           SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof(allow))) &&
+           allow != FALSE;
+}
+DXGI_SWAP_CHAIN_DESC1 chain_desc(const DXGI_SWAP_CHAIN_DESC &d, DXGI_FORMAT format, bool allow_tearing) {
     DXGI_SWAP_CHAIN_DESC1 n{};
     n.Width = d.BufferDesc.Width;
     n.Height = d.BufferDesc.Height;
@@ -82,7 +91,7 @@ DXGI_SWAP_CHAIN_DESC1 chain_desc(const DXGI_SWAP_CHAIN_DESC &d, DXGI_FORMAT form
     n.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     n.BufferCount = 3;
     n.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    n.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    n.Flags = allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
     return n;
 }
 bool check(HRESULT hr, const char *what, std::string &error) {
@@ -171,7 +180,7 @@ class Plain final : public Backend {
         ComPtr<IDXGIFactory2> factory;
         if (!check(f->QueryInterface(IID_PPV_ARGS(&factory)), "Ordinary presentation factory", error))
             return false;
-        const auto n = chain_desc(desc, fmt);
+        const auto n = chain_desc(desc, fmt, dxgi_tearing_supported(f));
         ComPtr<IDXGISwapChain1> chain;
         if (!check(factory->CreateSwapChainForHwnd(queue.Get(), window, &n, nullptr, nullptr, &chain),
                    "Ordinary private swapchain", error) ||
@@ -186,6 +195,8 @@ class Plain final : public Backend {
         // Resize/drain retires latency calls as well as GPU work. Restore the
         // selected controller without creating any FG resources.
         resume_latency();
+        if (latency_started && latency)
+            latency->set_max_fps(packet.max_output_fps);
         return !output || output->prepare(cmd, packet, factor, enabled, error);
     }
     void marker(unsigned m, std::uint64_t frame) override {
@@ -322,6 +333,23 @@ class Streamline final : public Backend {
     unsigned last_count = 1;
     bool running = false, reflex_on = false, supports_dynamic = false, native_dynamic_rejected = false;
     unsigned reflex_limit_us = 0;
+    std::atomic<unsigned> desired_limit_us{0};
+    void set_max_fps(float fps) override {
+        const auto cap_us = std::isfinite(fps) && fps > 0
+                                ? unsigned(std::ceil(1000000.0 / std::clamp(fps, 30.f, 1000.f)))
+                                : 0u;
+        desired_limit_us.store(cap_us, std::memory_order_release);
+        if (reflex_on && cap_us != reflex_limit_us) {
+            sl::ReflexOptions r{};
+            r.mode = sl::ReflexMode::eLowLatency;
+            r.frameLimitUs = cap_us;
+            r.useMarkersToOptimize = true;
+            if (reflex(r) == sl::Result::eOk) {
+                reflex_limit_us = cap_us;
+                diagnostics::event("reflex.limit", 0, cap_us, fps);
+            }
+        }
+    }
     bool ui_recomposition = false;
     bool ui_mode_known = false, last_hud_interpolation = false, last_ui_tagged = false;
     bool pending_input_tags = false;
@@ -388,7 +416,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.5.4";
+        p.engineVersion = "XIVRender-0.5.5";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -495,7 +523,7 @@ class Streamline final : public Backend {
             sl::ReflexOptions ro{};
             ro.mode = sl::ReflexMode::eOff;
             ro.frameLimitUs = 0;
-            ro.useMarkersToOptimize = false;
+            ro.useMarkersToOptimize = true;
             const auto result = reflex(ro);
             if (result != sl::Result::eOk) {
                 error = "Reflex device priming failed: result=" + std::to_string(int(result));
@@ -555,8 +583,8 @@ class Streamline final : public Backend {
             return true;
         sl::ReflexOptions ro{};
         ro.mode = sl::ReflexMode::eLowLatency;
-        ro.frameLimitUs = 0;
-        ro.useMarkersToOptimize = false;
+        ro.frameLimitUs = desired_limit_us.load(std::memory_order_acquire);
+        ro.useMarkersToOptimize = true;
         const auto result = reflex(ro);
         if (result != sl::Result::eOk) {
             error = "Reflex initialization failed: result=" + std::to_string(int(result));
@@ -564,6 +592,7 @@ class Streamline final : public Backend {
         }
         frame_tokens.clear();
         reflex_on = true;
+        reflex_limit_us = ro.frameLimitUs;
         retain_device(d, nullptr);
         return true;
     }
@@ -590,7 +619,7 @@ class Streamline final : public Backend {
                    error))
             return false;
         ComPtr<IDXGISwapChain1> c;
-        auto n = chain_desc(desc, fmt);
+        auto n = chain_desc(desc, fmt, dxgi_tearing_supported(f));
         if (!check(proxy_factory->CreateSwapChainForHwnd(queue.Get(), window, &n, nullptr, nullptr, &c),
                    "Streamline swapchain", error))
             return false;
@@ -638,6 +667,13 @@ class Streamline final : public Backend {
         o.numBackBuffers = 3;
         o.mvecDepthWidth = p.render_width;
         o.mvecDepthHeight = p.render_height;
+        if (p.variable_resolution && p.depth) {
+            const auto depth_desc = p.depth->GetDesc();
+            if (depth_desc.Width > 0 && depth_desc.Height > 0) {
+                o.mvecDepthWidth = unsigned(depth_desc.Width);
+                o.mvecDepthHeight = depth_desc.Height;
+            }
+        }
         o.colorWidth = p.width;
         o.colorHeight = p.height;
         o.colorBufferFormat = unsigned(format);
@@ -692,7 +728,18 @@ class Streamline final : public Backend {
         }
         if (enabled || running) {
             auto result = set(viewport, o);
-            if (result != sl::Result::eOk && native_dynamic) {
+            const auto applied = [](sl::Result r) {
+                return r == sl::Result::eOk || r == sl::Result::eWarnOutOfVRAM;
+            };
+            if (result == sl::Result::eWarnOutOfVRAM) {
+                static std::atomic<ULONGLONG> last_vram_warn{0};
+                const auto now = GetTickCount64();
+                auto prev = last_vram_warn.load(std::memory_order_relaxed);
+                if (now - prev >= 10000 && last_vram_warn.compare_exchange_strong(prev, now))
+                    diagnostics::event("dlssg.vram_warn", p.frame, unsigned(o.mode),
+                                       o.numFramesToGenerate, o.dynamicTargetFrameRate);
+            }
+            if (!applied(result) && native_dynamic) {
                 diagnostics::event("dlssg.native_dynamic_fallback", p.frame, unsigned(o.mode),
                                    o.numFramesToGenerate, o.dynamicTargetFrameRate, int(result));
                 supports_dynamic = false;
@@ -703,7 +750,7 @@ class Streamline final : public Backend {
             }
             if (!have_options || o.mode != last_options.mode ||
                 o.numFramesToGenerate != last_options.numFramesToGenerate ||
-                o.dynamicTargetFrameRate != last_options.dynamicTargetFrameRate || result != sl::Result::eOk)
+                o.dynamicTargetFrameRate != last_options.dynamicTargetFrameRate || !applied(result))
             {
                 diagnostics::event("dlssg.options", p.frame, unsigned(o.mode), o.numFramesToGenerate,
                                    o.dynamicTargetFrameRate, int(result));
@@ -711,7 +758,7 @@ class Streamline final : public Backend {
                                    o.mvecDepthHeight, o.dynamicResWidth,
                                    "Temporary off retains the preceding dimensions and allocations");
             }
-            if (result != sl::Result::eOk) {
+            if (!applied(result)) {
                 error = "DLSS-G options rejected: result=" + std::to_string(int(result));
                 return false;
             }
@@ -727,7 +774,7 @@ class Streamline final : public Backend {
                 sl::ReflexOptions r{};
                 r.mode = sl::ReflexMode::eLowLatency;
                 r.frameLimitUs = cap_us;
-                r.useMarkersToOptimize = false;
+                r.useMarkersToOptimize = true;
                 if (reflex(r) == sl::Result::eOk) {
                     reflex_limit_us = cap_us;
                     diagnostics::event("dlssg.reflex_limit", p.frame, cap_us, p.max_output_fps);
@@ -741,7 +788,7 @@ class Streamline final : public Backend {
             sl::ReflexOptions r{};
             r.mode = sl::ReflexMode::eLowLatency;
             r.frameLimitUs = cap_us;
-            r.useMarkersToOptimize = false;
+            r.useMarkersToOptimize = true;
             if (reflex(r) != sl::Result::eOk) {
                 error = "Reflex resume failed";
                 return false;
@@ -1128,7 +1175,7 @@ class Xe final : public Backend {
         // recommended mode for both SDR and 10-bit HDR10) so opaque UI panels never
         // suffer color-difference bleed-through when dark scenery moves behind them.
         p.uiMode = XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS_UITEXTURE;
-        auto n = chain_desc(desc, fmt);
+        auto n = chain_desc(desc, fmt, dxgi_tearing_supported(f));
         ComPtr<IDXGIFactory2> factory;
         if (FAILED(f->QueryInterface(IID_PPV_ARGS(&factory))))
             return false;
@@ -1221,11 +1268,13 @@ class Xe final : public Backend {
         }
         // Intel can still present the old burst during its count call. Only
         // publish the new factor's output interval once that call has returned.
-        // On a factor-change frame, avoid dividing the old factor's source_ms by
-        // the new factor; enforce max_output_fps immediately and let GPU cadence
-        // re-lock on the first clean post-switch frame.
-        xefg_set_output_limit(active ? p.max_output_fps : 0, (active && !factor_changed) ? source_ms : 0,
-                              configured_factor);
+        // On a dynamic factor-change frame with no output cap, keep the existing
+        // pacing interval rather than toggling it through 0 (which would wipe
+        // the 15-frame period median and trigger recovery twice).
+        if (!active)
+            xefg_set_output_limit(0, 0, configured_factor);
+        else if (!factor_changed || p.max_output_fps > 0)
+            xefg_set_output_limit(p.max_output_fps, factor_changed ? 0 : source_ms, configured_factor);
         const bool want_ui_comp = !p.hud_interpolation;
         bool ui_mode_changed = false;
         if (ui_comp && ui_comp_enabled != want_ui_comp) {
@@ -1446,6 +1495,8 @@ class Fsr final : public Backend {
     PresentationCount presented;
     unsigned last_count = 1;
     bool configuration_active = false;
+    bool pending_reset = false;
+    std::atomic<unsigned> max_fps_cap{0};
     bool ui_mode_known = false, last_hud_interpolation = false;
     bool async_workloads = true;
     ffxConfigureDescFrameGeneration last_configuration{};
@@ -1459,6 +1510,7 @@ class Fsr final : public Backend {
     DXGI_SWAP_CHAIN_DESC1 output_desc{};
     static ffxReturnCode_t generate(ffxDispatchDescFrameGeneration *p, void *context) {
         auto *s = static_cast<Fsr *>(context);
+        p->reset = s->pending_reset;
         const auto result = s->dispatch(&s->model, &p->header);
         if (result != FFX_API_RETURN_OK)
             diagnostics::event("fsr.generate_error", p->frameID, int(result));
@@ -1469,6 +1521,12 @@ class Fsr final : public Backend {
 
   public:
     void use_native_latency(bool enabled) override { native_latency = enabled; }
+    void set_max_fps(float fps) override {
+        const unsigned cap = std::isfinite(fps) && fps > 0
+                                 ? unsigned(std::lround(std::clamp(fps, 30.f, 1000.f)))
+                                 : 0u;
+        max_fps_cap.store(cap, std::memory_order_release);
+    }
     explicit Fsr(const std::filesystem::path &root)
         : lib([&] {
               std::error_code ec;
@@ -1550,7 +1608,7 @@ class Fsr final : public Backend {
         if (!check(d->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)), "FSR presenting queue", error))
             return false;
         presenting_queue = queue;
-        output_desc = chain_desc(desc, fmt);
+        output_desc = chain_desc(desc, fmt, dxgi_tearing_supported(f));
         swap_version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
         swap_version.version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION;
         swap_desc.header = {FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12,
@@ -1606,13 +1664,21 @@ class Fsr final : public Backend {
                                          ids.data(),
                                          names.data()};
         if (query(nullptr, &versions.header) == FFX_API_RETURN_OK) {
-            for (unsigned i = 0; i < std::min<uint64_t>(count, ids.size()); ++i)
-                if (names[i] && std::string_view(names[i]).find("3.1") != std::string_view::npos) {
-                    override_version.header = {FFX_API_DESC_TYPE_OVERRIDE_VERSION, model_desc.header.pNext};
-                    override_version.versionId = ids[i];
-                    model_desc.header.pNext = &override_version.header;
-                    break;
-                }
+            uint64_t fsr4_id = 0, fsr31_id = 0;
+            for (unsigned i = 0; i < std::min<uint64_t>(count, ids.size()); ++i) {
+                if (!names[i]) continue;
+                const std::string_view vname(names[i]);
+                if (!fsr4_id && vname.find("4.") != std::string_view::npos)
+                    fsr4_id = ids[i];
+                if (!fsr31_id && vname.find("3.1") != std::string_view::npos)
+                    fsr31_id = ids[i];
+            }
+            const uint64_t picked = fsr4_id ? fsr4_id : fsr31_id;
+            if (picked) {
+                override_version.header = {FFX_API_DESC_TYPE_OVERRIDE_VERSION, model_desc.header.pNext};
+                override_version.versionId = picked;
+                model_desc.header.pNext = &override_version.header;
+            }
         }
         // Depth conventions come from the validated native camera, not a
         // generic reversed/infinite assumption. Create on the first frame.
@@ -1715,12 +1781,16 @@ class Fsr final : public Backend {
         d.jitterOffset = {p.jitter_x, p.jitter_y};
         d.motionVectorScale = {1, 1};
         d.frameTimeDelta = std::isfinite(p.milliseconds) ? std::clamp(p.milliseconds, 0.1f, 250.0f) : 16.67f;
+        set_max_fps(p.max_output_fps);
         const bool ui_mode_changed = ui_mode_known && last_hud_interpolation != p.hud_interpolation;
         ui_mode_known = true;
         last_hud_interpolation = p.hud_interpolation;
-        d.reset = p.reset || ui_mode_changed;
+        pending_reset = p.reset || ui_mode_changed;
+        d.reset = pending_reset;
         d.cameraNear = p.camera.near_plane;
-        d.cameraFar = p.camera.infinite ? 0.f : p.camera.far_plane;
+        d.cameraFar = p.camera.infinite
+                          ? (p.camera.near_plane + 100000.0f)
+                          : std::max(p.camera.far_plane, p.camera.near_plane + 1.0f);
         d.cameraFovAngleVertical = p.camera.fov;
         d.viewSpaceToMetersFactor = 1;
         d.depth = ffxApiGetResourceDX12(p.depth, FFX_API_RESOURCE_STATE_COMMON);
@@ -1749,7 +1819,7 @@ class Fsr final : public Backend {
     }
     void sleep(std::uint64_t) override {
         if (anti_lag && latency_on.load(std::memory_order_acquire))
-            AMD::AntiLag2DX12::Update(&lag, true, 0);
+            AMD::AntiLag2DX12::Update(&lag, true, max_fps_cap.load(std::memory_order_acquire));
     }
     bool after_present(ID3D12CommandQueue *, std::string &) override {
         UINT count = 0;
@@ -1780,8 +1850,18 @@ class Fsr final : public Backend {
             diagnostics::event(result == FFX_API_RETURN_OK ? "fsr.stop" : "api.failure", 0,
                                int(result), 0, 0, 0, "ffxConfigure(frameGenerationEnabled=false)");
         }
-        if (anti_lag)
+        if (anti_lag) {
             AMD::AntiLag2DX12::Update(&lag, false, 0);
+            if (chain) {
+                struct Data {
+                    AMD::AntiLag2DX12::Context *context;
+                    bool enabled;
+                };
+                const Data data{&lag, false};
+                const GUID id{0x5083ae5b, 0x8070, 0x4fca, {0x8e, 0xe5, 0x35, 0x82, 0xdd, 0x36, 0x7d, 0x13}};
+                chain->SetPrivateData(id, sizeof(data), &data);
+            }
+        }
     }
     bool resize(unsigned w, unsigned h, std::string &error) override {
         stop();

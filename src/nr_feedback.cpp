@@ -57,12 +57,15 @@ float first_weight(float3 d, float3 ref) {
   return;
  }
  float3 dSum = 0; float wSum = 0; float mSum = 0; float count = 0;
+ float lMin = 1e9, lMax = -1e9;
  [unroll] for (int dy = -2; dy <= 2; ++dy) {
   [unroll] for (int dx = -2; dx <= 2; ++dx) {
    int2 q = clamp(p + int2(dx, dy) * 2, 0, sz - 1);
    float3 c = Changed.Load(int3(q, 0)).rgb;
    float3 r = Reference.Load(int3(q, 0)).rgb;
    if (!all(isfinite(c)) || !all(isfinite(r))) continue;
+   float rl = max(dot(r, LUMA), 0.0);
+   lMin = min(lMin, rl); lMax = max(lMax, rl);
    float3 d = c - r;
    float w = (Mode == 0) ? first_weight(d, r) : saturate(MaskIn.Load(int3(q, 0)));
    dSum += w * d;
@@ -74,9 +77,11 @@ float first_weight(float3 d, float3 ref) {
  float mask = (Mode == 0) ? saturate(count > 0 ? mSum / count : 0)
                           : saturate(MaskIn.Load(int3(p, 0)));
  if (Mode == 0) MaskOut[id.xy] = mask;
+ float contrast = (lMax > lMin) ? (lMax - lMin) : 0.0;
+ float effMask = smoothstep(0.10, 0.55, mask) * (1.0 - 0.35 * smoothstep(0.10, 0.35, contrast));
  float3 lpD = (wSum > 0.01) ? (dSum / wSum) : 0;
  float3 dHere = chg - ref;
- float3 outRgb = chg - mask * (dHere - lpD);
+ float3 outRgb = chg - effMask * (dHere - lpD);
  ResultOut[id.xy] = float4(all(isfinite(outRgb)) ? max(outRgb, 0) : chg, 1);
 }
 )";

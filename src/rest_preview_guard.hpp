@@ -92,13 +92,19 @@ inline bool lightwarden_loaded() {
 inline std::mutex mutex;
 inline std::vector<void*> callbacks;
 inline std::vector<void(*)()> resetters;
-inline std::array<void*,3> exports{};
+inline std::array<void*,5> exports{};
 using Register=void(*)(reshade::addon_event,void*);
+using RegisterForAddon=void(*)(void*,reshade::addon_event,void*);
 using Overlay=void(*)(const char*,void(*)(reshade::api::effect_runtime*));
+using OverlayForAddon=void(*)(void*,const char*,void(*)(reshade::api::effect_runtime*));
 using Unregister=void(*)(void*);
 inline Register original_register=nullptr;
+inline RegisterForAddon original_register_for_addon=nullptr;
 inline Overlay original_overlay=nullptr;
+inline OverlayForAddon original_overlay_for_addon=nullptr;
 inline Unregister original_unregister=nullptr;
+thread_local bool in_register_event=false;
+thread_local bool in_register_overlay=false;
 
 // REST owns one set of game buffers. Capture tools briefly create a D3D12
 // device inside this D3D11 host. Its teardown cannot release those buffers.
@@ -106,15 +112,21 @@ template<class... Args> bool foreign_device(Args...) { return false; }
 inline bool foreign_device(reshade::api::device *device) {
     return device && device->get_api() != reshade::api::device_api::d3d11;
 }
-bool from_rest(void* address){
+inline bool module_matches_lower(void* address,const wchar_t* needle,std::atomic<HMODULE>* record=nullptr){
     HMODULE module=nullptr;wchar_t path[32768]{};
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCWSTR>(address),&module)||!GetModuleFileNameW(module,path,32768))return false;
     auto name=wcsrchr(path,L'\\');name=name?name+1:path;
     std::wstring lower(name);
     for(wchar_t &ch:lower) ch=static_cast<wchar_t>(std::towlower(ch));
-    if(lower.find(L"shadertoggler")==std::wstring::npos)return false;
-    owner=module;return true;
+    if(lower.find(needle)==std::wstring::npos)return false;
+    if(record)*record=module;return true;
+}
+bool from_rest(void* address){
+    return module_matches_lower(address,L"shadertoggler",&owner);
+}
+bool from_lightwarden(void* address){
+    return module_matches_lower(address,L"lightwarden");
 }
 
 // Detour the registered function itself: ReShade keeps its original callback
@@ -146,6 +158,35 @@ template<class R,class... A> struct Bank<R(*)(A...)>{
         ++count;callbacks.push_back(address);return true;
     }
 };
+// Preview-only guard for Lightwarden: never suppress Lightwarden on the game
+// window, only inside an addon-owned CharaView preview runtime (prevents
+// Lightwarden from entering PostStatus=7 / SceneStatus=11).
+template<class> struct PreviewOnlyBank;
+template<class R,class... A> struct PreviewOnlyBank<R(*)(A...)>{
+    using Fn=R(*)(A...);
+    inline static std::array<std::atomic<Fn>,16> originals{};
+    inline static size_t count=0;
+    template<size_t I> static R call(A... args){
+        if(private_depth){++suppressed;if constexpr(!std::is_void_v<R>)return R{};else return;}
+        if(auto fn=originals[I].load()){++forwarded;return fn(std::forward<A>(args)...);}
+        if constexpr(!std::is_void_v<R>)return R{};
+    }
+    template<size_t... I>static constexpr auto entries(std::index_sequence<I...>){return std::array<Fn,sizeof...(I)>{&call<I>...};}
+    static void reset(){
+        for(size_t i=0;i<count;++i)originals[i].store(nullptr);
+        count=0;
+    }
+    static bool attach(void* address){
+        constexpr auto wrappers=entries(std::make_index_sequence<16>{});
+        if(count==wrappers.size())return false;
+        void* trampoline=nullptr;
+        if(MH_CreateHook(address,reinterpret_cast<void*>(wrappers[count]),&trampoline)!=MH_OK)return false;
+        originals[count]=reinterpret_cast<Fn>(trampoline);
+        if(MH_EnableHook(address)!=MH_OK){originals[count]=nullptr;MH_RemoveHook(address);return false;}
+        if(count==0 && std::find(resetters.begin(),resetters.end(),&reset)==resetters.end())resetters.push_back(&reset);
+        ++count;callbacks.push_back(address);return true;
+    }
+};
 template<class Fn>void protect(void* callback){
     std::lock_guard lock(mutex);
     if(std::find(callbacks.begin(),callbacks.end(),callback)!=callbacks.end())return;
@@ -153,7 +194,12 @@ template<class Fn>void protect(void* callback){
         ready=false;reshade::log::message(reshade::log::level::error,"Preview REST guard could not protect a callback; private preview runtime creation blocked.");
     }
 }
-void register_event(reshade::addon_event event,void* callback){
+template<class Fn>void protect_lightwarden_preview(void* callback){
+    std::lock_guard lock(mutex);
+    if(std::find(callbacks.begin(),callbacks.end(),callback)!=callbacks.end())return;
+    PreviewOnlyBank<Fn>::attach(callback);
+}
+bool filter_event(reshade::addon_event event,void* callback){
     if(from_rest(callback)){
         // Lightwarden loads alphabetically before REST and provides its own pre-UI
         // ReShade pass. Drop REST registrations automatically so users never need
@@ -164,7 +210,7 @@ void register_event(reshade::addon_event event,void* callback){
                 reshade::log::message(reshade::log::level::info,
                     "XIVRenderPhase: Lightwarden detected; automatically disabling ReshadeEffectShaderToggler (REST) for this session.");
             ++suppressed;
-            return;
+            return false;
         }
         switch(event){
 #define GUARD(e) case reshade::addon_event::e:protect<reshade::addon_event_traits<reshade::addon_event::e>::decl>(callback);break
@@ -178,15 +224,63 @@ void register_event(reshade::addon_event event,void* callback){
 #undef GUARD
         default:break;
         }
+    } else if(from_lightwarden(callback)){
+        switch(event){
+#define LW_GUARD(e) case reshade::addon_event::e:protect_lightwarden_preview<reshade::addon_event_traits<reshade::addon_event::e>::decl>(callback);break
+        LW_GUARD(init_effect_runtime);LW_GUARD(destroy_effect_runtime);
+        LW_GUARD(reshade_begin_effects);LW_GUARD(reshade_finish_effects);
+        LW_GUARD(reshade_present);LW_GUARD(reshade_reloaded_effects);
+#undef LW_GUARD
+        default:break;
+        }
+    }
+    return true;
+}
+void register_event(reshade::addon_event event,void* callback){
+    if(!in_register_event){
+        in_register_event=true;
+        const bool forward=filter_event(event,callback);
+        if(forward)original_register(event,callback);
+        in_register_event=false;
+        return;
     }
     original_register(event,callback);
 }
+void register_event_for_addon(void* module,reshade::addon_event event,void* callback){
+    if(!in_register_event){
+        in_register_event=true;
+        const bool forward=filter_event(event,callback);
+        if(forward)original_register_for_addon(module,event,callback);
+        in_register_event=false;
+        return;
+    }
+    original_register_for_addon(module,event,callback);
+}
 void register_overlay(const char* name,void(*callback)(reshade::api::effect_runtime*)){
-    if(from_rest(reinterpret_cast<void*>(callback))){
-        if(lightwarden_loaded()){++suppressed;return;}
-        protect<decltype(callback)>(reinterpret_cast<void*>(callback));
+    if(!in_register_overlay){
+        in_register_overlay=true;
+        if(from_rest(reinterpret_cast<void*>(callback))){
+            if(lightwarden_loaded()){++suppressed;in_register_overlay=false;return;}
+            protect<decltype(callback)>(reinterpret_cast<void*>(callback));
+        }
+        original_overlay(name,callback);
+        in_register_overlay=false;
+        return;
     }
     original_overlay(name,callback);
+}
+void register_overlay_for_addon(void* module,const char* name,void(*callback)(reshade::api::effect_runtime*)){
+    if(!in_register_overlay){
+        in_register_overlay=true;
+        if(from_rest(reinterpret_cast<void*>(callback))){
+            if(lightwarden_loaded()){++suppressed;in_register_overlay=false;return;}
+            protect<decltype(callback)>(reinterpret_cast<void*>(callback));
+        }
+        original_overlay_for_addon(module,name,callback);
+        in_register_overlay=false;
+        return;
+    }
+    original_overlay_for_addon(module,name,callback);
 }
 void remove_callbacks(){
     std::lock_guard lock(mutex);
@@ -207,23 +301,47 @@ bool initialize(HMODULE host){
     const auto status=MH_Initialize();if(status!=MH_OK&&status!=MH_ERROR_ALREADY_INITIALIZED)return false;
     exports={reinterpret_cast<void*>(GetProcAddress(host,"ReShadeRegisterEvent")),
         reinterpret_cast<void*>(GetProcAddress(host,"ReShadeRegisterOverlay")),
-        reinterpret_cast<void*>(GetProcAddress(host,"ReShadeUnregisterAddon"))};
+        reinterpret_cast<void*>(GetProcAddress(host,"ReShadeUnregisterAddon")),
+        reinterpret_cast<void*>(GetProcAddress(host,"ReShadeRegisterEventForAddon")),
+        reinterpret_cast<void*>(GetProcAddress(host,"ReShadeRegisterOverlayForAddon"))};
     if(!exports[0]||!exports[1]||!exports[2]){exports={};return false;}
-    const std::array<void*,3> replacements{
+    const std::array<void*,5> replacements{
         reinterpret_cast<void*>(&register_event),
         reinterpret_cast<void*>(&register_overlay),
-        reinterpret_cast<void*>(&unregister_addon)};
-    const std::array<void**,3> originals{
+        reinterpret_cast<void*>(&unregister_addon),
+        reinterpret_cast<void*>(&register_event_for_addon),
+        reinterpret_cast<void*>(&register_overlay_for_addon)};
+    const std::array<void**,5> originals{
         reinterpret_cast<void**>(&original_register),
         reinterpret_cast<void**>(&original_overlay),
-        reinterpret_cast<void**>(&original_unregister)};
-    size_t created=0;
-    for(;created<exports.size();++created)
-        if(MH_CreateHook(exports[created],replacements[created],originals[created])!=MH_OK)break;
-    bool ok=created==exports.size();
-    if(ok)for(auto target:exports)if(MH_EnableHook(target)!=MH_OK){ok=false;break;}
+        reinterpret_cast<void**>(&original_unregister),
+        reinterpret_cast<void**>(&original_register_for_addon),
+        reinterpret_cast<void**>(&original_overlay_for_addon)};
+    // First 3 exports are mandatory; *ForAddon hooks are optional (ReShade 6.9.1+ primary entry points).
+    for(size_t i=0;i<3;++i){
+        if(MH_CreateHook(exports[i],replacements[i],originals[i])!=MH_OK){
+            for(size_t j=0;j<i;++j){MH_DisableHook(exports[j]);MH_RemoveHook(exports[j]);*originals[j]=nullptr;}
+            exports={};return false;
+        }
+    }
+    for(size_t i=3;i<exports.size();++i){
+        if(exports[i] && MH_CreateHook(exports[i],replacements[i],originals[i])!=MH_OK){
+            exports[i]=nullptr;
+            *originals[i]=nullptr;
+        }
+    }
+    bool ok=true;
+    for(size_t i=0;i<exports.size();++i){
+        if(!exports[i])continue;
+        if(MH_EnableHook(exports[i])!=MH_OK){
+            if(i<3){ok=false;break;}
+            MH_RemoveHook(exports[i]);
+            exports[i]=nullptr;
+            *originals[i]=nullptr;
+        }
+    }
     if(!ok){
-        for(size_t i=0;i<created;++i){MH_DisableHook(exports[i]);MH_RemoveHook(exports[i]);*originals[i]=nullptr;}
+        for(size_t i=0;i<exports.size();++i)if(exports[i]){MH_DisableHook(exports[i]);MH_RemoveHook(exports[i]);*originals[i]=nullptr;}
         exports={};return false;
     }
     ready=true;return true;
@@ -232,5 +350,6 @@ void shutdown(){
     ready=false;remove_callbacks();
     for(auto target:exports)if(target){MH_DisableHook(target);MH_RemoveHook(target);}
     exports={};original_register=nullptr;original_overlay=nullptr;original_unregister=nullptr;
+    original_register_for_addon=nullptr;original_overlay_for_addon=nullptr;
 }
 }

@@ -1,0 +1,196 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shlobj.h>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+namespace xivrender::ffxiv_config {
+
+// Read-only snapshot of relevant FFXIV.cfg settings.
+struct Snapshot {
+    bool loaded = false;
+    std::string path;
+
+    bool has_upscale_type = false;
+    int upscale_type = -1; // FFXIV.cfg: 0 = FSR, 1 = DLSS
+
+    bool has_fps = false;
+    int fps = -1; // 0 = None, 1 = 1/1, 2 = 1/2, 3 = 1/4 (or exact cap depending on patch)
+
+    bool has_fps_inactive = false;
+    int fps_inactive = -1;
+
+    bool has_screen_mode = false;
+    int screen_mode = -1; // 0 = Windowed, 1 = Fullscreen, 2 = Borderless Windowed
+
+    bool has_drs_type = false;
+    int drs_type = -1; // 0 = Off, 1 = On
+
+    bool has_drs_threshold = false;
+    int drs_threshold = -1;
+
+    bool has_drs_cutscene = false;
+    int drs_cutscene = -1;
+
+    bool has_gamma = false;
+    int gamma = -1;
+
+    bool has_tex_filter = false;
+    int tex_filter = -1;
+
+    bool has_tex_aniso = false;
+    int tex_aniso = -1;
+
+    bool has_lod_type = false;
+    int lod_type = -1;
+};
+
+namespace detail {
+
+inline bool parse_int_token(std::string_view sv, int &out) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r'))
+        sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r'))
+        sv.remove_suffix(1);
+    if (sv.empty())
+        return false;
+    std::string tmp(sv);
+    char *end = nullptr;
+    const long v = std::strtol(tmp.c_str(), &end, 10);
+    if (end == tmp.c_str() || (*end != '\0' && *end != ' ' && *end != '\t'))
+        return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+inline std::filesystem::path find_ffxiv_cfg_path() {
+    // Load SHGetKnownFolderPath dynamically so header-only consumers avoid extra link deps.
+    if (HMODULE shell32 = GetModuleHandleW(L"shell32.dll")) {
+        using KnownFolderFn = HRESULT(WINAPI *)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR *);
+        if (auto fn = reinterpret_cast<KnownFolderFn>(GetProcAddress(shell32, "SHGetKnownFolderPath"))) {
+            PWSTR raw = nullptr;
+            if (SUCCEEDED(fn(FOLDERID_Documents, 0, nullptr, &raw)) && raw) {
+                std::filesystem::path p = std::filesystem::path(raw) / L"My Games" /
+                                          L"FINAL FANTASY XIV - A Realm Reborn" / L"FFXIV.cfg";
+                if (HMODULE ole32 = GetModuleHandleW(L"ole32.dll")) {
+                    using FreeFn = void(WINAPI *)(LPVOID);
+                    if (auto free_fn = reinterpret_cast<FreeFn>(GetProcAddress(ole32, "CoTaskMemFree")))
+                        free_fn(raw);
+                }
+                return p;
+            }
+        }
+    }
+    return {};
+}
+
+} // namespace detail
+
+// Pure string parser suitable for unit tests and live file reading.
+inline Snapshot parse_string(std::string_view text) {
+    Snapshot s;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t eol = text.find('\n', pos);
+        std::string_view line = (eol == std::string_view::npos) ? text.substr(pos) : text.substr(pos, eol - pos);
+        pos = (eol == std::string_view::npos) ? text.size() : (eol + 1);
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+            line.remove_prefix(1);
+        if (line.empty() || line.front() == '<' || line.front() == '#')
+            continue;
+        std::size_t sep = line.find_first_of(" \t");
+        if (sep == std::string_view::npos)
+            continue;
+        const std::string_view key = line.substr(0, sep);
+        int val = 0;
+        if (!detail::parse_int_token(line.substr(sep + 1), val))
+            continue;
+        if (key == "GraphicsRezoUpscaleType") {
+            s.has_upscale_type = true;
+            s.upscale_type = val;
+        } else if (key == "Fps") {
+            s.has_fps = true;
+            s.fps = val;
+        } else if (key == "FPSInActive") {
+            s.has_fps_inactive = true;
+            s.fps_inactive = val;
+        } else if (key == "ScreenMode") {
+            s.has_screen_mode = true;
+            s.screen_mode = val;
+        } else if (key == "DynamicRezoType") {
+            s.has_drs_type = true;
+            s.drs_type = val;
+        } else if (key == "DynamicRezoThreshold") {
+            s.has_drs_threshold = true;
+            s.drs_threshold = val;
+        } else if (key == "DynamicRezoEnableCutScene") {
+            s.has_drs_cutscene = true;
+            s.drs_cutscene = val;
+        } else if (key == "Gamma") {
+            s.has_gamma = true;
+            s.gamma = val;
+        } else if (key == "TextureFilterQuality_DX11") {
+            s.has_tex_filter = true;
+            s.tex_filter = val;
+        } else if (key == "TextureAnisotropicQuality_DX11") {
+            s.has_tex_aniso = true;
+            s.tex_aniso = val;
+        } else if (key == "LodType_DX11") {
+            s.has_lod_type = true;
+            s.lod_type = val;
+        }
+    }
+    s.loaded = s.has_upscale_type || s.has_fps || s.has_screen_mode || s.has_drs_type || s.has_gamma ||
+               s.has_tex_filter || s.has_tex_aniso || s.has_lod_type;
+    return s;
+}
+
+inline Snapshot read(bool force_refresh = false) {
+    static std::mutex s_mutex;
+    static Snapshot s_cached;
+    static FILETIME s_last_write{};
+    static bool s_have_write = false;
+    static ULONGLONG s_last_stat = 0;
+
+    std::lock_guard lock(s_mutex);
+    const ULONGLONG now = GetTickCount64();
+    if (!force_refresh && s_last_stat != 0 && (now - s_last_stat) < 5000)
+        return s_cached;
+    s_last_stat = now;
+
+    const auto path = detail::find_ffxiv_cfg_path();
+    if (path.empty())
+        return s_cached;
+
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+        return s_cached;
+
+    if (!force_refresh && s_have_write && fad.ftLastWriteTime.dwLowDateTime == s_last_write.dwLowDateTime &&
+        fad.ftLastWriteTime.dwHighDateTime == s_last_write.dwHighDateTime)
+        return s_cached;
+
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        return s_cached;
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    Snapshot next = parse_string(buf.str());
+    next.path = path.string();
+    s_cached = std::move(next);
+    s_last_write = fad.ftLastWriteTime;
+    s_have_write = true;
+    return s_cached;
+}
+
+} // namespace xivrender::ffxiv_config

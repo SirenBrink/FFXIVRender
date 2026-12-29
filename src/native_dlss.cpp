@@ -105,7 +105,8 @@ NVSDK_NGX_Result NVSDK_CONV optimal(NVSDK_NGX_Parameter *p) {
     const int quality = integer_value(p, NVSDK_NGX_Parameter_PerfQualityValue);
     const auto width = value(p, NVSDK_NGX_Parameter_Width), height = value(p, NVSDK_NGX_Parameter_Height);
     const auto scale = ngx_scale(quality);
-    const bool control = !stopping && p && fixed_dlss_resolution(cfg.dlss) && scale && width && height &&
+    const bool control = !stopping && p && !lightwarden::dlss_active_in_lightwarden() &&
+                         fixed_dlss_resolution(cfg.dlss) && scale && width && height &&
                          width == status.display_width && height == status.display_height && width <= 16384 &&
                          height <= 16384;
     if (control && quality == 4)
@@ -207,8 +208,9 @@ NVSDK_NGX_Result NVSDK_CONV create(ID3D11DeviceContext *context, NVSDK_NGX_Featu
     auto f = dimensions(p);
     const auto settings = settings_snapshot();
     std::array<unsigned, 6> previous{};
+    const bool lw_dlss = lightwarden::dlss_active_in_lightwarden();
     const bool override =
-        f.main && settings.dlss.enabled && settings.dlss.model_preset != DlssModelPreset::Automatic;
+        f.main && !lw_dlss && settings.dlss.enabled && settings.dlss.model_preset != DlssModelPreset::Automatic;
     if (override)
         for (size_t i = 0; i < preset_keys.size(); ++i) {
             previous[i] = value(p, preset_keys[i]);
@@ -217,7 +219,7 @@ NVSDK_NGX_Result NVSDK_CONV create(ID3D11DeviceContext *context, NVSDK_NGX_Featu
     // Let FFXIV and NGX own the handle and all GPU model history. A live preset
     // request uses the native resize/recreate path, never a second private model.
     const int previous_quality = integer_value(p, NVSDK_NGX_Parameter_PerfQualityValue);
-    const bool custom_ultra_quality = f.main && fixed_dlss_resolution(settings.dlss) && previous_quality == 4;
+    const bool custom_ultra_quality = f.main && !lw_dlss && fixed_dlss_resolution(settings.dlss) && previous_quality == 4;
     if (custom_ultra_quality)
         p->Set(NVSDK_NGX_Parameter_PerfQualityValue, 2);
     const unsigned original_flags = value(p, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags);
@@ -238,7 +240,7 @@ NVSDK_NGX_Result NVSDK_CONV create(ID3D11DeviceContext *context, NVSDK_NGX_Featu
     if (result == NVSDK_NGX_Result_Success && handle && *handle) {
         features[*handle] = f;
         if (f.main) {
-            if(f.flags_known)preview::set_main_hdr((f.flags&NVSDK_NGX_DLSS_Feature_Flags_IsHDR)!=0);
+            if (f.flags_known) preview::set_main_hdr(hdr::active());
             modify_status([&](Status &s) {
                 s.last_created_model =
                     override ? int(settings.dlss.model_preset) : int(DlssModelPreset::Automatic);
@@ -309,7 +311,7 @@ NVSDK_NGX_Result NVSDK_CONV evaluate(ID3D11DeviceContext *context, const NVSDK_N
     }
     const auto settings = settings_snapshot();
     if (f.main && f.width && f.height && f.out_width && f.out_height) {
-        if(f.flags_known)preview::set_main_hdr((f.flags&NVSDK_NGX_DLSS_Feature_Flags_IsHDR)!=0);
+        if (f.flags_known) preview::set_main_hdr(hdr::active());
         ffxiv::measured_size(f.width, f.height, f.out_width, f.out_height);
         ComPtr<ID3D11Device> device;
         context->GetDevice(&device);
@@ -321,7 +323,8 @@ NVSDK_NGX_Result NVSDK_CONV evaluate(ID3D11DeviceContext *context, const NVSDK_N
         ComPtr<ID3D11Texture2D> depth_texture;
         if (raw)
             raw->QueryInterface(IID_PPV_ARGS(&depth_texture));
-        if (depth_texture && settings.reshade.automatic_depth)
+        if (depth_texture && settings.reshade.automatic_depth &&
+            (!lightwarden::present() || settings.reshade.native_guides))
             depth::capture(context, depth_texture.Get(), f.width, f.height,
                            value(p, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X),
                            value(p, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y), f.out_width,
@@ -374,12 +377,21 @@ NVSDK_NGX_Result NVSDK_CONV evaluate(ID3D11DeviceContext *context, const NVSDK_N
         };
         auto color=hdr_feature?hdr_input.color:texture(NVSDK_NGX_Parameter_Color);
         auto depth=texture(NVSDK_NGX_Parameter_Depth), motion=texture(NVSDK_NGX_Parameter_MotionVectors);
+        const auto is_float_tex = [](ID3D11Texture2D *tex) {
+            if (!tex) return false;
+            D3D11_TEXTURE2D_DESC d{};
+            tex->GetDesc(&d);
+            return d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                   d.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
+                   d.Format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+        };
+        const bool linear_hdr_input = hdr_feature || is_float_tex(color.Get());
         nr::FrameInput pre;
         pre.model_reference_width=nr_reference_width;
         pre.model_reference_height=nr_reference_height;
         pre.frame_id=frame_id; pre.sr_feature=handle;
         pre.reset=value(p,NVSDK_NGX_Parameter_Reset)!=0;
-        pre.hdr=(f.flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR)!=0;
+        pre.hdr=linear_hdr_input;
         pre.motion_jittered=(f.flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered)!=0;
         auto &i=pre.images;
         i.color=color.Get(); i.depth=depth.Get(); i.motion=motion.Get();
@@ -400,7 +412,7 @@ NVSDK_NGX_Result NVSDK_CONV evaluate(ID3D11DeviceContext *context, const NVSDK_N
         i.motion_scale_x *= f.out_width ? float(f.width)/f.out_width : 0;
         i.motion_scale_y *= f.out_height ? float(f.height)/f.out_height : 0;
         i.depth_inverted=(f.flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted)!=0;
-        i.linear_hdr=pre.hdr;
+        i.linear_hdr=linear_hdr_input;
         const auto nr_started=fg::TimingClock::now();
         native_nr::before_upscale(pre);
         if (profile_timing) fg::note_timing(fg::TimingPhase::NeuralRendering,fg::elapsed_ms(nr_started));
@@ -474,8 +486,17 @@ NVSDK_NGX_Result NVSDK_CONV evaluate(ID3D11DeviceContext *context, const NVSDK_N
         p->Get(NVSDK_NGX_Parameter_MV_Scale_X, &images.motion_scale_x);
         p->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &images.motion_scale_y);
         images.depth_inverted = (f.flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
-        frame.hdr = (f.flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0;
-        images.linear_hdr = frame.hdr;
+        const auto is_float_out = [](ID3D11Texture2D *tex) {
+            if (!tex) return false;
+            D3D11_TEXTURE2D_DESC d{};
+            tex->GetDesc(&d);
+            return d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                   d.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
+                   d.Format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+        };
+        const bool linear_hdr_output = hdr_feature || is_float_out(color.Get());
+        frame.hdr = linear_hdr_output;
+        images.linear_hdr = linear_hdr_output;
         frame.motion_jittered = (f.flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
         frame.reset = value(p, NVSDK_NGX_Parameter_Reset) != 0;
         frame.sr_feature = handle;
@@ -745,12 +766,18 @@ void poll() {
     if (installed || stopping)
         return;
     std::lock_guard lock(mutex);
-    if (installed || stopping || GetTickCount64() - last_probe < 500)
+    static ULONGLONG probe_interval_ms = 500;
+    if (installed || stopping || GetTickCount64() - last_probe < probe_interval_ms)
         return;
     last_probe = GetTickCount64();
     HMODULE module = find_runtime();
-    if (!module)
+    if (!module) {
+        // Exponential backoff when DLSS is absent (AMD/Intel or FSR mode) to
+        // avoid EnumProcessModules hitches every 500 ms on the Present thread.
+        probe_interval_ms = std::min<ULONGLONG>(probe_interval_ms * 2, 5000);
         return;
+    }
+    probe_interval_ms = 500;
     DWORD bridge_error = ERROR_MOD_NOT_FOUND;
     if (!caller_bridge) {
         HMODULE self = nullptr;

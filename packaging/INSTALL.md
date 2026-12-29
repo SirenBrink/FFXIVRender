@@ -1,10 +1,10 @@
-# XIVRender 0.5.4
+# XIVRender 0.5.5
 
 XIVRender prefers the supplied `nvngx_dlss.dll` beside the addon for NVIDIA cached SR model requests. Keep that DLL in the game folder beside `ffxiv_dx11.exe`. The addon filters NVIDIA's public SR override setting queries inside the game process, while leaving saved NVIDIA profiles unchanged. Restart after installing; existing live DLSS handles are never migrated between model DLLs. A missing/unrecognized local DLL or late addon load is reported under Diagnostics and Copy rendering status.
 
 ## Manual installation
 
-1. Install **ReShade 6.8.0 with full add-on support** for FFXIV's DirectX 11 executable yourself. ReShade and third-party shader packs are not included.
+1. Install **ReShade 6.8.0–6.9.1 with full add-on support** for FFXIV's DirectX 11 executable yourself. ReShade and third-party shader packs are not included.
 2. Close FFXIV. Back up any existing XIVRender and REST files before replacing them.
 3. Extract this ZIP into the **game** folder containing **ffxiv_dx11.exe**. The two XIVRender addons, **ReshadeEffectShaderToggler.addon64**, and **nvngx_dlss.dll** belong beside that executable; leave **XIVRender/runtime** intact. Back up an existing root **nvngx_dlss.dll** before replacing it. If upgrading an existing REST setup, keep your existing **ReshadeEffectShaderToggler.ini** instead of overwriting it unless you intend to reset its configuration. The bundled configuration provides the FFXIV HUD isolation groups without personal effect selections.
 4. Start FFXIV, select **NVIDIA DLSS** in the game's graphics settings, then open ReShade (normally Home) and select **XIVRender** under Add-ons. Select your options and use **Save settings**.

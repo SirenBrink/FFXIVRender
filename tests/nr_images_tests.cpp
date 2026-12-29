@@ -491,9 +491,18 @@ void run() {
     const auto rgb_bytes = read(device.Get(), context.Get(), prepared.texture.Get(), 8);
     std::vector<std::uint16_t> rgb(rgb_bytes.size() / 2);
     std::memcpy(rgb.data(), rgb_bytes.data(), rgb_bytes.size());
+    const auto srgb_to_lin = [](float v) {
+        return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+    };
+    const auto lin_to_srgb = [](float v) {
+        return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+    };
+    const float expected_r = lin_to_srgb(0.5f * (srgb_to_lin(0.25f) + srgb_to_lin(0.5f)));
     for (unsigned p = 0; p < 4; ++p) {
-        assert(rgb[p * 4] == 0x3600 && rgb[p * 4 + 1] == 0x3800 && rgb[p * 4 + 2] == 0x3a00 &&
-               rgb[p * 4 + 3] == 0x3c00);
+        assert(std::abs(half_value(rgb[p * 4]) - expected_r) < 0.002f);
+        assert(std::abs(half_value(rgb[p * 4 + 1]) - 0.5f) < 0.002f);
+        assert(std::abs(half_value(rgb[p * 4 + 2]) - 0.75f) < 0.002f);
+        assert(rgb[p * 4 + 3] == 0x3c00);
     }
     const auto z_bytes = read(device.Get(), context.Get(), pdepth.texture.Get(), 4);
     float first_depth = 0;
@@ -534,9 +543,12 @@ void run() {
         for (unsigned x = 0; x < 6; ++x) {
             const auto at = (y * 6 + x) * 4;
             if (x >= 1 && x <= 4 && y >= 1 && y <= 4) {
-                assert(composed[at] == ((x - 1) % 2 ? 0x3a00 : 0x3800));
-                assert(composed[at + 1] == 0x3a00 && composed[at + 2] == 0x3c00 &&
-                       composed[at + 3] == 0x3800);
+                const float base_r = ((x - 1) % 2) ? 0.5f : 0.25f;
+                const float expect_r = base_r + (0.625f - expected_r);
+                assert(std::abs(half_value(composed[at]) - expect_r) < 0.004f);
+                assert(std::abs(half_value(composed[at + 1]) - 0.75f) < 0.004f);
+                assert(std::abs(half_value(composed[at + 2]) - 1.0f) < 0.004f);
+                assert(composed[at + 3] == 0x3800);
             } else
                 for (unsigned channel = 0; channel < 4; ++channel)
                     assert(composed[at + channel] == color[at + channel]);

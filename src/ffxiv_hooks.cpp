@@ -39,6 +39,7 @@ struct State {
     std::mutex tick_mutex;
     std::atomic<bool> active{false};
     std::atomic<unsigned> inside{0}, requests{1}, forced_refresh{0};
+    std::atomic<ULONGLONG> lw_jitter_tick{0};
     std::atomic<std::uint64_t> render{0}, display{0};
     std::uintptr_t base = 0;
     Addresses addresses;
@@ -133,7 +134,8 @@ void begin_menu_frame(State &s) {
     std::uintptr_t config = 0;
     std::array<unsigned char, 0x7c> bytes{};
     FrontendState scene;
-    const bool needs_native_scene = fixed_dlss_resolution(requested.dlss);
+    const bool needs_native_scene =
+        fixed_dlss_resolution(requested.dlss) && !lightwarden::dlss_active_in_lightwarden();
     const bool active = s.active.load(std::memory_order_acquire) && native_dlss::active() &&
                         needs_native_scene && settings(s, config, bytes) && bytes[0x45] <= 1 &&
                         frontend(s, scene);
@@ -198,7 +200,8 @@ std::uintptr_t observe_query(const unsigned *display, unsigned *optimal, unsigne
     if (!s.active.load(std::memory_order_acquire) || (result & 0xff) == 0)
         return result;
     const auto requested = settings_snapshot();
-    if (!fixed_dlss_resolution(requested.dlss) || !native_dlss::active())
+    if (!fixed_dlss_resolution(requested.dlss) || !native_dlss::active() ||
+        lightwarden::dlss_active_in_lightwarden())
         return result;
     std::uintptr_t config = 0;
     std::array<unsigned char, 0x7c> config_bytes{};
@@ -238,7 +241,7 @@ std::uintptr_t observe_query(const unsigned *display, unsigned *optimal, unsigne
     return result;
 }
 void process_request(State &s, std::uintptr_t renderer) {
-    if (!native_dlss::active())
+    if (!native_dlss::active() || lightwarden::dlss_active_in_lightwarden())
         return;
     const auto request = s.requests.load(std::memory_order_acquire);
     const auto refresh = s.forced_refresh.load(std::memory_order_acquire);
@@ -373,10 +376,10 @@ bool attach_tick_slot(State &s, bool installing = false) {
     const auto now = GetTickCount64();
     if (!installing && now < s.next_tick_check)
         return bool(s.tick_slot.slot);
-    s.next_tick_check = now + 5000;
     if (!fg::presentation_requested(settings_snapshot().fg) || !s.addresses.framework_global ||
         !s.addresses.simulation_tick)
         return false;
+    s.next_tick_check = now + 5000;
     std::uintptr_t instance = 0, table = 0, target = 0;
     if (!read(s.base + s.addresses.framework_global, instance) || !read(instance, table) ||
         table % alignof(void *) || !read(table + 4 * sizeof(void *), target) || !executable_pointer(target)) {
@@ -435,7 +438,6 @@ void observe_update(std::uintptr_t renderer, float elapsed) {
             fg::diagnostics::SlowScope phase("native.tick_attachment");
             attach_tick_slot(s);
         }
-        fg::simulation_end();
         fg::render_begin();
         {
             fg::diagnostics::SlowScope phase("native.frontend_policy");
@@ -467,6 +469,8 @@ std::uintptr_t generate(std::uintptr_t opaque, float *x, float *y, unsigned fram
     float scaling = 0, amount = 0;
     std::memcpy(&scaling, bytes.data() + 0x4c, 4);
     std::memcpy(&amount, bytes.data() + 0x78, 4);
+    if (lightwarden::present() && (!std::isfinite(amount) || amount < 0.0f || amount > 4.0f))
+        s.lw_jitter_tick.store(GetTickCount64(), std::memory_order_release);
     const auto relative_scale = (float(native[0]) / native[2]) * scaling;
     const auto strength = (amount - .001f) * relative_scale * relative_scale + .001f;
     if (!std::isfinite(strength) || strength < .125f || strength > 4)
@@ -701,13 +705,52 @@ bool addresses_equal(const Addresses &a, const Addresses &b) {
            a.framework_vtable == b.framework_vtable && a.framework_global == b.framework_global &&
            a.framework_instance_reference == b.framework_instance_reference;
 }
-bool verify_live(const ImageView &file, std::uintptr_t base, std::uint32_t rva, std::size_t length) {
+// Returns the length of a known x64 detour/trampoline prologue at actual, or 0
+// if no standard detour pattern matches. Allows chaining safely when Dalamud or
+// Reloaded.Hooks plugins patch an entry point before XIVRender initializes.
+std::size_t detour_prologue_length(const std::uint8_t *actual, std::size_t length) {
+    if (length >= 14 && actual[0] == 0x68 && actual[5] == 0xC7 && actual[6] == 0x44 && actual[7] == 0x24 &&
+        actual[8] == 0x04 && actual[13] == 0xC3)
+        return 14; // push imm32; mov [rsp+4], imm32; ret
+    if (length >= 14 && actual[0] == 0xFF && actual[1] == 0x25 && actual[2] == 0 && actual[3] == 0 &&
+        actual[4] == 0 && actual[5] == 0)
+        return 14; // jmp qword ptr [rip+0]; dq target
+    if (length >= 13 && actual[0] == 0x49 && actual[1] == 0xBB && actual[10] == 0x41 && actual[11] == 0xFF &&
+        actual[12] == 0xE3)
+        return 13; // mov r11, imm64; jmp r11
+    if (length >= 12 && actual[0] == 0x48 && actual[1] == 0xB8 && actual[10] == 0xFF && actual[11] == 0xE0)
+        return 12; // mov rax, imm64; jmp rax (Reloaded.Hooks / Detours)
+    if (length >= 6 && actual[0] == 0xFF && actual[1] == 0x25)
+        return 6; // jmp qword ptr [rip+disp32]
+    if (length >= 5 && actual[0] == 0xE9)
+        return 5; // jmp rel32
+    return 0;
+}
+bool verify_live(const ImageView &file, std::uintptr_t base, std::uint32_t rva, std::size_t length,
+                 bool allow_detour = false, const char *label = nullptr) {
     const auto expected = file.read(rva, length);
     std::array<std::uint8_t, 128> actual{};
-    return length <= actual.size() && expected.size() == length && read(base + rva, actual.data(), length) &&
-           std::equal(expected.begin(), expected.end(), actual.begin());
+    if (length > actual.size() || expected.size() != length || !read(base + rva, actual.data(), length))
+        return false;
+    if (std::equal(expected.begin(), expected.end(), actual.begin()))
+        return true;
+    if (allow_detour && length >= 18) {
+        const auto skip = detour_prologue_length(actual.data(), length);
+        if (skip > 0 && skip < length &&
+            std::equal(expected.begin() + std::ptrdiff_t(skip), expected.end(),
+                       actual.begin() + std::ptrdiff_t(skip))) {
+            log_message(std::string("Existing hook prologue tolerated on ") +
+                        (label ? label : "native entry") + " (chaining safely)");
+            return true;
+        }
+    }
+    return false;
 }
 } // namespace
+bool lightwarden_jitter_detected() {
+    const auto tick = state().lw_jitter_tick.load(std::memory_order_acquire);
+    return tick != 0 && GetTickCount64() - tick < 2500;
+}
 bool install_hooks(const Report &report, std::span<const std::uint8_t> raw_file, std::string &error) {
     auto &s = state();
     std::lock_guard lock(s.mutex);
@@ -727,19 +770,28 @@ bool install_hooks(const Report &report, std::span<const std::uint8_t> raw_file,
     }
     const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     const auto &a = verified.addresses;
-    for (const auto [rva, length] :
-         std::array<std::pair<std::uint32_t, std::size_t>, 10>{{{a.query_size, 64},
-                                                                {a.feature_descriptor_compare, 40},
-                                                                {a.renderer_update, 96},
-                                                                {a.resize_dispatch, 64},
-                                                                {a.jitter_getter, 8},
-                                                                {a.halton_generator, 32},
-                                                                {a.jitter_packet_return - 5, 13},
-                                                                {a.halton_camera_return - 5, 32},
-                                                                {a.camera_update, 128},
-                                                                {a.preview_accessor, 18}}})
-        if (!verify_live(*file, base, rva, length)) {
-            error = "Live native code differs from the inspected file (patch or another hook)";
+    struct LiveCheck {
+        std::uint32_t rva;
+        std::size_t length;
+        bool allow_detour;
+        const char *label;
+    };
+    const std::array<LiveCheck, 10> checks{{
+        {a.query_size, 64, true, "query_size"},
+        {a.feature_descriptor_compare, 40, true, "feature_descriptor_compare"},
+        {a.renderer_update, 96, true, "renderer_update"},
+        {a.resize_dispatch, 64, true, "resize_dispatch"},
+        {a.jitter_getter, 8, false, "jitter_getter"},
+        {a.halton_generator, 32, true, "halton_generator"},
+        {a.jitter_packet_return - 5, 13, false, "jitter_packet_return"},
+        {a.halton_camera_return - 5, 32, false, "halton_camera_return"},
+        {a.camera_update, 128, true, "camera_update"},
+        {a.preview_accessor, 18, true, "preview_accessor"},
+    }};
+    for (const auto &c : checks)
+        if (!verify_live(*file, base, c.rva, c.length, c.allow_detour, c.label)) {
+            error = std::string("Live native code differs from the inspected file on ") + c.label +
+                    " (patch or another hook)";
             return false;
         }
     if (a.game_main && (!verify_live(*file, base, a.frontend_reference, 16) ||
@@ -833,7 +885,12 @@ void remove_hooks() {
     s.targets.clear();
 }
 void settings_changed() {
-    state().requests.fetch_add(1, std::memory_order_release);
+    auto &s = state();
+    {
+        std::lock_guard lock(s.tick_mutex);
+        s.next_tick_check = 0;
+    }
+    s.requests.fetch_add(1, std::memory_order_release);
 }
 void finish_frame() {
     auto &s = state();
@@ -849,6 +906,26 @@ bool quality_hooks_active() {
 }
 bool jitter_hooks_active() {
     return state().active.load(std::memory_order_acquire);
+}
+int live_upscaler_mode() {
+    auto &s = state();
+    if (!s.addresses.settings_global)
+        return -1;
+    std::uintptr_t address = 0;
+    unsigned char mode = 0;
+    if (!read(s.base + s.addresses.settings_global, address) || !read(address + 0x54, mode))
+        return -1;
+    return static_cast<int>(mode);
+}
+int live_drs_enabled() {
+    auto &s = state();
+    if (!s.addresses.settings_global)
+        return -1;
+    std::uintptr_t address = 0;
+    unsigned char drs = 0;
+    if (!read(s.base + s.addresses.settings_global, address) || !read(address + 0x44, drs))
+        return -1;
+    return drs ? 1 : 0;
 }
 void measured_size(unsigned rw, unsigned rh, unsigned dw, unsigned dh) {
     auto &s = state();

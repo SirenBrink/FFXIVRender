@@ -751,9 +751,17 @@ bool Pipeline::FinishAsync() {
     auto prev_cmp = s.previous_settings;
     prev_cmp.view_mode = cfg.view_mode;
     f.reset_residual = flight.reset || cfg != prev_cmp;
+    auto compose_cfg = cfg;
+    if (f.color_jittered) {
+        // PreSR applies sharpening, Match Game Tones, and view modes once at
+        // full output resolution in PreSr::Apply().
+        compose_cfg.rcas_sharpening = 0.0f;
+        compose_cfg.match_game_tones = NrMatchTones::Off;
+        compose_cfg.view_mode = NrViewMode::Nr;
+    }
     const bool applied =
         s.images.Composite(s.attached.Get(), f, flight.target.width, flight.target.height,
-                           flight.frame->colour_in.srv11.Get(), flight.frame->colour_out.srv11.Get(), error, &cfg);
+                           flight.frame->colour_in.srv11.Get(), flight.frame->colour_out.srv11.Get(), error, &compose_cfg);
     const auto composition_error = error;
     if (!s.bridge.EndFrame(*flight.frame, error))
         return s.fail(error);
@@ -784,6 +792,20 @@ bool Pipeline::FinishAsync() {
 void Pipeline::CancelAsync() {
     impl_->cancel_inflight();
 }
+void Pipeline::NoteCachedFrame(unsigned edit_cadence) {
+    auto &s = *impl_;
+    auto &report = s.status;
+    if (report.gpu_timing_valid)
+        report.effective_ms = report.gpu_ms / static_cast<float>(std::clamp(edit_cadence, 1u, 4u));
+    report.active = true;
+    report.paused = false;
+    report.failed = false;
+    ++report.cached_frames;
+    ++report.applied;
+    report.message = "NR active: " + std::to_string(s.running.passes ? s.running.passes : 1u) +
+                     ((s.running.passes == 1 || !s.running.passes) ? " pass" : " passes") +
+                     " (Edit Cache " + std::to_string(std::max(1u, edit_cadence)) + "x)";
+}
 bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &cfg, bool focused) {
     auto &s = *impl_;
     auto &report = s.status;
@@ -792,7 +814,7 @@ bool Pipeline::Process(const FrameInput &input, const NeuralRenderingSettings &c
     auto prev_cmp = s.previous_settings;
     prev_cmp.view_mode = cfg.view_mode;
     if (cfg.enabled && (!cfg.pause_on_focus_loss || focused) && !s.failed && !s.recreate && !s.reset_next &&
-        !input.reset && !input.motion_jittered && !input.images.color_jittered && cfg.edit_cadence > 1 &&
+        !input.reset && !input.images.color_jittered && cfg.edit_cadence > 1 &&
         s.cadence_remaining > 0 && s.images.HasHistory() && s.frame_seen &&
         input.frame_id == s.previous_frame + 1 && input.sr_feature == s.previous_sr &&
         input.images.guide_width == s.previous_guide_width &&

@@ -1,5 +1,7 @@
 #include "xivrender/settings.hpp"
+#include "xivrender/ffxiv_config.hpp"
 #include "xivrender/frame_pacing.hpp"
+#include "xivrender/lightwarden_compat.hpp"
 #include "xivrender/nr_shortcut.hpp"
 #include "xivrender/policies.hpp"
 #include "xivrender/utf8_path.hpp"
@@ -393,6 +395,79 @@ int main() {
             const auto spiked = tracker.snapshot();
             check(spiked.count == 61 && spiked.stutters == 1 && spiked.max_ms == 50.0f && spiked.p99_ms == 50.0f,
                   "Injected spike/pause handling failed in pacing::Tracker");
+        }
+        {
+            const auto put_u32 = [](std::vector<std::uint8_t> &b, std::size_t off, std::uint32_t v) {
+                std::memcpy(b.data() + off, &v, sizeof(v));
+            };
+            std::vector<std::uint8_t> dof(4096, 0), atmos(4096, 0);
+            // Wrong magic must be rejected cleanly.
+            const auto invalid = xivrender::lightwarden::detail::parse_blocks(
+                dof.data(), dof.size(), atmos.data(), atmos.size());
+            check(!invalid.dof_bridge_valid && !invalid.atmos_valid, "Bad Lightwarden magics must be rejected");
+            put_u32(dof, 256, 0x4853574Cu); // 'LWSH'
+            put_u32(dof, 256 + 1244, 207);
+            put_u32(dof, 256 + 2716, 1u); // FollowSceneSize
+            put_u32(dof, 256 + 3744, 1u | 8u); // PostBeforeUi | PostScene
+            put_u32(dof, 256 + 3748, 3u); // PostStatus = REST blocking
+            put_u32(dof, 256 + 3768, 11u); // SceneStatus = second runtime blocked
+            put_u32(dof, 256 + 3784, 1u); // Tonemap active
+            put_u32(atmos, 0, 0x5441574Cu); // 'LWAT'
+            put_u32(atmos, 588, 1u | 8u); // HdrOutput | HdrOwn
+            put_u32(atmos, 680, 512u | 64u); // own active + PQ
+            put_u32(atmos, 740, 1u); // DLSS installed
+            put_u32(atmos, 756, (1u << 7) | 2u); // HDR10 active
+            put_u32(atmos, 784, 1u); // LensStack accumulating
+            const auto parsed = xivrender::lightwarden::detail::parse_blocks(
+                dof.data(), dof.size(), atmos.data(), atmos.size());
+            check(parsed.dof_bridge_valid && parsed.atmos_valid && parsed.addon_minor == 207 &&
+                      parsed.follow_scene_size && parsed.post_before_ui && parsed.post_scene &&
+                      parsed.rest_blocking && parsed.second_runtime_blocked && parsed.tonemap_active &&
+                      parsed.hdr_output && parsed.hdr_own_flag && parsed.hdr_own_active &&
+                      parsed.hdr_own_hdr10 && parsed.hdr_signal_pq && parsed.dlss_installed &&
+                      parsed.lens_stack_accumulating,
+                  "Lightwarden shared-memory parser mismatch");
+            const auto marker_on = folder / "lw_on.txt";
+            const auto marker_off = folder / "lw_off.txt";
+            const auto marker_kv = folder / "lw_kv.txt";
+            write(marker_on, "1\n");
+            write(marker_off, "pending\n");
+            write(marker_kv, "hdr_own=0\n");
+            check(xivrender::lightwarden::marker_enabled(marker_on) &&
+                      !xivrender::lightwarden::marker_enabled(marker_off) &&
+                      !xivrender::lightwarden::marker_enabled(marker_kv),
+                  "Lightwarden marker parser mismatch");
+        }
+        {
+            const std::string cfg_text =
+                "<FINAL FANTASY XIV Config File>\r\n"
+                "<Display Settings>\r\n"
+                "ScreenMode 2\r\n"
+                "Fps 0\r\n"
+                "FPSInActive 1\r\n"
+                "<Graphics Settings>\r\n"
+                "GraphicsRezoUpscaleType\t1\r\n"
+                "DynamicRezoType 1\r\n"
+                "DynamicRezoThreshold 60\r\n"
+                "DynamicRezoEnableCutScene 0\r\n"
+                "Gamma 50\r\n"
+                "TextureFilterQuality_DX11 2\r\n"
+                "TextureAnisotropicQuality_DX11 4\r\n"
+                "LodType_DX11 0\r\n";
+            const auto parsed = xivrender::ffxiv_config::parse_string(cfg_text);
+            check(parsed.loaded && parsed.has_screen_mode && parsed.screen_mode == 2 &&
+                      parsed.has_fps && parsed.fps == 0 && parsed.has_fps_inactive &&
+                      parsed.fps_inactive == 1 && parsed.has_upscale_type &&
+                      parsed.upscale_type == 1 && parsed.has_drs_type && parsed.drs_type == 1 &&
+                      parsed.has_drs_threshold && parsed.drs_threshold == 60 &&
+                      parsed.has_drs_cutscene && parsed.drs_cutscene == 0 &&
+                      parsed.has_gamma && parsed.gamma == 50 &&
+                      parsed.has_tex_filter && parsed.tex_filter == 2 &&
+                      parsed.has_tex_aniso && parsed.tex_aniso == 4 &&
+                      parsed.has_lod_type && parsed.lod_type == 0,
+                  "FFXIV.cfg parser mismatch");
+            const auto empty = xivrender::ffxiv_config::parse_string("# empty\n<Section>\n");
+            check(!empty.loaded, "Empty FFXIV.cfg should not report loaded");
         }
         check(std::filesystem::weakly_canonical(folder).parent_path() ==
                   std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()),

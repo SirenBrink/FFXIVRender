@@ -88,7 +88,7 @@ void preview_definitions(Ini& preset){
 }
 bool allowed(std::string name){
     std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return char(std::tolower(c));});
-    for(const char* marker:{"hud","keepui","restoreui","saveui","beforeui","afterui","launchpad","immpad"})
+    for(const char* marker:{"hud","keepui","restoreui","saveui","beforeui","afterui","launchpad","immpad","lightwarden"})
         if(name.find(marker)!=std::string::npos)return false;
     return true;
 }

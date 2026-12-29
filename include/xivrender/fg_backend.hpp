@@ -40,6 +40,7 @@ class Backend {
         return true;
     }
     virtual void use_native_latency(bool) {}
+    virtual void set_max_fps(float) {}
     virtual bool model_preset_confirmed() const { return true; }
     virtual FgModelPreset current_model_preset() const { return FgModelPreset::Automatic; }
     virtual bool model_preset(FgModelPreset preset,std::string &error) {

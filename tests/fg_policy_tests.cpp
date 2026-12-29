@@ -109,6 +109,27 @@ int main() {
             assert(latency_provider(latency) == expected);
         }
     }
+    // Vendor-aware Automatic latency selection (AMD -> Anti-Lag 2, Intel -> XeLL, NVIDIA -> Reflex).
+    {
+        FrameGenerationSettings v{};
+        v.enabled = false;
+        v.reflex = true;
+        v.latency = LatencyReduction::Automatic;
+        assert(latency_provider(v, 0x10DEu) == FrameGeneration::DlssG);
+        assert(latency_provider(v, 0x1002u) == FrameGeneration::FsrFG);
+        assert(latency_provider(v, 0x8086u) == FrameGeneration::XeFG);
+        v.latency = LatencyReduction::Reflex;
+        assert(latency_provider(v, 0x1002u) == FrameGeneration::DlssG);
+        v.enabled = true;
+        v.backend = FrameGeneration::FsrFG;
+        v.latency = LatencyReduction::Automatic;
+        assert(latency_provider(v, 0x1002u) == FrameGeneration::FsrFG);
+        assert(latency_provider(v, 0x8086u) == FrameGeneration::XeFG);
+        v.backend = FrameGeneration::XeFG;
+        assert(latency_provider(v, 0x10DEu) == FrameGeneration::XeFG);
+        v.backend = FrameGeneration::DlssG;
+        assert(latency_provider(v, 0x1002u) == FrameGeneration::DlssG);
+    }
     assert(supported_format(FrameGeneration::DlssG, DXGI_FORMAT_R8G8B8A8_UNORM, false));
     // Alt-tab / minimize policy across all providers and window states:
     // minimized always pauses; DLSS-G pauses unfocused (NVIDIA forces 1X);

@@ -236,7 +236,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.5.4; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.5.5; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -338,6 +338,7 @@ void destroy_swapchain(reshade::api::swapchain *chain, bool resize) {
         depth::reset();
     }
 }
+std::atomic<std::uint64_t> g_pre_present_frame{1};
 void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, const reshade::api::rect *,
                 const reshade::api::rect *, uint32_t, const reshade::api::rect *) {
     auto &a = app();
@@ -389,6 +390,8 @@ void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, c
             status.real_fps = fps_smoothed;
     });
     pacing::record_present();
+    lightwarden::poll_live();
+    g_pre_present_frame.fetch_add(1, std::memory_order_release);
     const auto now = GetTickCount64();
     if (now - a.heartbeat >= 15000) {
         a.heartbeat = now;
@@ -460,7 +463,8 @@ void end_effects(reshade::api::effect_runtime *r, reshade::api::command_list *c,
     // Guard with !hdr::ui_drawn_this_frame(desc.Width, desc.Height) so offscreen portrait draws
     // never block capture, while post-UI Present-time effects never pollute FG's HUDless texture.
     if (lightwarden::present() && fg::output_requested()) {
-        const auto frame = rest::frame();
+        const auto rest_f = rest::frame();
+        const auto frame = rest_f ? rest_f : g_pre_present_frame.load(std::memory_order_acquire);
         if (frame && r->get_device()->get_api() == reshade::api::device_api::d3d11) {
             auto *context = reinterpret_cast<ID3D11DeviceContext *>(c->get_native());
             if (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
@@ -881,15 +885,15 @@ void on_reshade_present(reshade::api::effect_runtime *runtime) {
 extern "C" __declspec(dllexport) const char *NAME = "XIVRender";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
     "FFXIV rendering addon: native DLSS controls and normalized ReShade depth (development build)";
-extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_module) {
+extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_module) {
     using namespace xivrender;
     if (!reshade::register_addon(module, reshade_module))
-        return FALSE;
+        return false;
     const auto exe = module_path(nullptr);
     if (_wcsicmp(exe.filename().c_str(), L"ffxiv_dx11.exe") != 0) {
         log_message("Unsupported executable; no hooks installed");
         reshade::unregister_addon(module);
-        return FALSE;
+        return false;
     }
     app().root = module_path(module).parent_path();
     preview::effects::initialize(reshade_module,app().root);
@@ -900,7 +904,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     configure_logging(app().settings.logging);
     vram_guard::set_enabled(app().settings.vram_emergency_mip_cap);
     native_nr::set_root(app().root);
-    log_message("0.5.4: Modern/Classic menu, HDR fidelity/UI nits/post-FX, NR Edit Cache & latency telemetry, and auto-recovery");
+    log_message("0.5.5: ReShade 6.9.1 & Lightwarden compat, FG/latency/cross-vendor overhaul, NR joint-bilateral & stability, FFXIV/driver read-only audit");
     check_folder_permissions();
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");
@@ -913,7 +917,7 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE reshade_
     if (MH_Initialize() != MH_OK) {
         log_message("Hook initialization failed; no rendering changes applied");
         reshade::unregister_addon(module);
-        return FALSE;
+        return false;
     }
     discover();
     if (lightwarden::present()) {

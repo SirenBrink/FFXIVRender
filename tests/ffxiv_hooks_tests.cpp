@@ -726,9 +726,24 @@ void native_fg_camera_validation() {
     assert(!read_fg_camera(address, result, reason) && reason == "projection/lens aspect mismatch");
     assert(!read_fg_camera(0, result, reason) && reason == "unreadable native fields");
 }
+void detour_prologue_checks() {
+    const std::array<std::uint8_t, 32> e9{0xE9, 0x11, 0x22, 0x33, 0x44, 0x90};
+    assert(detour_prologue_length(e9.data(), e9.size()) == 5);
+    const std::array<std::uint8_t, 32> ff25_rel{0xFF, 0x25, 0x10, 0x00, 0x00, 0x00};
+    assert(detour_prologue_length(ff25_rel.data(), ff25_rel.size()) == 6);
+    const std::array<std::uint8_t, 32> ff25_abs{0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC, 0xDD};
+    assert(detour_prologue_length(ff25_abs.data(), ff25_abs.size()) == 14);
+    const std::array<std::uint8_t, 32> reloaded{0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF, 0xE0};
+    assert(detour_prologue_length(reloaded.data(), reloaded.size()) == 12);
+    const std::array<std::uint8_t, 32> r11{0x49, 0xBB, 1, 2, 3, 4, 5, 6, 7, 8, 0x41, 0xFF, 0xE3};
+    assert(detour_prologue_length(r11.data(), r11.size()) == 13);
+    const std::array<std::uint8_t, 32> normal{0x48, 0x89, 0x5C, 0x24, 0x08};
+    assert(detour_prologue_length(normal.data(), normal.size()) == 0);
+}
 } // namespace
 
 int main() {
+    detour_prologue_checks();
     live_hdr_native_feature_recreation();
     native_drs_model_and_restore();
     actual_framework_slot_ownership();

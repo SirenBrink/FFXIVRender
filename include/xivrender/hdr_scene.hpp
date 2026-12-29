@@ -592,6 +592,17 @@ inline std::shared_ptr<Slot> Find(ID3D11Resource *native, UINT x = 0, UINT y = 0
     ++s.available;
     return it->second.image;
 }
+// Non-DLSS fallback (AMD/Intel or DLSS off): returns the latest full-resolution
+// RenoDX scene capture when no DLSS EvaluateFeature ran this frame.
+inline std::shared_ptr<Slot> Latest(UINT w, UINT h) {
+    auto &s = State();
+    std::lock_guard lock(s.mutex);
+    if (!s.latest || !s.latest->srv || !s.latest->reference)
+        return nullptr;
+    if (w && h && !Covers(*s.latest, 0, 0, w, h))
+        return nullptr;
+    return s.latest;
+}
 inline std::string Summary() {
     auto &s = State();
     std::lock_guard lock(s.mutex);

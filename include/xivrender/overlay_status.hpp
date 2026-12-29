@@ -6,6 +6,7 @@
 // Include after imgui.h and reshade.hpp.
 
 #include "xivrender/app.hpp"
+#include "xivrender/ffxiv_hooks.hpp"
 #include "xivrender/failure_diagnosis.hpp"
 #include "xivrender/frame_generation.hpp"
 #include "xivrender/frame_pacing.hpp"
@@ -117,8 +118,11 @@ struct Issues {
     bool conflict = false, permissions = false, phase_missing = false, phase_inverted = false;
     bool fg_error = false; // reported even when frame generation is switched off
     bool fg = false, fg_vsync = false, nr = false, hdr = false, preview = false;
+    bool lw_rest = false, lw_tonemap_hdr = false, lw_post_before_ui = false;
+    bool lw_follow_scene_size = false, lw_jitter = false, lw_nr_hdr_output = false;
     bool any() const {
-        return conflict || permissions || phase_missing || phase_inverted || fg || fg_vsync || nr || hdr || preview;
+        return conflict || permissions || phase_missing || phase_inverted || fg || fg_vsync || nr || hdr || preview ||
+               lw_rest || lw_tonemap_hdr || lw_post_before_ui || lw_follow_scene_size || lw_jitter || lw_nr_hdr_output;
     }
 };
 
@@ -128,8 +132,8 @@ inline Issues find_issues(const Settings &settings, const Status &status, const 
     Issues i;
     i.conflict = status.conflict;
     i.permissions = !status.folder_writable;
-    i.phase_missing = !rest::phase_module();
-    i.phase_inverted = !i.phase_missing &&
+    i.phase_missing = !rest::phase_module() && !lightwarden::present();
+    i.phase_inverted = !i.phase_missing && !lightwarden::present() &&
         (GetModuleHandleW(L"ReshadeEffectShaderToggler.addon64") ||
          GetModuleHandleW(L"ReshadeEffectShaderToggler.addon")) &&
         !rest::bridge_ready();
@@ -139,6 +143,15 @@ inline Issues find_issues(const Settings &settings, const Status &status, const 
     i.nr = settings.nr.enabled && (nr_status.failed || nr_status.failure_category != FailureCategory::None);
     i.hdr = bool(hdr_health);
     i.preview = settings.preview.dlss && preview_health.failed;
+    if (lightwarden::present()) {
+        i.lw_rest = lightwarden::rest_blocking_lightwarden();
+        i.lw_tonemap_hdr = lightwarden::tonemap_conflict_with_hdr(hdr::active());
+        i.lw_post_before_ui = fg_wanted(settings) && lightwarden::post_before_ui_disabled();
+        const bool scaled = status.render_width && status.output_width && status.render_width < status.output_width;
+        i.lw_follow_scene_size = scaled && lightwarden::follow_scene_size_disabled();
+        i.lw_jitter = settings.dlss.enabled && !settings.dlss.native_jitter && ffxiv::lightwarden_jitter_detected();
+        i.lw_nr_hdr_output = settings.nr.enabled && lightwarden::hdr_output_active();
+    }
     return i;
 }
 
@@ -311,6 +324,38 @@ inline std::string copy_status_text(const Settings &settings, const Issues &issu
         diagnosis("NR", nr_status.failure_category, nr_status.message);
     if (issues.hdr)
         diagnosis("HDR", hdr_health.category, hdr_health.detail);
+    if (lightwarden::present()) {
+        const auto lw = lightwarden::live();
+        details += "\nLightwarden: present";
+        if (lw.dof_bridge_valid)
+            details += std::string("; follow_scene=") + (lw.follow_scene_size ? "1" : "0") +
+                       " post_before_ui=" + (lw.post_before_ui ? "1" : "0") +
+                       " post_scene=" + (lw.post_scene ? "1" : "0") +
+                       " tonemap=" + (lw.tonemap_active ? "1" : "0") +
+                       " post_st=" + std::to_string(lw.post_status & 0xFFu) +
+                       " scene_st=" + std::to_string(lw.scene_status & 0xFFu);
+        if (lw.atmos_valid)
+            details += std::string("; lw_hdr_out=") + (lw.hdr_output ? "1" : "0") +
+                       " lw_hdr_own_hdr10=" + (lw.hdr_own_hdr10 ? "1" : "0") +
+                       " lw_dlss=" + (lw.dlss_installed ? "1" : "0") +
+                       " lw_stack=" + std::to_string(lw.stack_state);
+        if (issues.lw_rest)
+            details += "; CONFLICT=REST DLL loaded";
+        if (issues.lw_tonemap_hdr)
+            details += "; CONFLICT=RenoDX HDR vs Lightwarden Tonemap";
+        if (issues.lw_post_before_ui)
+            details += "; WARN=PostBeforeUi disabled";
+        if (issues.lw_follow_scene_size)
+            details += "; WARN=FollowSceneSize disabled";
+        if (issues.lw_jitter)
+            details += "; WARN=DlssJitterMatch detected";
+        if (issues.lw_nr_hdr_output)
+            details += "; WARN=NR active with Lightwarden HDR output";
+        if (fg_state.lightwarden_hdr_own_hudless_bypassed)
+            details += "; NOTE=FG HUDless bypassed for Lightwarden HdrOwn";
+        if (fg_state.lightwarden_lens_stack_paused)
+            details += "; NOTE=FG paused for Lightwarden Stacked DoF";
+    }
     return details;
 }
 

@@ -622,13 +622,16 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
             ImGui::TextWrapped("Lightwarden.addon64 detected. XIVRender is automatically coordinating settings:");
             ImGui::PushTextWrapPos(0.0f);
             ImGui::BulletText("REST: %s",
-                              rest::suppressed_for_lightwarden()
-                                  ? "Automatically disabled for this session (no restart needed)"
+                              lightwarden::rest_blocking_lightwarden()
+                                  ? "LOADED — pausing Lightwarden pre-UI/Tonemap (restart required after disabling)"
                                   : "Inactive (Lightwarden handles pre-UI effects)");
             ImGui::BulletText("ReShade Depth: Automatically deferred to Lightwarden / Generic Depth");
-            ImGui::BulletText("FG HUDless: Automatically captured from Lightwarden's pre-UI pass");
+            ImGui::BulletText("FG HUDless: %s",
+                              fg_state.lightwarden_hdr_own_hudless_bypassed
+                                  ? "Bypassed (Lightwarden HdrOwn converts post-UI)"
+                                  : "Captured from Lightwarden's pre-UI pass");
             ImGui::BulletText("DLSS: %s",
-                              lightwarden::dlss_yielded()
+                              lightwarden::dlss_active_in_lightwarden()
                                   ? "Automatically yielded to Lightwarden DLSS controls"
                                   : "Managed by XIVRender (Lightwarden follows render size)");
             ImGui::BulletText("HDR: %s",
@@ -640,7 +643,26 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
     }
 
     // --- Prominent Alert Card when any feature needs attention ---
-    if (issues.any()) {
+    const auto top_gpu_snap = gpu_telemetry::sample();
+    static bool force_audit = false;
+    system_audit::AuditContext audit_ctx{};
+    audit_ctx.vendor_id = top_gpu_snap.vendor_id;
+    audit_ctx.fg_enabled = settings.fg.enabled && settings.fg.backend != FrameGeneration::Off;
+    audit_ctx.fg_backend = settings.fg.backend;
+    audit_ctx.has_xiv_fps_cap = settings.fg.max_output_fps > 0.0f;
+    audit_ctx.vsync_overridden = fg_state.vsync_overridden;
+    audit_ctx.vsync_conflict = fg_state.vsync_pacing_conflict;
+    audit_ctx.exclusive_fullscreen = fg_state.exclusive_fullscreen;
+    audit_ctx.nr_enabled = settings.nr.enabled;
+    audit_ctx.hdr_enabled = settings.hdr.enabled;
+    audit_ctx.dlss_enabled = settings.dlss.enabled;
+    audit_ctx.live_upscaler_mode = ffxiv::live_upscaler_mode();
+    audit_ctx.live_drs_enabled = ffxiv::live_drs_enabled();
+    audit_ctx.force_refresh = force_audit;
+    const auto audit_report = system_audit::audit(audit_ctx);
+    force_audit = false;
+
+    if (issues.any() || audit_report.warnings > 0) {
         draw_card("##xiv_alert", "Attention needed", base_font, scale, [&](float) {
             if (status.conflict) {
                 const auto d = diagnose_failure(status.message);
@@ -679,6 +701,65 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                     "Enable 'Override in-game VSync during FG' in the Frame Gen tab (or switch to Borderless Windowed and set FFXIV Frame Rate Limit to None).",
                     0, 0, false);
             }
+            if (issues.lw_rest) {
+                static std::string rest_fix_note;
+                draw_issue_callout(
+                    "Lightwarden + REST Conflict", FailureCategory::ConfigurationConflict,
+                    "ReshadeEffectShaderToggler.addon64 is still loaded in memory, causing Lightwarden to pause its pre-UI / Tonemap pipeline.",
+                    "Quit FFXIV and remove/rename ReshadeEffectShaderToggler.addon64 (or click below to add it to ReShade.ini DisabledAddons for next launch).",
+                    0, 0, true);
+                if (ImGui::SmallButton("Add REST to ReShade.ini DisabledAddons"))
+                    lightwarden::disable_rest_in_reshade_ini({}, rest_fix_note);
+                if (!rest_fix_note.empty())
+                    ImGui::TextWrapped("%s", rest_fix_note.c_str());
+            }
+            if (issues.lw_tonemap_hdr) {
+                draw_issue_callout(
+                    "Lightwarden Tonemap vs HDR", FailureCategory::ConfigurationConflict,
+                    "Lightwarden_Tonemap.fx replaces FFXIV's native tonemapper, which XIVRender's RenoDX HDR requires.",
+                    "Disable XIVRender HDR and use Lightwarden's own HDR ('HDR output' + 'Lightwarden shows HDR itself', then restart) — or untick Lightwarden_Tonemap.fx.",
+                    0, 0, true);
+                if (ImGui::SmallButton("Disable XIVRender HDR##lw_top")) {
+                    settings.hdr.enabled = false;
+                    changed = true;
+                }
+            }
+            if (issues.lw_post_before_ui) {
+                draw_issue_callout(
+                    "Lightwarden HUD Isolation", FailureCategory::ConfigurationConflict,
+                    "Lightwarden's 'Effects before the UI' is OFF while Frame Generation is active.",
+                    "Enable 'Effects before the UI' in Lightwarden (ReShade tab) so Frame Generation separates effects from UI.",
+                    0, 0, false);
+            }
+            if (issues.lw_follow_scene_size) {
+                draw_issue_callout(
+                    "Lightwarden Render Scale", FailureCategory::ConfigurationConflict,
+                    "Lightwarden's 'Follow the game's render size' is OFF while DLSS render scale is below 100%.",
+                    "Enable 'Follow the game's render size' in Lightwarden (Tools -> Upscaling) to prevent misaligned AO/GI/fog/reflections.",
+                    0, 0, false);
+            }
+            if (issues.lw_jitter) {
+                draw_issue_callout(
+                    "Lightwarden Jitter Conflict", FailureCategory::ConfigurationConflict,
+                    "Lightwarden's 'Jitter matched to what DLSS is told' appears active alongside XIVRender jitter alignment.",
+                    "Enable 'Keep native jitter' below or disable Jitter Matching in Lightwarden (Tools -> Upscaling).",
+                    0, 0, false);
+                if (ImGui::SmallButton("Enable Keep native jitter##lw_top")) {
+                    settings.dlss.native_jitter = true;
+                    changed = true;
+                }
+            }
+            if (issues.lw_nr_hdr_output) {
+                draw_issue_callout(
+                    "Lightwarden HDR + NR", FailureCategory::ConfigurationConflict,
+                    "Lightwarden HDR Output encodes a custom HDR signal before DLSS, which can shift NR brightness and tones.",
+                    "Disable NR for this session or turn off Lightwarden HDR Output while using Neural Rendering.",
+                    0, 0, false);
+                if (ImGui::SmallButton("Disable NR##lw_top")) {
+                    settings.nr.enabled = false;
+                    changed = true;
+                }
+            }
             if (issues.nr) {
                 draw_issue_callout("Neural Rendering", nr_status.failure_category, nr_status.message,
                                    nr_status.failure_remediation, nr_status.retry_attempts, nr_status.max_retries,
@@ -695,6 +776,19 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                                    preview_health.blocked ? nullptr : "Retry Preview##top",
                                    preview_health.blocked ? std::function<void()>{}
                                                           : std::function<void()>(&preview::retry));
+            }
+            if (audit_report.warnings > 0) {
+                std::string summary = std::to_string(audit_report.warnings) +
+                                      " system/game/driver setting warning(s) detected (" + audit_report.vendor_name + ").";
+                for (const auto &chk : audit_report.checks) {
+                    if (chk.severity == system_audit::Severity::Warn) {
+                        summary += " First: " + chk.name + " (" + chk.value + ").";
+                        break;
+                    }
+                }
+                draw_issue_callout("System & Driver Audit", FailureCategory::ConfigurationConflict, summary,
+                                   "Open the Diagnostics tab > System & GPU driver recommendations for full details.",
+                                   0, 0, false);
             }
         }, true);
     }
@@ -751,7 +845,11 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
             });
 
             draw_card("##xiv_dlss_ctrl", "DLSS upscaling controls", base_font, scale, [&](float) {
-                ImGui::BeginDisabled(status.conflict);
+                const bool lw_owns_dlss = lightwarden::dlss_active_in_lightwarden();
+                if (lw_owns_dlss)
+                    ImGui::TextColored(Palette::StatusWarn,
+                                       "Yielded to Lightwarden's DLSS controls (turn them off in Lightwarden and restart to manage DLSS here).");
+                ImGui::BeginDisabled(status.conflict || lw_owns_dlss);
                 changed |= ImGui::Checkbox("Enable DLSS controls", &settings.dlss.enabled);
                 tooltip("Apply XIVRender's quality, model and texture-detail choices. FFXIV still owns the game's "
                         "DLSS graphics option. Frame generation, latency reduction, NR and ReShade depth work "
@@ -792,8 +890,9 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 changed |= ImGui::Checkbox("Reduce WorldToScreen / plugin wiggle (native jitter)",
                                            &settings.dlss.native_jitter);
                 tooltip("Uses FFXIV's native raster jitter amplitude instead of boosting to full +/-0.5 px in fixed "
-                        "DLSS quality modes. Stops Dalamud WorldToScreen overlays (such as Avarice) and nameplates "
-                        "from shaking, at a slight cost to sub-pixel DLSS AA sharpness.");
+                        "DLSS quality modes. Stops Dalamud WorldToScreen overlays (such as Avarice, Splatoon, "
+                        "BossMod, and PixelPerfect) and nameplates from shaking, at a slight cost to sub-pixel DLSS "
+                        "AA sharpness.");
                 ImGui::EndDisabled();
                 ImGui::EndDisabled();
                 ImGui::EndDisabled();
@@ -1032,6 +1131,12 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                 if (fg_state.vsync_overridden)
                     ImGui::TextColored(Palette::StatusOk,
                                        "In-game VSync detected & auto-overridden during FG (set FFXIV Frame Rate Limit to None).");
+                if (fg_state.lightwarden_hdr_own_hudless_bypassed)
+                    ImGui::TextColored(Palette::StatusWarn,
+                                       "Lightwarden HdrOwn converts to HDR10 post-UI; HUDless capture bypassed to prevent brightness flashing.");
+                if (fg_state.lightwarden_lens_stack_paused)
+                    ImGui::TextColored(Palette::StatusWarn,
+                                       "FG paused automatically while Lightwarden Stacked DoF is accumulating frames.");
                 {
                     const auto pace = pacing::snapshot();
                     if (pace.count >= 5) {
@@ -1438,7 +1543,8 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
             ImGui::Dummy(ImVec2(0.0f, 4.0f * scale));
 
             draw_card("##xiv_rs_depth", "ReShade depth & guides", base_font, scale, [&](float) {
-                changed |= ImGui::Checkbox("Automatic ReShade depth", &settings.reshade.automatic_depth);
+                changed |= ImGui::Checkbox(lightwarden::present() ? "Automatic ReShade depth (Deferred to Lightwarden)" : "Automatic ReShade depth",
+                                           &settings.reshade.automatic_depth);
                 tooltip("Use the active game depth region automatically. Existing manual depth transforms are "
                         "retained.");
                 changed |= ImGui::Checkbox("Automatic RTGI DLSS scale", &settings.reshade.automatic_rtgi_scale);
@@ -1549,13 +1655,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
             });
 
             draw_card("##xiv_sys_audit", "System & GPU driver recommendations", base_font, scale, [&](float) {
-                static bool force_audit = false;
-                const auto gpu_snap = gpu_telemetry::sample();
-                const auto report = system_audit::audit(
-                    gpu_snap.vendor_id, settings.fg.enabled && settings.fg.backend != FrameGeneration::Off,
-                    settings.fg.backend, settings.fg.max_output_fps > 0.0f, fg_state.vsync_overridden,
-                    fg_state.vsync_pacing_conflict, fg_state.exclusive_fullscreen, force_audit);
-                force_audit = false;
+                const auto &report = audit_report;
                 if (report.warnings > 0)
                     ImGui::TextColored(Palette::StatusWarn, "%u warning(s) - %s", report.warnings,
                                        report.vendor_name.c_str());

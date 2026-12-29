@@ -17,7 +17,8 @@ inline unsigned presentation_flags(FrameGeneration, unsigned interval, unsigned 
 // Latency reduction also benefits ordinary real frames. The legacy INI key
 // `reflex` enables the separately selected controller with interpolation off.
 // DLSS-G/XeFG retain their required native latency integration.
-inline FrameGeneration latency_provider(const FrameGenerationSettings &settings) {
+inline FrameGeneration latency_provider(const FrameGenerationSettings &settings,
+                                        std::uint32_t vendor_id = 0) {
     // These SDKs require their own latency integration. Do not stack a
     // second controller and two independent CPU sleeps on the same frame.
     if (settings.enabled && (settings.backend == FrameGeneration::DlssG ||
@@ -29,12 +30,18 @@ inline FrameGeneration latency_provider(const FrameGenerationSettings &settings)
     switch (settings.latency) {
     case LatencyReduction::XeLL: return FrameGeneration::XeFG;
     case LatencyReduction::AntiLag2: return FrameGeneration::FsrFG;
-    default: return FrameGeneration::DlssG;
+    case LatencyReduction::Reflex: return FrameGeneration::DlssG;
+    default:
+        // Automatic: match the GPU vendor's native low-latency SDK.
+        if (vendor_id == 0x1002u) return FrameGeneration::FsrFG; // AMD -> Anti-Lag 2
+        if (vendor_id == 0x8086u) return FrameGeneration::XeFG;  // Intel -> XeLL
+        return FrameGeneration::DlssG;                           // NVIDIA / unknown -> Reflex
     }
 }
-inline bool presentation_requested(const FrameGenerationSettings &settings) {
+inline bool presentation_requested(const FrameGenerationSettings &settings,
+                                   std::uint32_t vendor_id = 0) {
     return (settings.enabled && settings.backend != FrameGeneration::Off) ||
-           latency_provider(settings) != FrameGeneration::Off;
+           latency_provider(settings, vendor_id) != FrameGeneration::Off;
 }
 // NVIDIA DLSS-G refuses to interpolate unfocused windows (0/2797 background
 // samples) while keeping eBlockPresentingClientQueue and shared-resource tags

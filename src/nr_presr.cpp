@@ -72,6 +72,7 @@ bool PreSr::Generate(ID3D11Device *d, Pipeline &pipeline, const FrameInput &inpu
         previous_frame = input.frame_id;
         previous_jitter_x = f.jitter_x;
         previous_jitter_y = f.jitter_y;
+        pipeline.NoteCachedFrame(cfg.edit_cadence);
         return true;
     }
     D3D11_TEXTURE2D_DESC old{}; if (clean) clean->GetDesc(&old);
@@ -163,6 +164,9 @@ bool PreSr::Apply(ID3D11Device *d, const FrameInput &output, const NeuralRenderi
     // or foveated mapping a second time. Both references are now linear HDR
     // when HDR is active, not the model's encoded proxy.
     NeuralRenderingSettings neutral;
+    neutral.rcas_sharpening = cfg.rcas_sharpening;
+    neutral.match_game_tones = cfg.match_game_tones;
+    neutral.view_mode = cfg.view_mode;
     const bool applied = transfer.Composite(d, target, staged.images.output_width, staged.images.output_height,
                                             was_cached ? nullptr : clean_view.Get(),
                                             was_cached ? nullptr : edited_view.Get(), error, &neutral);

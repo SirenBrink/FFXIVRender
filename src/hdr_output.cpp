@@ -221,6 +221,7 @@ class Output final : public IDXGISwapChain4 {
     bool pq = true;
     bool is_hdr = true;
     bool external_hdr = false;
+    bool external_color_space_seen = false;
     DXGI_COLOR_SPACE_TYPE external_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     DXGI_FORMAT output_format = DXGI_FORMAT_UNKNOWN;
     std::unique_ptr<fg::Presenter> generator;
@@ -414,12 +415,14 @@ class Output final : public IDXGISwapChain4 {
                            : (is_hdr ? (pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                                            : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
                                      : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-        hr = chain->CheckColorSpaceSupport(space, &support);
-        if (FAILED(hr) || !(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
-            return fail(FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED, "HDR color-space support");
-        hr = chain->SetColorSpace1(space);
-        if (FAILED(hr))
-            return fail(hr, "HDR color-space activation");
+        if (!external_hdr || external_color_space_seen) {
+            hr = chain->CheckColorSpaceSupport(space, &support);
+            if (FAILED(hr) || !(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+                return fail(FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED, "HDR color-space support");
+            hr = chain->SetColorSpace1(space);
+            if (FAILED(hr))
+                return fail(hr, "HDR color-space activation");
+        }
         if (is_hdr && !warmup(context.Get(), logical.BufferDesc.Width, logical.BufferDesc.Height))
             return fail(E_OUTOFMEMORY, "HDR working image initialization");
         DXGI_SWAP_CHAIN_DESC observed{};
@@ -514,6 +517,8 @@ class Output final : public IDXGISwapChain4 {
             return fg && (fg == logical.OutputWindow || IsChild(logical.OutputWindow, fg) ||
                           GetWindow(fg, GW_OWNER) == logical.OutputWindow);
         };
+        if (!generator && !(flags & DXGI_PRESENT_TEST))
+            release_render_context();
         const auto hr = generator
                             ? generator->present(sync, flags, is_focused(), release_render_context)
                             : chain->Present(sync, flags);
@@ -548,6 +553,8 @@ class Output final : public IDXGISwapChain4 {
             return fg && (fg == logical.OutputWindow || IsChild(logical.OutputWindow, fg) ||
                           GetWindow(fg, GW_OWNER) == logical.OutputWindow);
         };
+        if (!generator && !(flags & DXGI_PRESENT_TEST))
+            release_render_context();
         const auto hr = generator
                             ? generator->present(sync, flags, is_focused(), release_render_context)
                             : chain->Present1(sync, flags, &full);
@@ -670,6 +677,7 @@ class Output final : public IDXGISwapChain4 {
         if (external_hdr) {
             const HRESULT hr = chain->SetColorSpace1(requested_space);
             if (SUCCEEDED(hr)) {
+                external_color_space_seen = true;
                 external_color_space = requested_space;
                 if (generator)
                     generator->set_external_color_space(requested_space);

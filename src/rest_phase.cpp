@@ -21,11 +21,11 @@ extern "C" __declspec(dllexport) bool XIVRenderRestSuppressedForLightwarden(){re
 extern "C" __declspec(dllexport) void XIVRenderPreviewScope(bool enter){if(enter)++preview_guard::private_depth;else if(preview_guard::private_depth)--preview_guard::private_depth;}
 extern "C" __declspec(dllexport) uint64_t XIVRenderPreviewSuppressed(){return preview_guard::suppressed.load();}
 extern "C" __declspec(dllexport) uint64_t XIVRenderPreviewForwarded(){return preview_guard::forwarded.load();}
-extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE module, HMODULE host) {
-    if (!reshade::register_addon(module, host)) return FALSE;
+extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE host) {
+    if (!reshade::register_addon(module, host)) return false;
     if(!preview_guard::initialize(host))reshade::log::message(reshade::log::level::error,"Preview REST callback guard unavailable.");
     reshade::register_event<reshade::addon_event::present>(present);
-    return TRUE;
+    return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE) {
     active_frame.store(0);

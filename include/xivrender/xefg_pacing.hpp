@@ -486,10 +486,11 @@ inline HANDLE g_waitTimer = nullptr;
 inline void RequestRecovery() { g_recoveryRequested.store(true, std::memory_order_release); }
 inline void NoteFactorChange() {
     g_factorTransition.store(true, std::memory_order_release);
-    // Re-anchor the output gate on the next burst so a factor change never
-    // carries a stale pre-switch deadline across the SDK reconfiguration wait.
+    // Preserve an in-flight burst wait rather than aborting it mid-burst;
+    // the new factor interval takes effect cleanly on the next burst boundary.
     const auto interval = g_outputIntervalNs.load(std::memory_order_relaxed);
-    g_nativeOutputLimit.configure(interval ? float(1e9 / double(interval)) : 0.f, false);
+    if (interval > 0)
+        g_nativeOutputLimit.configure(float(1e9 / double(interval)), true);
 }
 
 inline void BeginRecovery()

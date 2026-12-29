@@ -6,6 +6,7 @@
 #include "xivrender/fg_diagnostics.hpp"
 #include "xivrender/hdr_composition.hpp"
 #include "xivrender/hdr.hpp"
+#include "xivrender/lightwarden_compat.hpp"
 #include "xivrender/hdr_ui.hpp"
 #include "xivrender/video_hdr.hpp"
 #include "xivrender/fg_backend.hpp"
@@ -74,7 +75,8 @@ struct Global {
     PerformanceWindow performance;
     ComPtr<IDXGIAdapter3> adapter;
     CameraCohorts<Camera> cameras;
-    std::uint64_t simulation = 0, simulation_ended = 0;
+    std::uint64_t simulation = 0, simulation_ended = 0, render_started = 0;
+    std::uint32_t vendor_id = 0;
     std::weak_ptr<Backend> backend;
     std::condition_variable latency_idle;
     unsigned latency_calls = 0;
@@ -101,7 +103,18 @@ struct LatencyCall {
         std::lock_guard lock(g.mutex);
         if (marker == 0)
             ++g.simulation;
-        id = g.simulation;
+        if (marker == 2) {
+            // Render submission runs on a separate thread and trails simulation
+            // by 1 frame when simulation already advanced before observe_update.
+            id = (g.simulation > 1 && g.simulation_ended < g.simulation)
+                     ? (g.simulation - 1)
+                     : g.simulation;
+            if (!id || id <= g.render_started)
+                return;
+            g.render_started = id;
+        } else {
+            id = g.simulation;
+        }
         g.status.simulation_frames = g.simulation;
         if (marker == 1) {
             if (g.simulation_ended == id)
@@ -147,6 +160,8 @@ RWTexture2D<float> OutDepth:register(u0);RWTexture2D<float2> OutMotion:register(
 groupshared uint g_rest_world;groupshared uint g_rest_diff;
 float3 decode(float3 x){if(OutputMode)return sign(x)*pow(abs(x),2.2);x=max(x,0);return float3(x.r<=.04045?x.r/12.92:pow((x.r+.055)/1.055,2.4),x.g<=.04045?x.g/12.92:pow((x.g+.055)/1.055,2.4),x.b<=.04045?x.b/12.92:pow((x.b+.055)/1.055,2.4));}
 float3 encode(float3 x){x=max(x,0);return float3(x.r<=.0031308?12.92*x.r:1.055*pow(x.r,1/2.4)-.055,x.g<=.0031308?12.92*x.g:1.055*pow(x.g,1/2.4)-.055,x.b<=.0031308?12.92*x.b:1.055*pow(x.b,1/2.4)-.055);}
+float3 pq_to_linear(float3 x){x=saturate(x);float3 p=pow(max(x,0),1.0/78.84375);return pow(max(p-0.8359375,0.0)/max(18.8515625-18.6875*p,1e-6),1.0/0.1593017578125);}
+float3 linear_to_pq(float3 x){x=saturate(x);float3 p=pow(max(x,0),0.1593017578125);return pow(max((0.8359375+18.8515625*p)/(1.0+18.6875*p),0.0),78.84375);}
 [numthreads(8,8,1)]void Main(uint3 p:SV_DispatchThreadID,uint3 gt:SV_GroupThreadID){
  if(Mode==15){
    if(gt.x==0&&gt.y==0){g_rest_world=0;g_rest_diff=0;}
@@ -172,7 +187,13 @@ float3 encode(float3 x){x=max(x,0);return float3(x.r<=.0031308?12.92*x.r:1.055*p
    if(OutputMode==1)alpha=round(alpha*3)/3;
    if(alpha<=0.001){UIColor[p.xy]=float4(0,0,0,0);}
    else if(alpha>=0.98){UIColor[p.xy]=float4(fin.rgb,1);}
-   else{float3 hud=HudlessIn.Load(int3(p.xy,0)).rgb;UIColor[p.xy]=float4(saturate(fin.rgb-(1-alpha)*hud),alpha);}
+   else{
+     float3 hud=HudlessIn.Load(int3(p.xy,0)).rgb;
+     // Unblend in linear light so translucent UI panels stay accurate in HDR10 PQ and sRGB.
+     if(OutputMode==1){float3 fl=pq_to_linear(fin.rgb),hl=pq_to_linear(hud);UIColor[p.xy]=float4(linear_to_pq(max(fl-(1-alpha)*hl,0)),alpha);}
+     else if(OutputMode==0){float3 fl=decode(fin.rgb),hl=decode(hud);UIColor[p.xy]=float4(encode(saturate(fl-(1-alpha)*hl)),alpha);}
+     else{UIColor[p.xy]=float4(max(fin.rgb-(1-alpha)*hud,0),alpha);}
+   }
    return;
  }if(Mode>=3){
    float transmittance=(Mode==7||Mode==8||Mode==11||Mode==12)?1:saturate(Depth.Load(int3(p.xy,0)));
@@ -254,6 +275,7 @@ struct Presenter::Impl final : Global::Sink {
     unsigned colour_route = 0, logged_colour_route = ~0u;
     struct Slot {
         ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> copy_commands;
         ComPtr<ID3D12GraphicsCommandList> commands;
         std::uint64_t done = 0;
     };
@@ -838,8 +860,13 @@ struct Presenter::Impl final : Global::Sink {
                                                : false;
         const bool need_hudless = !hud_interp || provider == FrameGeneration::XeFG;
         if (external_hdr) {
+            // Lightwarden's HdrOwn pass converts the finished frame to HDR10 PQ
+            // post-UI. Pre-UI rest_scene is still in its pre-hdr_out signal space,
+            // so feeding it alongside post-hdr_out final would flash/corrupt FG.
+            const bool lw_hdr10_mismatch = lightwarden::hdr_own_hdr10_active();
+            update([&](Status &s) { s.lightwarden_hdr_own_hudless_bypassed = lw_hdr10_mismatch && valid && need_hudless && have_rest; });
             if (valid && need_hudless) {
-                const bool isolated = have_rest;
+                const bool isolated = have_rest && !lw_hdr10_mismatch;
                 auto src = isolated ? view(rest_scene.Get()) : a;
                 if (src) {
                     dispatch(13, src.Get(), nullptr, nullptr);
@@ -847,12 +874,13 @@ struct Presenter::Impl final : Global::Sink {
                 }
             }
             dispatch(2, nullptr, nullptr, nullptr, nullptr, a.Get());
-            if (valid && need_hudless && have_rest &&
+            if (valid && need_hudless && have_rest && !lw_hdr10_mismatch &&
                 (provider == FrameGeneration::XeFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::FsrFG))
                 xe_final_sdr = a;
             colour_ready = true;
             return true;
         }
+        update([&](Status &s) { s.lightwarden_hdr_own_hudless_bypassed = false; });
         settings.hdr = committed_output_settings(hdr::display_settings(settings), format);
         if (valid && need_hudless) {
             const bool isolated = have_rest;
@@ -928,10 +956,12 @@ struct Presenter::Impl final : Global::Sink {
         const bool minimized = window && IsIconic(window) != FALSE;
         const bool allow_window_fg = allow_interpolation_for_window(provider, focused, minimized);
         window_interpolation_allowed = allow_window_fg;
-        bool enabled = !quarantined && allow_window_fg && cfg.enabled && cfg.backend == provider &&
-                       provider != FrameGeneration::Off && valid && packet.valid &&
-                       cohort.ready(packet.frame);
-        if (!allow_window_fg)
+        const bool lw_stack_paused = lightwarden::lens_stack_active();
+        update([&](Status &s) { s.lightwarden_lens_stack_paused = lw_stack_paused; });
+        bool enabled = !quarantined && allow_window_fg && !lw_stack_paused && cfg.enabled &&
+                       cfg.backend == provider && provider != FrameGeneration::Off && valid &&
+                       packet.valid && cohort.ready(packet.frame);
+        if (!allow_window_fg || lw_stack_paused)
             fractional_target.reset();
         packet.frame =
             quarantined ? 0 : cohort.output_frame(valid && packet.valid ? packet.frame : 0, simulation);
@@ -1006,8 +1036,11 @@ struct Presenter::Impl final : Global::Sink {
         if (video)
             packet.hud_interpolation = false;
         const bool run_ui_isolation = enabled && (!packet.hud_interpolation || provider == FrameGeneration::XeFG);
+        const bool need_ui_coverage =
+            provider == FrameGeneration::DlssG ||
+            (provider == FrameGeneration::FsrFG && creation.fsr_mfg);
         if (run_ui_isolation && colour_ready && valid && !retirement_unknown &&
-            (provider == FrameGeneration::FsrFG || provider == FrameGeneration::DlssG || provider == FrameGeneration::XeFG)) {
+            (need_ui_coverage || provider == FrameGeneration::XeFG)) {
             // Even with REST, late scene effects or reconstruction rounding
             // can differ from the finished frame. Enabler's colour-difference
             // UI extraction then leaves real-frame fragments on moving objects.
@@ -1086,7 +1119,7 @@ struct Presenter::Impl final : Global::Sink {
             logged_colour_route = colour_route;
         }
         if (!ok(slot.allocator->Reset(), "FG allocator reset", error) ||
-            !ok(slot.commands->Reset(slot.allocator.Get(), nullptr), "FG list reset", error)) {
+            !ok(slot.copy_commands->Reset(slot.allocator.Get(), nullptr), "FG copy list reset", error)) {
             report(error);
             return E_FAIL;
         }
@@ -1105,53 +1138,70 @@ struct Presenter::Impl final : Global::Sink {
         ComPtr<ID3D12Resource> back;
         if (FAILED(backend->backbuffer(swapchain.Get(), back)))
             return E_FAIL;
-        const auto barrier = [&](ID3D12Resource *r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        const auto barrier_list = [&](ID3D12GraphicsCommandList *cl, ID3D12Resource *r,
+                                      D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             b.Transition.pResource = r;
             b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
             b.Transition.StateBefore = from;
             b.Transition.StateAfter = to;
-            slot.commands->ResourceBarrier(1, &b);
+            cl->ResourceBarrier(1, &b);
         };
-        barrier(final.image12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        barrier(back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-        slot.commands->CopyResource(back.Get(), final.image12.Get());
-        barrier(back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-        barrier(final.image12.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        // Submit the final -> backbuffer copy on its own command list and signal
+        // `copied` BEFORE FG optical-flow/interpolation dispatches so D3D11 frame
+        // N+1 never GPU-stalls waiting for FG compute work.
+        barrier_list(slot.copy_commands.Get(), final.image12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        barrier_list(slot.copy_commands.Get(), back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+        slot.copy_commands->CopyResource(back.Get(), final.image12.Get());
+        barrier_list(slot.copy_commands.Get(), back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+        barrier_list(slot.copy_commands.Get(), final.image12.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (FAILED(slot.copy_commands->Close())) {
+            report("FG copy command list close failed");
+            return E_FAIL;
+        }
+        ID3D12CommandList *copy_list = slot.copy_commands.Get();
+        queue->ExecuteCommandLists(1, &copy_list);
+        const auto copied = ++serial;
+        if (FAILED(queue->Signal(consumer.Get(), copied))) {
+            quarantine_inputs();
+            backend->stop();
+            report("FG transport copy completion signal failed");
+            return E_FAIL;
+        }
+        if (!ok(slot.commands->Reset(slot.allocator.Get(), nullptr), "FG list reset", error)) {
+            report(error);
+            return E_FAIL;
+        }
         packet.backbuffer = back.Get();
         const unsigned backend_max = backend->maximum();
         const unsigned dyn_max = std::clamp(cfg.dynamic_max_factor, 2u, std::max(2u, backend_max));
         const unsigned dyn_min = std::clamp(cfg.dynamic_min_factor, 2u, dyn_max);
-        // Use NVIDIA's native DLSSGMode::eDynamic (per-frame fractional cadence,
-        // e.g. 2.3X) whenever Dynamic FG is active on DLSS-G with a non-trivial
-        // range (dyn_min < dyn_max). BoundedFractionalTarget shapes
-        // dynamicTargetFrameRate so custom min/max bounds (e.g. 2X-4X, 3X-5X)
-        // are respected without per-frame option churn. Equal bounds (min == max)
-        // run fixed integer eOn.
         packet.dynamic = fg::use_native_dynamic_fg(cfg.dynamic, backend->native_dynamic_supported(),
                                                    dyn_min, dyn_max, backend_max);
         packet.max_output_fps = cfg.max_output_fps;
         const unsigned base_target =
             cfg.max_output_fps > 0 ? std::min(cfg.target_fps, unsigned(cfg.max_output_fps)) : cfg.target_fps;
         const auto tick_now = GetTickCount64();
-        if (packet.dynamic) {
+        unsigned factor = std::clamp(cfg.factor, 2u, std::max(2u, backend_max));
+        if (!enabled) {
+            packet.target_fps = base_target;
+        } else if (packet.dynamic) {
             packet.target_fps = fractional_target.update(
                 packet.milliseconds, base_target, dyn_min, dyn_max, backend_max,
                 tick_now, last_observed_ratio, last_rate_measured);
-            // Keep host DynamicFactor cleanly reset in case bounds change or eDynamic falls back.
             dynamic.update(packet.milliseconds, base_target, dyn_max, false, dyn_min, tick_now, false, dyn_min);
+            factor = dyn_max;
         } else {
             fractional_target.reset();
             packet.target_fps = base_target;
+            const bool calm_switching = provider != FrameGeneration::XeFG;
+            factor = backend_max <= 1 ? 1u
+                                      : dynamic.update(packet.milliseconds, packet.target_fps,
+                                                       cfg.dynamic ? dyn_max : backend_max, cfg.dynamic,
+                                                       cfg.factor, tick_now, true, dyn_min,
+                                                       calm_switching);
         }
-        const bool calm_switching = provider != FrameGeneration::XeFG;
-        const auto factor = backend_max <= 1 ? 1u
-                            : packet.dynamic ? dyn_max
-                            : dynamic.update(packet.milliseconds, packet.target_fps,
-                                             cfg.dynamic ? dyn_max : backend_max, cfg.dynamic,
-                                             cfg.factor, tick_now, true, dyn_min,
-                                             calm_switching);
         const bool attempted_interpolation = enabled;
         if (!quarantined && !backend->prepare(slot.commands.Get(), packet, factor, enabled, error)) {
             backend->stop();
@@ -1181,14 +1231,14 @@ struct Presenter::Impl final : Global::Sink {
         }
         ID3D12CommandList *commands = slot.commands.Get();
         queue->ExecuteCommandLists(1, &commands);
-        const auto copied = ++serial;
-        if (FAILED(queue->Signal(consumer.Get(), copied))) {
+        const auto prep_done = ++serial;
+        if (FAILED(queue->Signal(consumer.Get(), prep_done))) {
             quarantine_inputs();
             backend->stop();
-            report("FG transport copy completion signal failed");
+            report("FG transport prepare completion signal failed");
             return E_FAIL;
         }
-        submitted = slot.done = copied;
+        submitted = slot.done = prep_done;
         // Final is one shared scratch image. Hold later D3D11 writes only
         // until its copy/tag command list finishes, never until the provider's
         // generated-frame pacing. This also protects direct target() callers.
@@ -1594,7 +1644,7 @@ void simulation_begin() {
     LatencyCall call(0);
     trace_stage(TraceStage::SimulationTickEntry, call.id);
     {auto &g=global();unsigned factor=1;bool native_limit=false;{std::lock_guard lock(g.mutex);factor=g.status.active?g.status.factor:1;
-     native_limit=g.status.active&&g.status.provider==FrameGeneration::DlssG;}
+     native_limit=g.status.active&&(g.status.provider==FrameGeneration::DlssG||g.status.provider==FrameGeneration::XeFG||g.status.provider==FrameGeneration::FsrFG);}
      const auto began=TimingClock::now();if(!native_limit)g.output_limit.wait(factor);const auto ms=elapsed_ms(began);
      if(ms>1)diagnostics::event("output_limit.wait",call.id,ms,factor);}
     // Sleep must never hold the render/Present lock: it may be waiting for the
@@ -1783,13 +1833,18 @@ bool Presenter::synchronize(std::string &error) {
     if (pressure_.paused)
         target.fg.reflex = false;
     const auto desired = target.fg.enabled ? target.fg.backend : FrameGeneration::Off;
-    const auto desired_latency = latency_provider(target.fg);
+    std::uint32_t vendor = 0;
+    {
+        std::lock_guard lock(g.mutex);
+        vendor = g.vendor_id;
+    }
+    const auto desired_latency = latency_provider(target.fg, vendor);
     const auto key = std::tuple{requested_provider, cfg.fg.xefg_unlock, desired_latency, desired_format, cfg.fg.fsr_mfg};
     const bool same =
         !impl_->source_retired && desired == impl_->provider && desired_format == impl_->format &&
         (desired != FrameGeneration::XeFG || cfg.fg.xefg_unlock == impl_->creation.xefg_unlock) &&
         (desired != FrameGeneration::FsrFG || cfg.fg.fsr_mfg == impl_->creation.fsr_mfg) &&
-        desired_latency == latency_provider(impl_->creation);
+        desired_latency == latency_provider(impl_->creation, vendor);
     const bool manual_retry = g.retry_requested.exchange(false, std::memory_order_acq_rel);
     if (manual_retry || (blocked_ && blocked_ != key)) {
         blocked_.reset();
@@ -2017,7 +2072,12 @@ bool Presenter::initialize(ID3D11Device *d, IDXGIFactory *f, HWND window, const 
     fallback.fg.enabled = fallback.fg.reflex = false;
     fallback.fg.backend = FrameGeneration::Off;
     if (!initialize_locked(d, f, window, desc, format, fallback, error)) return false;
-    blocked_ = std::tuple{cfg.fg.backend, cfg.fg.xefg_unlock, latency_provider(cfg.fg), format, cfg.fg.fsr_mfg};
+    std::uint32_t vendor = 0;
+    {
+        std::lock_guard vendor_lock(g.mutex);
+        vendor = g.vendor_id;
+    }
+    blocked_ = std::tuple{cfg.fg.backend, cfg.fg.xefg_unlock, latency_provider(cfg.fg, vendor), format, cfg.fg.fsr_mfg};
     const auto diagnosis = diagnose_failure(reason);
     const bool will_retry = retry_.delay(GetTickCount64(), diagnosis.retryable);
     update([&](Status &s) {
@@ -2092,7 +2152,9 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
     {
         std::lock_guard data(g.mutex);
         adapter.As(&g.adapter);
+        g.vendor_id = adapter_desc.VendorId;
     }
+    const std::uint32_t vendor_id = adapter_desc.VendorId;
     ComPtr<ID3D12DeviceFactory> factory;
     if (device12_)
         next->device12 = device12_;
@@ -2111,7 +2173,7 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
     // Streamline belongs to this output generation. Create it only when FG
     // or the selected independent latency controller actually requires it.
     if (!streamline_attempted_ && (next->provider == FrameGeneration::DlssG ||
-                                 latency_provider(cfg.fg) == FrameGeneration::DlssG)) {
+                                 latency_provider(cfg.fg, vendor_id) == FrameGeneration::DlssG)) {
         streamline_attempted_ = true;
         std::string compatibility;
         prepare_compatibility(adapter.Get(), root, compatibility);
@@ -2137,7 +2199,7 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
         }
     } else if (next->provider == FrameGeneration::Off) {
         std::shared_ptr<Backend> latency;
-        const auto selected = latency_provider(cfg.fg);
+        const auto selected = latency_provider(cfg.fg, vendor_id);
         if (selected == FrameGeneration::DlssG)
             latency = streamline_;
         else if (selected != FrameGeneration::Off)
@@ -2152,7 +2214,7 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
         next->backend = next->provider == FrameGeneration::FsrFG && cfg.fg.fsr_mfg
                             ? make_enabler_backend(root, error)
                             : make_backend(next->provider, root, cfg.fg.xefg_unlock, error);
-        const auto selected = latency_provider(cfg.fg);
+        const auto selected = latency_provider(cfg.fg, vendor_id);
         if (next->backend && next->provider == FrameGeneration::FsrFG && (selected != next->provider || cfg.fg.fsr_mfg)) {
             auto latency = selected == FrameGeneration::DlssG ? streamline_
                            : selected == FrameGeneration::Off ? std::shared_ptr<Backend>{}
@@ -2193,6 +2255,10 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
                                                        IID_PPV_ARGS(&slot.allocator)),
                 "FG allocator", error) ||
             !ok(next->device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
+                                                  nullptr, IID_PPV_ARGS(&slot.copy_commands)),
+                "FG copy command list", error) ||
+            FAILED(slot.copy_commands->Close()) ||
+            !ok(next->device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
                                                   nullptr, IID_PPV_ARGS(&slot.commands)),
                 "FG command list", error) ||
             FAILED(slot.commands->Close()))
@@ -2231,13 +2297,13 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
     ++generation_;
     diagnostics::context(unsigned(impl_->provider), generation_);
     diagnostics::event("handoff.committed", 0, impl_->backend->maximum(), unsigned(format),
-                       latency_provider(cfg.fg) == FrameGeneration::Off ? 0 : 1);
+                       latency_provider(cfg.fg, vendor_id) == FrameGeneration::Off ? 0 : 1);
     g.sink = impl_.get();
     {
         std::lock_guard data(g.mutex);
         if ((g.settings.fg.enabled && g.settings.fg.backend == impl_->provider &&
              impl_->provider != FrameGeneration::Off) ||
-            latency_provider(cfg.fg) != FrameGeneration::Off)
+            latency_provider(cfg.fg, vendor_id) != FrameGeneration::Off)
             g.backend = impl_->backend;
         else
             g.backend.reset();

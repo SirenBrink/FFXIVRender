@@ -30,6 +30,7 @@ struct Status {
     unsigned factor = 1, maximum = 1;
     bool rate_measured = false, vsync_pacing_conflict = false;
     bool vsync_overridden = false, exclusive_fullscreen = false;
+    bool lightwarden_hdr_own_hudless_bypassed = false, lightwarden_lens_stack_paused = false;
     double observed_ratio = 0, real_fps = 0, displayed_fps = 0;
     FrameGeneration provider = FrameGeneration::Off;
     std::uint64_t real_frames = 0, displayed = 0, skipped = 0, failures = 0;

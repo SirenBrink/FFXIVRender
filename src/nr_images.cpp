@@ -167,32 +167,38 @@ float3 sample_clean_area(uint2 id) {
  float2 lo=float2(id)*ratio, hi=lo+ratio;
  int2 first=int2(floor(lo)), last=min(int2(ceil(hi))-1,int2(OutputSize)-1);
  float3 sum=0; float total=0;
+ float3 firstRaw=0; bool haveFirst=false; bool allSame=true;
  [loop] for(int y=first.y; y<=min(last.y,first.y+5); ++y) {
   float cy=min(hi.y,float(y+1))-max(lo.y,float(y));
   [loop] for(int x=first.x; x<=min(last.x,first.x+5); ++x) {
    float cover=cy*(min(hi.x,float(x+1))-max(lo.x,float(x)));
    float3 s=Clean.Load(int3(OutputOrigin+uint2(x,y),0)).rgb;
    if(all(isfinite(s))) {
-    sum+=max(s,0)*cover; total+=cover;
+    float3 raw=max(s,0);
+    if(!haveFirst) { firstRaw=raw; haveFirst=true; }
+    else if(any(raw!=firstRaw)) allSame=false;
+    float3 sampleVal=LinearHdr?raw:hdr_linear(saturate(raw));
+    sum+=sampleVal*cover; total+=cover;
    }
   }
  }
+ if(!LinearHdr && haveFirst && allSame) return firstRaw;
  float3 avg=total>0?sum/total:0;
- return LinearHdr?(HdrInput?hdr_pack(avg):hdr_encode(saturate(avg))):avg;
+ return LinearHdr?(HdrInput?hdr_pack(avg):hdr_encode(saturate(avg))):hdr_encode(saturate(avg));
 }
-[numthreads(1,1,1)] void SceneCut(uint3 id:SV_DispatchThreadID) {
- if(any(id.xy!=0)) return;
+groupshared float4 g_cut[64];
+[numthreads(8,8,1)] void SceneCut(uint3 id:SV_DispatchThreadID, uint idx:SV_GroupIndex) {
  float sum=0; float count=0;
- float refSum=0; float editSum=0; float matchCount=0;
+ float toneDiffSum=0; float matchCount=0;
  bool doMatch=(MatchTones!=0 && Temporal!=2);
- [unroll] for(uint y=0;y<8;++y) [unroll] for(uint x=0;x<8;++x) {
-  float2 uv=(float2(x,y)+.5)/8.0;
+ if(all(id.xy<uint2(8,8))) {
+  float2 uv=(float2(id.xy)+.5)/8.0;
   uint2 p=min(uint2(uv*float2(OutputSize)),OutputSize-1);
   float3 c=Clean.Load(int3(OutputOrigin+p,0)).rgb;
   if(all(isfinite(c))) {
    float3 lin=LinearHdr?max(c,0):hdr_linear(c);
    float yVal=max(dot(lin,float3(.212639,.715168,.072192)),0);
-   sum+=log2(yVal+1e-4); count+=1;
+   sum=log2(yVal+1e-4); count=1;
   }
   if(doMatch) {
    uint2 mp=min(uint2(pack_uv(uv)*float2(ModelSize)),ModelSize-1);
@@ -203,15 +209,30 @@ float3 sample_clean_area(uint2 id) {
     float3 eLin=Padding2?max(e,0):hdr_linear(saturate(e));
     float rY=max(dot(rLin,float3(.212639,.715168,.072192)),0);
     float eY=max(dot(eLin,float3(.212639,.715168,.072192)),0);
-    refSum+=log2(rY+1e-4); editSum+=log2(eY+1e-4); matchCount+=1;
+    toneDiffSum=log2(rY+1e-4)-log2(eY+1e-4); matchCount=1;
    }
   }
  }
- float mean=count>0?sum/count:0;
- float2 prev=SceneStateIn.Load(int3(0,0,0)).xy;
- bool cut=(HistoryValid!=0 && abs(mean-prev.x)>1.5);
- float toneDiff=matchCount>0?(refSum-editSum)/matchCount:0;
- SceneStateOut[uint2(0,0)]=float4(mean,cut?1.0:0.0,toneDiff,matchCount>0?1.0:0.0);
+ g_cut[idx]=float4(sum,count,toneDiffSum,matchCount);
+ GroupMemoryBarrierWithGroupSync();
+ [unroll] for(uint stride=32;stride>0;stride>>=1) {
+  if(idx<stride) g_cut[idx]+=g_cut[idx+stride];
+  GroupMemoryBarrierWithGroupSync();
+ }
+ if(idx==0) {
+  float4 acc=g_cut[0];
+  float mean=acc.y>0?acc.x/acc.y:0;
+  float4 prev=SceneStateIn.Load(int3(0,0,0));
+  bool cut=(HistoryValid!=0 && abs(mean-prev.x)>1.5);
+  float toneDiff=prev.z;
+  float toneValid=prev.w;
+  if(doMatch && acc.w>0) {
+   float rawTone=acc.z/acc.w;
+   toneDiff=(prev.w>.5 && !cut)?lerp(prev.z,rawTone,.20):rawTone;
+   toneValid=1.0;
+  }
+  SceneStateOut[uint2(0,0)]=float4(mean,cut?1.0:0.0,toneDiff,toneValid);
+ }
 }
 [numthreads(8,8,1)] void Prepare(uint3 id:SV_DispatchThreadID) {
  if(any(id.xy>=ModelSize)) return;
@@ -269,25 +290,58 @@ float guide_logz(float2 uv) {
 float3 residual(float2 uv,float3 native,float centerLogz,bool bilateral) {
  // Filter gains themselves. Dividing two interpolated colors magnifies
  // subpixel phase changes at black/highlight boundaries. When upsampling a
- // lower-resolution NR grid with valid depth, weight the 2x2 footprint by
- // depth similarity to prevent background/foreground silhouette halos.
+ // lower-resolution NR grid, use a 4x4 photometric + deadband-depth joint
+ // bilateral kernel (Post-SR) or 2x2 depth-bilateral (Pre-SR) to prevent
+ // background/foreground silhouette halos and improve distant stability.
  float2 p=uv*ModelSize-.5, f=frac(p); int2 a=int2(floor(p));
- if(!bilateral || centerLogz>90) {
+ if(!bilateral || (Padding2 && centerLogz>90)) {
    return lerp(lerp(residual_texel(a,native),residual_texel(a+int2(1,0),native),f.x),
                lerp(residual_texel(a+int2(0,1),native),residual_texel(a+1,native),f.x),f.y);
  }
+ if(Padding2) {
+   float3 sum=0; float wSum=0;
+   [unroll] for(int y=0;y<2;++y) [unroll] for(int x=0;x<2;++x) {
+     int2 tap=a+int2(x,y);
+     float2 tapUV=(float2(tap)+.5)/ModelSize;
+     float tapLogz=(Padding!=0)?guide_logz(unpack_uv(tapUV)+JitterUV):100;
+     float w=(x?f.x:1-f.x)*(y?f.y:1-f.y);
+     w*=tapLogz<90?exp(-abs(tapLogz-centerLogz)*16.0):1.0;
+     sum+=residual_texel(tap,native)*w; wSum+=w;
+   }
+   return wSum>1e-5?sum/wSum:residual_texel(a,native);
+ }
+ float3 nLin=LinearHdr?max(native,0):hdr_linear(saturate(native));
+ float nativeLogY=log2(max(dot(nLin,float3(.2126,.7152,.0722)),0)+1e-3);
  float3 sum=0; float wSum=0;
- [unroll] for(int y=0;y<2;++y) [unroll] for(int x=0;x<2;++x) {
-   int2 tap=a+int2(x,y);
-   float2 tapUV=(float2(tap)+.5)/ModelSize;
-   float tapLogz=guide_logz(unpack_uv(tapUV));
-   float w=(x?f.x:1-f.x)*(y?f.y:1-f.y);
-   w*=tapLogz<90?exp(-abs(tapLogz-centerLogz)*16.0):1.0;
+ float2 pos=uv*ModelSize;
+ [unroll] for(int y=-1;y<=2;++y) [unroll] for(int x=-1;x<=2;++x) {
+   int2 tap=clamp(a+int2(x,y),0,int2(ModelSize)-1);
+   float2 d=(float2(tap)+.5)-pos;
+   float w=exp(-0.5*dot(d,d)/(0.85*0.85));
+   float3 refC=Aux1.Load(int3(tap,0)).rgb;
+   if(all(isfinite(refC))) {
+     float3 rLin=LinearHdr?hdr_linear(refC):hdr_linear(saturate(refC));
+     float refLogY=log2(max(dot(rLin,float3(.2126,.7152,.0722)),0)+1e-3);
+     float dr=(refLogY-nativeLogY)/0.5;
+     w*=exp(-0.5*dr*dr);
+   }
+   if(Padding!=0 && centerLogz<90) {
+     float2 tapUV=(float2(tap)+.5)/ModelSize;
+     float tapLogz=guide_logz(unpack_uv(tapUV)+JitterUV);
+     if(tapLogz<90) {
+       float dz=max(0.0,abs(tapLogz-centerLogz)-0.15)/0.25;
+       w*=exp(-0.5*dz*dz);
+     }
+   }
    sum+=residual_texel(tap,native)*w; wSum+=w;
  }
- return wSum>1e-5?sum/wSum:residual_texel(a,native);
+ return wSum>1e-5?sum/wSum:residual_texel(clamp(a,0,int2(ModelSize)-1),native);
 }
-float scene_luma(float2 uv) { return log2(1+max(dot(sample_clean(uv).rgb,float3(.2126,.7152,.0722)),0)); }
+float scene_luma(float2 uv) {
+ float3 c=max(sample_clean(uv).rgb,0);
+ float3 lin=LinearHdr?c:(hdr_linear(min(c,1))+max(c-1,0));
+ return log2(max(dot(lin,float3(.2126,.7152,.0722)),0)+1e-3);
+}
 float3 resolve_residual(float2 uv, uint2 id) {
  float2 p=pack_uv(uv+(Padding2?JitterUV:float2(0,0)));
  float3 native=sample_clean(uv).rgb;
@@ -385,13 +439,20 @@ float3 resolve_residual(float2 uv, uint2 id) {
        filtered=lerp(filtered,previous,blend);
      } else {
        // Multi-scale Post-SR stabilization: separate broad lighting (low band)
-       // from fine detail so lighting stays calm while faces/details stay crisp.
+       // from fine detail using a coarse history neighborhood so lighting stays
+       // calm while faces/details stay crisp without cancellation artifacts.
+       float3 lowPrevSum=0; float lowPrevW=0;
+       [unroll] for(int ly=0;ly<2;++ly) [unroll] for(int lx=0;lx<2;++lx) {
+         int2 loff=int2(lx?2:-2,ly?2:-2);
+         int2 lat=clamp(base+loff,0,int2(OutputSize)-1);
+         float4 lh=History.Load(int3(lat,0));
+         if(all(isfinite(lh)) && abs(lh.a-logz)<.06) { lowPrevSum+=lh.rgb; lowPrevW+=1; }
+       }
+       float3 lowPrev=clamp(lowPrevW>0?lowPrevSum/lowPrevW:previous,lo-margin,hi+margin);
        float3 lowCur=(center+lo+hi)/3.0;
-       float3 detailCur=filtered-lowCur;
-       float3 detailPrev=previous-lowCur;
        float lowBlend=lerp(HistoryWeight,min(HistoryWeight,.35),speed);
        float detailBlend=lerp(min(HistoryWeight,.65),min(HistoryWeight,.15),speed);
-       filtered=lerp(lowCur,previous,lowBlend)+lerp(detailCur,detailPrev,detailBlend)-lerp(0,detailPrev,lowBlend);
+       filtered=lerp(lowCur,lowPrev,lowBlend)+lerp(filtered-lowCur,previous-lowPrev,detailBlend);
      }
    }
  }
@@ -426,33 +487,52 @@ float3 resolve_residual(float2 uv, uint2 id) {
    delta=LinearHdr?clean.rgb*edit:edit;
  } else {
    float2 modelUV=pack_uv(uv+(Padding2?JitterUV:float2(0,0)));
-   float3 edited=sample_model(Aux2,modelUV), reference=sample_model(Aux1,modelUV);
-   delta=edited-reference;
-   if(LinearHdr) {
-     // The runtime receives a bounded proxy. Compute the edit in the bounded
-     // linear domain (never inverting the highlight asymptote, which amplifies
-     // tiny neural perturbations into severe highlight crushing/clipping) and
-     // scale out-of-gamut negative channels by luminance gain to preserve hue.
-     float3 before=Padding2?reference:hdr_linear(reference);
-     float3 after=Padding2?edited:hdr_linear(edited);
-     float yBefore=dot(before,float3(.2126,.7152,.0722));
-     float yAfter=dot(after,float3(.2126,.7152,.0722));
-     float yRatio=yBefore>1e-4?clamp(yAfter/yBefore,.125,8):1;
-     float3 ratio=(before>1e-4 && clean.rgb>=0)?clamp(after/max(before,1e-4),.125,8):yRatio;
-     ratio=(abs(ratio-1)<.002 || abs(edited-reference)<1e-6)?1:ratio;
-     float3 mulDelta=clean.rgb*(ratio-1);
-     // Preserve full additive micro-detail (darks, eyes, stitches, skin) in the
-     // [0,1] linear range; transition smoothly to proportional ratio above 1.0
-     // or for negative wide-gamut HDR channels so highlights never clip.
-     float3 addDelta=(abs(edited-reference)<1e-6)?0:(after-before);
-     float hdrWeight=(HdrInput!=0 || any(clean.rgb<0))?1:smoothstep(.85,1.15,max(clean.r,max(clean.g,clean.b)));
-     delta=lerp(addDelta,mulDelta,hdrWeight);
+   if(any(ModelSize!=OutputSize) && !Padding2) {
+     float centerLogz=(Padding!=0)?guide_logz(uv+JitterUV):100;
+     float3 edit=residual(modelUV,clean.rgb,centerLogz,true);
+     float minScale=min(float(ModelSize.x)/float(OutputSize.x),float(ModelSize.y)/float(OutputSize.y));
+     if(minScale<0.95 && centerLogz<90) {
+       float2 invM=1.0/float2(ModelSize);
+       float3 lowDelta=0;
+       [unroll] for(int t=0;t<4;++t) {
+         float2 dir=(t==0?float2(1,1):t==1?float2(-1,1):t==2?float2(1,-1):float2(-1,-1));
+         lowDelta+=residual(saturate(modelUV+dir*1.5*invM),clean.rgb,centerLogz,false);
+       }
+       lowDelta*=.25;
+       float farMask=1-smoothstep(0.0004,0.0035,exp2(centerLogz));
+       float hfKeep=lerp(1.0,clamp(minScale,0.35,1.0),farMask);
+       edit=lowDelta+(edit-lowDelta)*hfKeep;
+     }
+     delta=LinearHdr?clean.rgb*edit:edit;
+   } else {
+     float3 edited=sample_model(Aux2,modelUV), reference=sample_model(Aux1,modelUV);
+     delta=edited-reference;
+     if(LinearHdr) {
+       // The runtime receives a bounded proxy. Compute the edit in the bounded
+       // linear domain (never inverting the highlight asymptote, which amplifies
+       // tiny neural perturbations into severe highlight crushing/clipping) and
+       // scale out-of-gamut negative channels by luminance gain to preserve hue.
+       float3 before=Padding2?reference:hdr_linear(reference);
+       float3 after=Padding2?edited:hdr_linear(edited);
+       float yBefore=dot(before,float3(.2126,.7152,.0722));
+       float yAfter=dot(after,float3(.2126,.7152,.0722));
+       float yRatio=yBefore>1e-4?clamp(yAfter/yBefore,.125,8):1;
+       float3 ratio=(before>1e-4 && clean.rgb>=0)?clamp(after/max(before,1e-4),.125,8):yRatio;
+       ratio=(abs(ratio-1)<.002 || abs(edited-reference)<1e-6)?1:ratio;
+       float3 mulDelta=clean.rgb*(ratio-1);
+       // Preserve full additive micro-detail (darks, eyes, stitches, skin) in the
+       // [0,1] linear range; transition smoothly to proportional ratio above 1.0
+       // or for negative wide-gamut HDR channels so highlights never clip.
+       float3 addDelta=(abs(edited-reference)<1e-6)?0:(after-before);
+       float hdrWeight=(HdrInput!=0 || any(clean.rgb<0))?1:smoothstep(.85,1.15,max(clean.r,max(clean.g,clean.b)));
+       delta=lerp(addDelta,mulDelta,hdrWeight);
+     }
    }
  }
  float luma=dot(delta,float3(.2126,.7152,.0722));
  float detail=Detail, colour=Colour;
  if(SeparateSkin) {
-   float3 c=saturate(clean.rgb);
+   float3 c=LinearHdr?hdr_pack(clean.rgb):saturate(clean.rgb);
    float y=dot(c,float3(.299,.587,.114));
    float2 cbcr=float2((c.b-y)*.564+.5,(c.r-y)*.713+.5);
    float2 distance=(cbcr-float2(.405,.600))/float2(.090,.110);
@@ -527,8 +607,8 @@ float3 resolve_residual(float2 uv, uint2 id) {
     float wM=saturate(1-wS-wH);
     float toneScale=wS*FtShadows+wM*FtMidtones+wH*FtHighlights;
     dL*=toneScale*(dL>=0?FtBrightening:FtDarkening)*FtEditStrength*detail;
-    if(FtMaxBrightening>0 && dL>FtMaxBrightening) dL=FtMaxBrightening;
-    if(FtMaxDarkening>0 && dL<-FtMaxDarkening) dL=-FtMaxDarkening;
+    if(FtMaxBrightening>0 && dL>0) { float r=dL/FtMaxBrightening; dL=dL*rsqrt(1.0+r*r); }
+    if(FtMaxDarkening>0 && dL<0) { float r=dL/FtMaxDarkening; dL=dL*rsqrt(1.0+r*r); }
     float targetL=max(labBase.x+dL,0);
     float2 cBase=labBase.yz/max(labBase.x,.0625);
     float2 cEdit=labEdit.yz/max(labEdit.x,.0625);
@@ -738,7 +818,7 @@ struct Images::Impl {
         return true;
     }
     bool setup(const SourceFrame &f, unsigned mw, unsigned mh, Constants &c, std::string &error, bool guides,
-               const NeuralRenderingSettings *settings) {
+               const NeuralRenderingSettings *settings, bool depth_only = false) {
         if (!mw || !mh || mw > 16384 || mh > 16384 ||
             !region(f.color, f.output_x, f.output_y, f.output_width, f.output_height)) {
             error = "NR color subrect or model dimensions are invalid";
@@ -832,12 +912,23 @@ struct Images::Impl {
             }
             if (!view(1, f.depth, df, error) || !view(2, f.motion, motion.Format, error))
                 return false;
+            c.padding = 1;
             c.jitter_uv[0] = f.color_jittered ? 0 : f.jitter_x / f.guide_width;
             c.jitter_uv[1] = f.color_jittered ? 0 : f.jitter_y / f.guide_height;
             c.motion_normalize[0] = f.motion_scale_x / f.output_width;
             c.motion_normalize[1] = f.motion_scale_y / f.output_height;
             c.motion_jitter_uv[0] = f.motion_jitter_uv_x;
             c.motion_jitter_uv[1] = f.motion_jitter_uv_y;
+        } else if (depth_only && f.depth && region(f.depth, f.depth_x, f.depth_y, f.guide_width, f.guide_height) &&
+                   std::isfinite(f.jitter_x) && std::isfinite(f.jitter_y)) {
+            D3D11_TEXTURE2D_DESC depth{};
+            f.depth->GetDesc(&depth);
+            const auto df = depth_format(depth.Format);
+            if (df != DXGI_FORMAT_UNKNOWN && view(1, f.depth, df, error)) {
+                c.padding = 1;
+                c.jitter_uv[0] = f.color_jittered ? 0 : f.jitter_x / f.guide_width;
+                c.jitter_uv[1] = f.color_jittered ? 0 : f.jitter_y / f.guide_height;
+            }
         }
         if (f.presr_residual) {
             if (!f.guide_width || !f.guide_height || !std::isfinite(f.jitter_x) || !std::isfinite(f.jitter_y)) {
@@ -925,7 +1016,8 @@ bool Images::Composite(ID3D11Device *device, const SourceFrame &f, unsigned mw, 
     auto &s = *impl_;
     const bool use_temporal = f.temporal_residual || f.reproject_only;
     const unsigned vm = settings ? unsigned(settings->view_mode) : 0u;
-    const bool need_match = settings && settings->match_game_tones != NrMatchTones::Off && !f.reproject_only;
+    const bool need_match = settings && settings->match_game_tones != NrMatchTones::Off;
+    const bool sample_match = need_match && !f.reproject_only && input && output;
     const bool need_scene_state = use_temporal || need_match;
     const bool use_rcas = (vm == 0 && settings && settings->rcas_sharpening > 0.001f);
     if ((!f.reproject_only && (!input || !output)) || !s.initialize(device, error))
@@ -935,11 +1027,14 @@ bool Images::Composite(ID3D11Device *device, const SourceFrame &f, unsigned mw, 
         return false;
     }
     const bool bind_guides = use_temporal || (vm >= 2 && f.depth && f.motion);
+    const bool bind_depth_only = !bind_guides && !use_temporal && vm < 2 && f.depth != nullptr &&
+                                 (mw != f.output_width || mh != f.output_height);
     Constants constants{};
-    if (!s.setup(f, mw, mh, constants, error, bind_guides, settings)) {
+    if (!s.setup(f, mw, mh, constants, error, bind_guides, settings, bind_depth_only)) {
         s.history_valid = false;
         return false;
     }
+    const bool depth_bound = constants.padding != 0;
     D3D11_TEXTURE2D_DESC source{};
     f.color->GetDesc(&source);
     if (!s.composite || !s.composite_srv || s.width != f.output_width || s.height != f.output_height ||
@@ -1090,10 +1185,10 @@ bool Images::Composite(ID3D11Device *device, const SourceFrame &f, unsigned mw, 
     StateGuard guard(s.context.Get(), s.own.Get());
     ID3D11Buffer *buffers[]{s.constants.Get()};
     if (need_scene_state) {
-        // 1-thread scene-cut check + optional Match Game Tones global exposure diff.
+        // 8x8 parallel scene-cut check + optional Match Game Tones global exposure diff.
         ID3D11ShaderResourceView *cut_srvs[]{s.views[0].view.Get(),
-                                             need_match ? input : nullptr,
-                                             need_match ? output : nullptr,
+                                             sample_match ? input : nullptr,
+                                             sample_match ? output : nullptr,
                                              nullptr, nullptr, nullptr, nullptr,
                                              s.scene_state_srv[s.scene_state_index].Get()};
         ID3D11UnorderedAccessView *cut_uavs[]{s.scene_state_uav[1 - s.scene_state_index].Get()};
@@ -1107,7 +1202,7 @@ bool Images::Composite(ID3D11Device *device, const SourceFrame &f, unsigned mw, 
         s.scene_state_index = 1 - s.scene_state_index;
     }
     ID3D11ShaderResourceView *inputs[]{s.views[0].view.Get(), input, output,
-                                       bind_guides ? s.views[1].view.Get() : nullptr,
+                                       (bind_guides || depth_bound) ? s.views[1].view.Get() : nullptr,
                                        bind_guides ? s.views[2].view.Get() : nullptr,
                                        use_temporal ? s.history_srv[s.history_index].Get() : nullptr,
                                        use_temporal ? s.luma_srv[s.history_index].Get() : nullptr,
