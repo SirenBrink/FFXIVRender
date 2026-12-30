@@ -11,7 +11,7 @@ PRODUCTION_RUNTIMES = (
     'd3d12/D3D12Core.dll', 'd3d12/LICENSE.txt', 'd3d12/redistribution-notice.txt',
     'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll',
     'nvngx_dlss.dll', 'nvngx_dlssg.dll', 'streamline.license.txt', 'nvngx_dlss.license.txt', 'reflex.license.txt',
-    'nr/310.9.16-compat/nvngx_dlssnr.dll', 'nr/310.8-compat/nvngx_dlssnr.dll',
+    'nr/310.9.16-compat/nvngx_dlssnr.dll',
     'fg/libxess_fg.dll', 'fg/libxell.dll', 'fg/amd_fidelityfx_framegeneration_dx12.dll',
     'fg/dlss-enabler-headless.dll', 'fg/enabler-manifest.json',
     'fg/xess.LICENSE.txt', 'fg/fsr.LICENSE.md', 'fg/fsr.THIRD_PARTY_NOTICES.md', 'fg/antilag2.LICENSE.txt', 'fg/manifest.json',

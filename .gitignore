@@ -1,5 +1,6 @@
 /build*/
 /out/
+/dist/
 /.cache/
 /cache/
 /runtime/
