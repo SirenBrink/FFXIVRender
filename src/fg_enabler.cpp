@@ -599,12 +599,34 @@ class Enabler final : public Backend {
         const bool is_hdr_format = format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         parameters.Set("DLSSG.ColorBuffersHDR", (p.hdr || is_hdr_format) ? 1u : 0u);
         parameters.Set("DLSSG.DepthInverted", p.camera.inverted ? 1u : 0u);
+        const bool camera_valid = camera_history.prepare(p.camera.view, p.camera.projection, p.reset || reset_next,
+                                                         p.camera.inverted, p.camera.near_plane,
+                                                         p.camera.far_plane, p.camera.infinite);
+        if (!camera_valid)
+            reset_next = true;
+        const auto &cam = camera_history.normalized;
         parameters.Set("DLSSG.CameraNear", p.camera.near_plane);
-        parameters.Set("DLSSG.CameraFar", p.camera.infinite ? (p.camera.near_plane + 100000.0f) : std::max(p.camera.far_plane, p.camera.near_plane + 1.0f));
+        parameters.Set("DLSSG.CameraFar", cam.valid ? cam.camera_far
+                                                    : (p.camera.infinite ? (p.camera.near_plane + 100000.0f)
+                                                                         : std::max(p.camera.far_plane, p.camera.near_plane + 1.0f)));
         parameters.Set("DLSSG.CameraFOV", p.camera.fov);
         parameters.Set("DLSSG.CameraAspectRatio", p.camera.aspect);
-        parameters.Set("DLSSG.CameraViewToClip", const_cast<float *>(p.camera.projection.data()));
-        {
+        parameters.Set("DLSSG.CameraViewToClip", cam.valid ? static_cast<void *>(const_cast<DirectX::XMFLOAT4X4 *>(&cam.projection))
+                                                           : static_cast<void *>(const_cast<float *>(p.camera.projection.data())));
+        if (cam.valid) {
+            parameters.Set("DLSSG.CameraPosX", cam.pos[0]);
+            parameters.Set("DLSSG.CameraPosY", cam.pos[1]);
+            parameters.Set("DLSSG.CameraPosZ", cam.pos[2]);
+            parameters.Set("DLSSG.CameraUpX", cam.up[0]);
+            parameters.Set("DLSSG.CameraUpY", cam.up[1]);
+            parameters.Set("DLSSG.CameraUpZ", cam.up[2]);
+            parameters.Set("DLSSG.CameraRightX", cam.right[0]);
+            parameters.Set("DLSSG.CameraRightY", cam.right[1]);
+            parameters.Set("DLSSG.CameraRightZ", cam.right[2]);
+            parameters.Set("DLSSG.CameraFwdX", cam.fwd[0]);
+            parameters.Set("DLSSG.CameraFwdY", cam.fwd[1]);
+            parameters.Set("DLSSG.CameraFwdZ", cam.fwd[2]);
+        } else {
             using namespace DirectX;
             XMFLOAT4X4 inv{};
             XMStoreFloat4x4(&inv, XMMatrixInverse(nullptr, XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4 *>(p.camera.view.data()))));
@@ -622,8 +644,6 @@ class Enabler final : public Backend {
             parameters.Set("DLSSG.CameraFwdY", inv._32 * fwd_sign);
             parameters.Set("DLSSG.CameraFwdZ", inv._33 * fwd_sign);
         }
-        const bool camera_valid=camera_history.prepare(p.camera.view,p.camera.projection,p.reset||reset_next);
-        if(!camera_valid)reset_next=true;
         parameters.Set("DLSSG.ClipToPrevClip", static_cast<void *>(&camera_history.clip_to_previous));
         parameters.Set("DLSSG.MvecScaleX", 1.f); parameters.Set("DLSSG.MvecScaleY", 1.f);
         parameters.Set("DLSSG.MvecDilated", 0u); parameters.Set("DLSSG.MvecJittered", 0u);

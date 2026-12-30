@@ -822,6 +822,80 @@ void run() {
         const auto fresh = run_one(img_fresh, true);
         assert(std::abs(after_cut[8 * n + 8][0] - fresh[8 * n + 8][0]) < 1e-4f);
     }
+    // Post-SR upscaled (GuideSize < OutputSize) foreground silhouette motion
+    // selection and reduced lag under camera movement.
+    {
+        constexpr unsigned gw = 8, gh = 8, ow = 16, oh = 16;
+        using Px = std::array<float, 4>;
+        using Mv = std::array<float, 2>;
+        std::vector<Px> color_in(ow * oh, Px{0.5f, 0.5f, 0.5f, 1.0f});
+        // Reverse-Z: foreground = 0.8 (closer), background = 0.1 (farther).
+        std::vector<float> z_in(gw * gh, 0.1f);
+        std::vector<Mv> mv_in(gw * gh, Mv{0.0f, 0.0f});
+        // Put a foreground column at x=4 with strong motion (+4 output px/frame).
+        for (unsigned y = 0; y < gh; ++y) {
+            z_in[y * gw + 4] = 0.8f;
+            mv_in[y * gw + 4] = Mv{4.0f / float(ow), 0.0f};
+        }
+        auto col_tex = image(device.Get(), ow, oh, DXGI_FORMAT_R32G32B32A32_FLOAT, ow * 16, color_in.data(), false);
+        auto z_tex = image(device.Get(), gw, gh, DXGI_FORMAT_R32_FLOAT, gw * 4, z_in.data(), false);
+        auto mv_tex = image(device.Get(), gw, gh, DXGI_FORMAT_R32G32_FLOAT, gw * 8, mv_in.data(), false);
+        auto pcol = image(device.Get(), ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, nullptr, true);
+        auto pdep = image(device.Get(), ow, oh, DXGI_FORMAT_R32_FLOAT, 0, nullptr, true);
+        auto pmv = image(device.Get(), ow, oh, DXGI_FORMAT_R16G16_FLOAT, 0, nullptr, true);
+        xivrender::nr::SourceFrame sf;
+        sf.color = col_tex.texture.Get();
+        sf.depth = z_tex.texture.Get();
+        sf.motion = mv_tex.texture.Get();
+        sf.output_width = ow;
+        sf.output_height = oh;
+        sf.guide_width = sf.motion_width = gw;
+        sf.guide_height = sf.motion_height = gh;
+        sf.depth_inverted = true;
+        sf.motion_scale_x = float(ow);
+        sf.motion_scale_y = float(oh);
+        xivrender::nr::Images img;
+        if (!img.Prepare(device.Get(), sf, ow, oh, pcol.uav.Get(), pdep.uav.Get(), pmv.uav.Get(), error))
+            throw std::runtime_error(error);
+        const auto dbytes = read(device.Get(), context.Get(), pdep.texture.Get(), 4);
+        const auto mbytes = read(device.Get(), context.Get(), pmv.texture.Get(), 4);
+        // Output pixels x=7..10 overlap guide x=4 within the 2x2 neighborhood
+        // and must pick foreground depth 0.8 and its matching +4 px motion.
+        for (unsigned x = 7; x <= 10; ++x) {
+            const unsigned at = 8 * ow + x;
+            float zval = 0.0f;
+            std::uint16_t mx = 0;
+            std::memcpy(&zval, dbytes.data() + at * 4, 4);
+            std::memcpy(&mx, mbytes.data() + at * 4, 2);
+            assert(std::abs(zval - 0.8f) < 1e-4f);
+            assert(std::abs(half_value(mx) - 4.0f) < 0.05f);
+        }
+        // Post-SR fast motion (>= 6 px) must not drag stale history over the new edit.
+        std::vector<Px> ref_px(ow * oh, Px{0.5f, 0.5f, 0.5f, 1.0f});
+        std::vector<Px> edit_px(ow * oh, Px{0.7f, 0.7f, 0.7f, 1.0f});
+        auto ref_tex = image(device.Get(), ow, oh, DXGI_FORMAT_R32G32B32A32_FLOAT, ow * 16, ref_px.data(), false);
+        auto edit_tex = image(device.Get(), ow, oh, DXGI_FORMAT_R32G32B32A32_FLOAT, ow * 16, edit_px.data(), false);
+        std::fill(z_in.begin(), z_in.end(), 0.5f);
+        std::fill(mv_in.begin(), mv_in.end(), Mv{8.0f / float(ow), 0.0f});
+        context->UpdateSubresource(z_tex.texture.Get(), 0, nullptr, z_in.data(), gw * 4, 0);
+        context->UpdateSubresource(mv_tex.texture.Get(), 0, nullptr, mv_in.data(), gw * 8, 0);
+        sf.temporal_residual = true;
+        sf.history_weight = 0.85f;
+        sf.reset_residual = true;
+        if (!img.Composite(device.Get(), sf, ow, oh, ref_tex.srv.Get(), edit_tex.srv.Get(), error))
+            throw std::runtime_error(error);
+        std::fill(edit_px.begin(), edit_px.end(), Px{0.3f, 0.3f, 0.3f, 1.0f});
+        context->UpdateSubresource(col_tex.texture.Get(), 0, nullptr, color_in.data(), ow * 16, 0);
+        context->UpdateSubresource(edit_tex.texture.Get(), 0, nullptr, edit_px.data(), ow * 16, 0);
+        sf.reset_residual = false;
+        if (!img.Composite(device.Get(), sf, ow, oh, ref_tex.srv.Get(), edit_tex.srv.Get(), error))
+            throw std::runtime_error(error);
+        const auto res_bytes = read(device.Get(), context.Get(), col_tex.texture.Get(), 16);
+        float out_r = 0.0f;
+        std::memcpy(&out_r, res_bytes.data() + (8 * ow + 4) * 16, 4);
+        // Should closely follow the new -0.2 edit (~0.3) instead of lagging toward 0.7.
+        assert(out_r < 0.38f);
+    }
 }
 } // namespace
 int main() {

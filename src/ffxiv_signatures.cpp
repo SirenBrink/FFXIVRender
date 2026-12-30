@@ -99,8 +99,13 @@ bool boundary(const std::vector<FunctionRange> &entries, std::uint32_t rva) {
 bool root_calls(const ImageView &image, const std::vector<FunctionRange> &entries, std::uint32_t begin,
                 std::uint32_t target) {
     for (const auto &e : entries) {
-        if (root(image, e) != begin)
-            continue;
+        if (e.begin != begin) {
+            auto header = image.read(e.unwind, 1);
+            if (header.size() != 1 || !(header[0] & 0x20))
+                continue;
+            if (root(image, e) != begin)
+                continue;
+        }
         auto bytes = image.read(e.begin, e.end - e.begin);
         for (std::size_t i = 0; i + 5 <= bytes.size(); ++i)
             if (bytes[i] == 0xe8 && relative(image, e.begin + std::uint32_t(i), 1, 5) == target)
@@ -143,9 +148,15 @@ PatternMatches find_pattern(std::span<const std::uint8_t> bytes, std::string_vie
     if (mask.size() > bytes.size())
         return out;
     const auto fixed = std::size_t(anchor - mask.begin());
-    for (std::size_t at = 0; at <= bytes.size() - mask.size(); ++at) {
-        if (bytes[at + fixed] != *anchor)
-            continue;
+    const auto anchor_byte = static_cast<unsigned char>(*anchor);
+    const auto limit = bytes.size() - mask.size();
+    std::size_t at = 0;
+    while (at <= limit) {
+        const auto *found = static_cast<const std::uint8_t *>(
+            std::memchr(bytes.data() + at + fixed, anchor_byte, limit - at + 1));
+        if (!found)
+            break;
+        at = static_cast<std::size_t>(found - bytes.data()) - fixed;
         bool match = true;
         for (std::size_t i = 0; i < mask.size(); ++i)
             if (mask[i] >= 0 && bytes[at + i] != mask[i]) {
@@ -154,6 +165,7 @@ PatternMatches find_pattern(std::span<const std::uint8_t> bytes, std::string_vie
             }
         if (match)
             out.offsets.push_back(at);
+        ++at;
     }
     return out;
 }

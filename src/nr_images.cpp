@@ -252,6 +252,18 @@ groupshared float4 g_cut[64];
  uint2 d=uint2(clamp(int2(floor(guide_uv*GuideSize)),0,int2(GuideSize)-1));
  uint2 m=uint2(clamp(int2(floor(guide_uv*MotionSize)),0,int2(MotionSize)-1));
  float z=Aux1.Load(int3(DepthOrigin+d,0)).r;
+ if(any(GuideSize!=OutputSize)) {
+   int2 base=int2(floor(guide_uv*GuideSize-.5));
+   float closest=isfinite(z)?(DepthInverted?z:1-z):-1;
+   [unroll] for(int gy=0;gy<2;++gy) [unroll] for(int gx=0;gx<2;++gx) {
+     uint2 at=uint2(clamp(base+int2(gx,gy),0,int2(GuideSize)-1));
+     float candidate=Aux1.Load(int3(DepthOrigin+at,0)).r;
+     float closeness=DepthInverted?candidate:1-candidate;
+     if(isfinite(candidate) && closeness>closest) {closest=closeness;z=candidate;d=at;}
+   }
+   float2 chosen_uv=(float2(d)+.5)/GuideSize;
+   m=uint2(clamp(int2(floor(chosen_uv*MotionSize)),0,int2(MotionSize)-1));
+ }
  float2 v=Aux2.Load(int3(MotionOrigin+m,0)).rg*MotionNormalize+MotionJitterUV;
  PreparedDepth[id.xy]=isfinite(z)?z:(DepthInverted?0:1);
  float2 pm=all(isfinite(v))?(pack_uv(uv+v)-pack_uv(uv))*float2(ModelSize):0;
@@ -357,7 +369,7 @@ float3 resolve_residual(float2 uv, uint2 id) {
  float2 guideUV=uv+JitterUV;
  uint2 dp=uint2(clamp(int2(floor(guideUV*GuideSize)),0,int2(GuideSize)-1));
  float z=DepthGuide.Load(int3(DepthOrigin+dp,0));
- if(Padding2) {
+ if(Padding2 || any(GuideSize!=OutputSize)) {
    // Native SR has resolved coverage, but its rasterized depth has not.
    // Select the foreground depth and its matching motion from the footprint;
    // nearest sampling alternated sky/surface and rejected every history tap.
@@ -373,7 +385,7 @@ float3 resolve_residual(float2 uv, uint2 id) {
  }
  float logz=isfinite(z)?log2(max(DepthInverted?z:1-z,1e-20)):100;
  uint2 mp=uint2(clamp(int2(floor(guideUV*MotionSize)),0,int2(MotionSize)-1));
- float2 motion=MotionGuide.Load(int3(MotionOrigin+mp,0))*MotionNormalize;
+ float2 motion=MotionGuide.Load(int3(MotionOrigin+mp,0))*MotionNormalize+MotionJitterUV;
  float2 prevUV=uv+motion;
  // Edit Cache reprojection mode (Temporal == 2): reuse the motion-compensated
  // residual from History without running the NR model on this frame.
@@ -451,12 +463,13 @@ float3 resolve_residual(float2 uv, uint2 id) {
          int2 loff=int2(lx?2:-2,ly?2:-2);
          int2 lat=clamp(base+loff,0,int2(OutputSize)-1);
          float4 lh=History.Load(int3(lat,0));
-         if(all(isfinite(lh)) && abs(lh.a-logz)<.06) { lowPrevSum+=lh.rgb; lowPrevW+=1; }
+         float ll=HistoryLuma.Load(int3(lat,0));
+         if(all(isfinite(lh)) && abs(lh.a-logz)<.03 && isfinite(ll) && abs(ll-currentLuma)<.1+contrast*.5) { lowPrevSum+=lh.rgb; lowPrevW+=1; }
        }
        float3 lowPrev=clamp(lowPrevW>0?lowPrevSum/lowPrevW:previous,lo-margin,hi+margin);
        float3 lowCur=(center+lo+hi)/3.0;
-       float lowBlend=lerp(HistoryWeight,min(HistoryWeight,.35),speed);
-       float detailBlend=lerp(min(HistoryWeight,.65),min(HistoryWeight,.15),speed);
+       float lowBlend=lerp(HistoryWeight,min(HistoryWeight,.10),speed);
+       float detailBlend=lerp(min(HistoryWeight,.55),0.0,speed);
        filtered=lerp(lowCur,lowPrev,lowBlend)+lerp(filtered-lowCur,previous-lowPrev,detailBlend);
      }
    }

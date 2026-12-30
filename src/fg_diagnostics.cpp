@@ -80,7 +80,7 @@ void write_loop() noexcept {
         output << "{\"schema\":1,\"kind\":\"session\",\"pid\":" << GetCurrentProcessId()
                << ",\"qpc_frequency\":" << frequency.QuadPart << ",\"utc\":\""
                << utc.wYear << '-' << utc.wMonth << '-' << utc.wDay << 'T' << utc.wHour << ':'
-               << utc.wMinute << ':' << utc.wSecond << "Z\",\"version\":\"0.5.8\"}\n";
+               << utc.wMinute << ':' << utc.wSecond << "Z\",\"version\":\"0.5.9\"}\n";
         std::uint64_t bytes = 0;
         for (;;) {
             std::deque<Record> batch;

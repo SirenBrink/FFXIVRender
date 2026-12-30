@@ -2303,13 +2303,23 @@ bool Presenter::initialize_locked(ID3D11Device *d, IDXGIFactory *f, HWND window,
             FAILED(slot.commands->Close()))
             return false;
     }
-    ComPtr<ID3DBlob> code, errors;
-    if (!ok(D3DCompile(shader, sizeof(shader), "XIVRender FG transport", nullptr, nullptr, "Main", "cs_5_0",
-                       D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors),
-            "FG guide shader", error)) {
-        if (errors)
-            error += static_cast<const char *>(errors->GetBufferPointer());
-        return false;
+    static std::mutex shader_cache_mutex;
+    static ComPtr<ID3DBlob> cached_transport_shader;
+    ComPtr<ID3DBlob> code;
+    {
+        std::lock_guard cache_lock(shader_cache_mutex);
+        if (!cached_transport_shader) {
+            ComPtr<ID3DBlob> compiled, errors;
+            if (!ok(D3DCompile(shader, sizeof(shader), "XIVRender FG transport", nullptr, nullptr, "Main", "cs_5_0",
+                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compiled, &errors),
+                    "FG guide shader", error)) {
+                if (errors)
+                    error += static_cast<const char *>(errors->GetBufferPointer());
+                return false;
+            }
+            cached_transport_shader = std::move(compiled);
+        }
+        code = cached_transport_shader;
     }
     if (!ok(next->device11->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
                                                 &next->compute),

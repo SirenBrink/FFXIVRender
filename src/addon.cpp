@@ -252,7 +252,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.5.8; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.5.9; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -363,8 +363,13 @@ void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, c
     auto &a = app();
     if (a.stopping)
         return;
-    on_swapchain(chain, false);
+    bool matches_main = false;
     {
+        std::lock_guard lock(a.mutex);
+        matches_main = (a.main_chain == chain);
+    }
+    if (!matches_main) {
+        on_swapchain(chain, false);
         std::lock_guard lock(a.mutex);
         if (a.main_chain != chain)
             return;
@@ -954,7 +959,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
     configure_logging(app().settings.logging);
     vram_guard::set_enabled(app().settings.vram_emergency_mip_cap);
     native_nr::set_root(app().root);
-    log_message("0.5.8: Dalamud close-crash & startup-hang fixes (RtlDllShutdownInProgress guard, batched MinHook, responsive borderless check, async telemetry init, fast EXE read), live WDDM 2.7+ HAGS query, Game Mode check removed, and dMFG 500ms pulse fix");
+    log_message("0.5.9: Fix 0.5.8 bootup UI-thread stall in borderless check, speed up EXE signature scan (memchr + single pass), fast-path on_present, cache FG transport shader, unify unjittered LH finite-far camera & camera-centered clipToPrevClip across DLSS-G/XeFG/FSR-MFG, and align NR upscaled silhouette depth+motion with reduced fast-motion lag");
     check_folder_permissions();
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");

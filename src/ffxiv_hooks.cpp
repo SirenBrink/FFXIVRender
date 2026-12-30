@@ -696,21 +696,6 @@ void *observe_getter(std::uintptr_t camera) {
     auto *result = s.getter(camera);
     return process_jitter_packet(s, camera, result, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
 }
-bool addresses_equal(const Addresses &a, const Addresses &b) {
-    return a.settings_global == b.settings_global && a.renderer_global == b.renderer_global &&
-           a.render_manager_global == b.render_manager_global && a.device_global == b.device_global &&
-           a.query_size == b.query_size && a.renderer_update == b.renderer_update &&
-           a.renderer_native_sizes == b.renderer_native_sizes &&
-           a.resize_dispatch == b.resize_dispatch && a.jitter_getter == b.jitter_getter &&
-           a.feature_descriptor_compare == b.feature_descriptor_compare && a.game_main == b.game_main &&
-           a.game_main_load_state == b.game_main_load_state &&
-           a.frontend_reference == b.frontend_reference &&
-           a.frontend_state_reference == b.frontend_state_reference &&
-           a.jitter_packet_return == b.jitter_packet_return && a.halton_generator == b.halton_generator &&
-           a.halton_camera_return == b.halton_camera_return && a.simulation_tick == b.simulation_tick &&
-           a.framework_vtable == b.framework_vtable && a.framework_global == b.framework_global &&
-           a.framework_instance_reference == b.framework_instance_reference;
-}
 // Returns the length of a known x64 detour/trampoline prologue at actual, or 0
 // if no standard detour pattern matches. Allows chaining safely when Dalamud or
 // Reloaded.Hooks plugins patch an entry point before XIVRender initializes.
@@ -775,16 +760,18 @@ bool install_hooks(const Report &report, std::span<const std::uint8_t> raw_file,
         error = "Previous native hooks are still owned; restart required";
         return false;
     }
-    const auto verified = inspect_executable(raw_file);
     std::string parse_error;
     const auto file = parse_pe(raw_file, &parse_error);
-    if (!file || !report.quality || !report.jitter || !verified.quality || !verified.jitter ||
-        !addresses_equal(report.addresses, verified.addresses)) {
+    const auto &a = report.addresses;
+    if (!file || !report.valid_pe || !report.quality || !report.jitter ||
+        !a.settings_global || !a.renderer_global || !a.render_manager_global || !a.device_global ||
+        !a.query_size || !a.renderer_update || !a.resize_dispatch || !a.jitter_getter ||
+        !a.feature_descriptor_compare || !a.jitter_packet_return || !a.halton_generator ||
+        !a.halton_camera_return || !a.camera_update || !a.preview_accessor) {
         error = "Native quality/jitter signatures are not independently verified";
         return false;
     }
     const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    const auto &a = verified.addresses;
     struct LiveCheck {
         std::uint32_t rva;
         std::size_t length;

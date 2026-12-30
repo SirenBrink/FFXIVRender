@@ -1,4 +1,5 @@
 #include "xivrender/output_limit.hpp"
+#include "xivrender/fg_camera.hpp"
 #include "xivrender/enabler_camera.hpp"
 #include "xivrender/fg_policy.hpp"
 #include "xivrender/fg_recovery.hpp"
@@ -517,6 +518,95 @@ int main() {
         assert(!backoff.delay(15000, true) && backoff.exhausted() && !backoff.ready(999999));
         backoff.reset();
         assert(!backoff.delay(1000, false) && backoff.exhausted() && backoff.permanent);
+    }
+    // Shared FG camera normalization and camera-centered motion history
+    // (used identically by DLSS-G, XeFG, and FSR-MFG / Enabler).
+    {
+        using namespace DirectX;
+        std::array<float, 16> view_arr{}, proj_arr{};
+        XMFLOAT4X4 v{}, p{};
+        XMStoreFloat4x4(&v, XMMatrixIdentity());
+        // Build right-handed reverse-Z infinite perspective matrix with TAA jitter.
+        p._11 = 1.36843f;
+        p._22 = 2.43277f;
+        p._31 = 0.0025f;
+        p._32 = -0.0035f;
+        p._33 = 0.0f;
+        p._34 = -1.0f;
+        p._43 = 0.1f;
+        p._44 = 0.0f;
+        // Large world translation to verify camera-centered precision.
+        v._41 = -50000.0f;
+        v._42 = 30000.0f;
+        v._43 = -40000.0f;
+        std::memcpy(view_arr.data(), &v, 64);
+        std::memcpy(proj_arr.data(), &p, 64);
+
+        const auto cam0 = xivrender::fg::normalize_camera(view_arr, proj_arr, true, 0.1f, 0.0f, true);
+        assert(cam0.valid);
+        assert(cam0.projection._31 == 0.0f && cam0.projection._32 == 0.0f);
+        assert(cam0.projection._34 > 0.0f);
+        assert(std::abs(cam0.projection._33) > 1e-7f);
+        assert(cam0.camera_far == 100000.0f);
+        // RH identity view converted to LH flips +Z forward to -Z in RH world space.
+        assert(std::abs(cam0.fwd[2] - (-1.0f)) < 1e-5f);
+        // Verify unjittered V * P matches RH V * P (with jitter removed) identically.
+        XMFLOAT4X4 p_unjit = p;
+        p_unjit._31 = p_unjit._32 = 0.0f;
+        const auto world_pt = XMVectorSet(50001.0f, -29998.0f, 39990.0f, 1.0f);
+        const auto clip_rh = XMVector4Transform(world_pt, XMMatrixMultiply(XMLoadFloat4x4(&v), XMLoadFloat4x4(&p_unjit)));
+        const auto clip_lh = XMVector4Transform(world_pt, XMMatrixMultiply(XMLoadFloat4x4(&cam0.view), XMLoadFloat4x4(&cam0.projection)));
+        assert(std::abs(XMVectorGetX(clip_rh) - XMVectorGetX(clip_lh)) < 1e-3f);
+        assert(std::abs(XMVectorGetY(clip_rh) - XMVectorGetY(clip_lh)) < 1e-3f);
+        assert(std::abs(XMVectorGetW(clip_rh) - XMVectorGetW(clip_lh)) < 1e-3f);
+        // P * inv(P) == I even for originally infinite reverse-Z.
+        const auto id = XMMatrixMultiply(XMLoadFloat4x4(&cam0.projection), XMLoadFloat4x4(&cam0.inv_projection));
+        XMFLOAT4X4 idf{};
+        XMStoreFloat4x4(&idf, id);
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                assert(std::abs(idf.m[r][c] - (r == c ? 1.0f : 0.0f)) < 1e-3f);
+
+        xivrender::fg::CameraMotionHistory hist;
+        XMFLOAT4X4 c2p{}, p2c{};
+        assert(hist.prepare(cam0, false, c2p, p2c));
+        assert(!hist.has_previous());
+        hist.commit();
+        assert(hist.has_previous());
+
+        // Move camera by +0.5 world X and change jitter (must be stripped).
+        v._41 = -50000.5f;
+        p._31 = -0.004f;
+        p._32 = 0.002f;
+        std::memcpy(view_arr.data(), &v, 64);
+        std::memcpy(proj_arr.data(), &p, 64);
+        const auto cam1 = xivrender::fg::normalize_camera(view_arr, proj_arr, true, 0.1f, 0.0f, true);
+        assert(cam1.valid);
+        assert(hist.prepare(cam1, false, c2p, p2c));
+        // Transform in camera-relative coordinates to avoid fp32 cancellation in
+        // the test oracle itself (the exact reason CameraMotionHistory is camera-centered).
+        const auto rel0 = XMVectorSet(XMVectorGetX(world_pt) - cam0.pos[0],
+                                      XMVectorGetY(world_pt) - cam0.pos[1],
+                                      XMVectorGetZ(world_pt) - cam0.pos[2], 1.0f);
+        const auto rel1 = XMVectorSet(XMVectorGetX(world_pt) - cam1.pos[0],
+                                      XMVectorGetY(world_pt) - cam1.pos[1],
+                                      XMVectorGetZ(world_pt) - cam1.pos[2], 1.0f);
+        XMFLOAT4X4 r0 = cam0.view, r1 = cam1.view;
+        r0._41 = r0._42 = r0._43 = 0.0f;
+        r1._41 = r1._42 = r1._43 = 0.0f;
+        const auto prev_clip = XMVector4Transform(rel0, XMMatrixMultiply(XMLoadFloat4x4(&r0), XMLoadFloat4x4(&cam0.projection)));
+        const auto cur_clip = XMVector4Transform(rel1, XMMatrixMultiply(XMLoadFloat4x4(&r1), XMLoadFloat4x4(&cam1.projection)));
+        const auto mapped_prev = XMVector4Transform(cur_clip, XMLoadFloat4x4(&c2p));
+        const auto err_x = std::abs(XMVectorGetX(mapped_prev) / XMVectorGetW(mapped_prev) - XMVectorGetX(prev_clip) / XMVectorGetW(prev_clip));
+        const auto err_y = std::abs(XMVectorGetY(mapped_prev) / XMVectorGetW(mapped_prev) - XMVectorGetY(prev_clip) / XMVectorGetW(prev_clip));
+        assert(err_x < 1e-4f && err_y < 1e-4f);
+        // c2p * p2c == I.
+        const auto prod = XMMatrixMultiply(XMLoadFloat4x4(&c2p), XMLoadFloat4x4(&p2c));
+        XMFLOAT4X4 prodf{};
+        XMStoreFloat4x4(&prodf, prod);
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                assert(std::abs(prodf.m[r][c] - (r == c ? 1.0f : 0.0f)) < 1e-3f);
     }
     std::cout << "FG format boundaries, runtime caps, failure diagnosis and bounded recovery passed\n";
 }

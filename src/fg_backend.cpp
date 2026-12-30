@@ -1,4 +1,5 @@
 #include "xivrender/fg_backend.hpp"
+#include "xivrender/fg_camera.hpp"
 #include "xivrender/gpu_cadence.hpp"
 #include "xivrender/fg_preset.hpp"
 #include "xivrender/fg_preset_cache.hpp"
@@ -378,8 +379,7 @@ class Streamline final : public Backend {
     sl::ViewportHandle viewport{0};
     unsigned limit = 2;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    DirectX::XMFLOAT4X4 previous{};
-    bool have_previous = false;
+    CameraMotionHistory camera_history;
     const void *resolution_source = nullptr;
     unsigned resolution_output_width = 0, resolution_output_height = 0;
     unsigned dynamic_resolution_width = 0, dynamic_resolution_height = 0;
@@ -394,7 +394,7 @@ class Streamline final : public Backend {
         set = nullptr;
         state = nullptr;
         interpolation_api_ready = false;
-        have_previous = false;
+        camera_history.clear();
         running = false;
         have_options = false;
         dynamic_resolution_width = dynamic_resolution_height = 0;
@@ -433,7 +433,7 @@ class Streamline final : public Backend {
                   sl::PreferenceFlags::eUseFrameBasedResourceTagging |
                   sl::PreferenceFlags::eDisableCLStateTracking;
         p.engine = sl::EngineType::eCustom;
-        p.engineVersion = "XIVRender-0.5.8";
+        p.engineVersion = "XIVRender-0.5.9";
         p.projectId = "be4ee394-a407-4b26-82c1-74250a367f68";
         p.renderAPI = sl::RenderAPI::eD3D12;
         p.logMessageCallback = [](sl::LogType t, const char *s) {
@@ -623,7 +623,7 @@ class Streamline final : public Backend {
         // temporal history. Global presentation totals are owned by Presenter.
         presents = 0;
         last_count = 1;
-        have_previous = false;
+        camera_history.clear();
         frame_tokens.clear();
         ui_recomposition = false;
         ui_mode_known = false;
@@ -786,7 +786,7 @@ class Streamline final : public Backend {
         const auto cap_us = std::isfinite(p.max_output_fps) && p.max_output_fps > 0
                                 ? unsigned(std::ceil(1000000.0 / std::clamp(p.max_output_fps, 30.f, 1000.f))) : 0u;
         if (!enabled) {
-            have_previous = false;
+            camera_history.clear();
             if (reflex_on && cap_us != reflex_limit_us) {
                 sl::ReflexOptions r{};
                 r.mode = sl::ReflexMode::eLowLatency;
@@ -814,47 +814,35 @@ class Streamline final : public Backend {
             reflex_limit_us = cap_us;
             diagnostics::event("dlssg.reflex_limit", p.frame, cap_us, p.max_output_fps);
         }
-        using namespace DirectX;
-        auto view = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4 *>(p.camera.view.data()));
-        auto proj = XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4 *>(p.camera.projection.data()));
-        auto vp = XMMatrixMultiply(view, proj);
-        auto inv_view = XMMatrixInverse(nullptr, view);
-        XMFLOAT4X4 now{}, iv{};
-        XMStoreFloat4x4(&now, vp);
-        XMStoreFloat4x4(&iv, inv_view);
-        sl::Constants c{};
-        std::memcpy(&c.cameraViewToClip, p.camera.projection.data(), 64);
-        XMFLOAT4X4 temp{};
-        XMStoreFloat4x4(&temp, XMMatrixInverse(nullptr, proj));
-        std::memcpy(&c.clipToCameraView, &temp, 64);
-        auto to_previous = have_previous && !p.reset
-                               ? XMMatrixMultiply(XMMatrixInverse(nullptr, vp), XMLoadFloat4x4(&previous))
-                               : XMMatrixIdentity();
-        XMStoreFloat4x4(&temp, to_previous);
-        std::memcpy(&c.clipToPrevClip, &temp, 64);
-        XMStoreFloat4x4(&temp, XMMatrixInverse(nullptr, to_previous));
-        std::memcpy(&c.prevClipToClip, &temp, 64);
-        c.cameraPinholeOffset = {0, 0};
-        c.jitterOffset = {p.jitter_x, p.jitter_y};
-        c.mvecScale = {1.f / p.render_width, 1.f / p.render_height};
-        const float fwd_sign = p.camera.projection[11] < 0.0f ? -1.0f : 1.0f;
-        c.cameraPos = {iv._41, iv._42, iv._43};
-        c.cameraRight = {iv._11, iv._12, iv._13};
-        c.cameraUp = {iv._21, iv._22, iv._23};
-        c.cameraFwd = {iv._31 * fwd_sign, iv._32 * fwd_sign, iv._33 * fwd_sign};
-        c.cameraNear = p.camera.near_plane;
-        c.cameraFar = p.camera.infinite ? std::numeric_limits<float>::infinity() : p.camera.far_plane;
-        c.cameraFOV = p.camera.fov;
-        c.cameraAspectRatio = p.camera.aspect;
-        c.depthInverted = p.camera.inverted ? sl::eTrue : sl::eFalse;
-        c.cameraMotionIncluded = sl::eTrue;
-        c.motionVectors3D = sl::eFalse;
+        const auto cam = normalize_camera(p.camera.view, p.camera.projection, p.camera.inverted,
+                                          p.camera.near_plane, p.camera.far_plane, p.camera.infinite);
         const bool ui_mode_changed = ui_mode_known &&
                                      (last_hud_interpolation != p.hud_interpolation || last_ui_tagged != tag_ui);
         ui_mode_known = true;
         last_hud_interpolation = p.hud_interpolation;
         last_ui_tagged = tag_ui;
-        c.reset = (p.reset || !have_previous || ui_mode_changed) ? sl::eTrue : sl::eFalse;
+        DirectX::XMFLOAT4X4 clip_to_prev{}, prev_to_clip{};
+        const bool hist_ok = camera_history.prepare(cam, p.reset || ui_mode_changed, clip_to_prev, prev_to_clip);
+        sl::Constants c{};
+        std::memcpy(&c.cameraViewToClip, &cam.projection, 64);
+        std::memcpy(&c.clipToCameraView, &cam.inv_projection, 64);
+        std::memcpy(&c.clipToPrevClip, &clip_to_prev, 64);
+        std::memcpy(&c.prevClipToClip, &prev_to_clip, 64);
+        c.cameraPinholeOffset = {0, 0};
+        c.jitterOffset = {p.jitter_x, p.jitter_y};
+        c.mvecScale = {1.f / p.render_width, 1.f / p.render_height};
+        c.cameraPos = {cam.pos[0], cam.pos[1], cam.pos[2]};
+        c.cameraRight = {cam.right[0], cam.right[1], cam.right[2]};
+        c.cameraUp = {cam.up[0], cam.up[1], cam.up[2]};
+        c.cameraFwd = {cam.fwd[0], cam.fwd[1], cam.fwd[2]};
+        c.cameraNear = p.camera.near_plane;
+        c.cameraFar = cam.camera_far;
+        c.cameraFOV = p.camera.fov;
+        c.cameraAspectRatio = p.camera.aspect;
+        c.depthInverted = p.camera.inverted ? sl::eTrue : sl::eFalse;
+        c.cameraMotionIncluded = sl::eTrue;
+        c.motionVectors3D = sl::eFalse;
+        c.reset = (p.reset || !hist_ok || !camera_history.has_previous() || ui_mode_changed) ? sl::eTrue : sl::eFalse;
         c.orthographicProjection = sl::eFalse;
         c.motionVectorsDilated = sl::eFalse;
         c.motionVectorsJittered = sl::eFalse;
@@ -880,8 +868,8 @@ class Streamline final : public Backend {
             error = "DLSS-G resource tags rejected";
             return false;
         }
-        previous = now;
-        have_previous = true;
+        if (hist_ok)
+            camera_history.commit();
         return true;
     }
     void marker(unsigned m, std::uint64_t id) override {
@@ -982,7 +970,7 @@ class Streamline final : public Backend {
             reflex_on = false;
             reflex_limit_us = 0;
         }
-        have_previous = false;
+        camera_history.clear();
     }
     void release_output() override {
         stop();
@@ -995,7 +983,7 @@ class Streamline final : public Backend {
         }
         dlss_present_queue = nullptr;
         release_presenting_queue();
-        have_previous = false;
+        camera_history.clear();
     }
     unsigned maximum() const override {
         return limit;
@@ -1011,7 +999,7 @@ class Streamline final : public Backend {
             return !have_options || (set && set(viewport,off)==sl::Result::eOk);
         },[&] { return !have_options || (free_resources && free_resources(sl::kFeatureDLSS_G,viewport)==sl::Result::eOk); });
         if(changed==DlssgPreset::Change::RestartRequired) { error="Native preset reset failed; restart required"; return false; }
-        have_options=false; have_previous=false; running=false;
+        have_options=false; camera_history.clear(); running=false;
         diagnostics::event("dlssg.preset",0,requested);
         return true;
     }
@@ -1369,33 +1357,15 @@ class Xe final : public Backend {
         last_render_height = p.render_height;
         xefg_swapchain_frame_constant_data_t c{};
         {
-            using namespace DirectX;
-            XMFLOAT4X4 v_out{}, p_out{};
-            std::memcpy(&v_out, p.camera.view.data(), 64);
-            std::memcpy(&p_out, p.camera.projection.data(), 64);
-            // Intel XeSS-FG requires unjittered row-major view and projection matrices.
-            p_out._31 = 0.0f;
-            p_out._32 = 0.0f;
-            // Convert FFXIV's right-handed camera (projection[11] < 0) to left-handed (+Z forward)
-            // while preserving V*P clip-space coordinates.
-            if (p_out._34 < 0.0f) {
-                v_out._13 = -v_out._13;
-                v_out._23 = -v_out._23;
-                v_out._33 = -v_out._33;
-                v_out._43 = -v_out._43;
-                p_out._33 = -p_out._33;
-                p_out._34 = -p_out._34;
+            const auto cam = normalize_camera(p.camera.view, p.camera.projection, p.camera.inverted,
+                                              p.camera.near_plane, p.camera.far_plane, p.camera.infinite);
+            if (cam.valid) {
+                std::memcpy(c.viewMatrix, &cam.view, 64);
+                std::memcpy(c.projectionMatrix, &cam.projection, 64);
+            } else {
+                std::memcpy(c.viewMatrix, p.camera.view.data(), 64);
+                std::memcpy(c.projectionMatrix, p.camera.projection.data(), 64);
             }
-            // Replace exact infinite reverse-Z (p._33 == 0) with a large finite far plane
-            // so XeFG's inverse-projection reprojection never produces Inf/NaN on sky/distant scenery.
-            if (p.camera.inverted && std::abs(p_out._33) < 1e-7f && p.camera.near_plane > 0.0f) {
-                constexpr float kFiniteFar = 100000.0f;
-                const float n = p.camera.near_plane;
-                p_out._33 = -n / (kFiniteFar - n);
-                p_out._43 = (kFiniteFar * n) / (kFiniteFar - n);
-            }
-            std::memcpy(c.viewMatrix, &v_out, 64);
-            std::memcpy(c.projectionMatrix, &p_out, 64);
         }
         c.jitterOffsetX = p.jitter_x;
         c.jitterOffsetY = p.jitter_y;

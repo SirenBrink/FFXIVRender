@@ -25,13 +25,6 @@ bool is_hdr_format(DXGI_FORMAT format) {
 void apply_borderless_window(HWND window, bool activate_zorder = true) {
     if (!window || !IsWindow(window) || IsIconic(window) || !IsWindowVisible(window))
         return;
-    // Never block the D3D11 render thread waiting on a busy/unresponsive UI
-    // thread (e.g. during Dalamud startup or recovery).
-    if (GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) {
-        DWORD_PTR ignored = 0;
-        if (!SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &ignored))
-            return;
-    }
     const HMONITOR mon = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -45,17 +38,31 @@ void apply_borderless_window(HWND window, bool activate_zorder = true) {
     RECT cur{};
     GetWindowRect(window, &cur);
     const bool rect_matches = cur.left == r.left && cur.top == r.top && cur.right == r.right && cur.bottom == r.bottom;
-    if (style != want_style || ex != want_ex || !rect_matches) {
-        if (style != want_style)
-            SetWindowLongPtrW(window, GWL_STYLE, want_style);
-        if (ex != want_ex)
-            SetWindowLongPtrW(window, GWL_EXSTYLE, want_ex);
-        const UINT swp_flags = activate_zorder
-            ? (SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS)
-            : (SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
-        SetWindowPos(window, activate_zorder ? HWND_TOP : nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                     swp_flags);
+    if (style == want_style && ex == want_ex && rect_matches)
+        return;
+    // Only probe UI-thread responsiveness when an actual window style/rect change
+    // is needed, and rate-limit retries so a busy UI thread during startup never
+    // stalls Present().
+    if (GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) {
+        static std::atomic<ULONGLONG> busy_until{0};
+        const ULONGLONG now = GetTickCount64();
+        if (now < busy_until.load(std::memory_order_relaxed))
+            return;
+        DWORD_PTR ignored = 0;
+        if (!SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 15, &ignored)) {
+            busy_until.store(now + 500, std::memory_order_relaxed);
+            return;
+        }
     }
+    if (style != want_style)
+        SetWindowLongPtrW(window, GWL_STYLE, want_style);
+    if (ex != want_ex)
+        SetWindowLongPtrW(window, GWL_EXSTYLE, want_ex);
+    const UINT swp_flags = activate_zorder
+        ? (SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS)
+        : (SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    SetWindowPos(window, activate_zorder ? HWND_TOP : nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 swp_flags);
 }
 HRESULT fail(HRESULT hr, const char *where) {
     std::ostringstream line;
