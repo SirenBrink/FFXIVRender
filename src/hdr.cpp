@@ -7,6 +7,7 @@
 #include "xivrender/hdr_scene.hpp"
 #include "xivrender/video_hdr.hpp"
 #include "xivrender/app.hpp"
+#include "xivrender/minhook_batch.hpp"
 #include <MinHook.h>
 #include <d3dcompiler.h>
 #include <d3d11_1.h>
@@ -873,17 +874,16 @@ bool attach(ID3D11DeviceContext *c, std::string &error) {
         return false;
     }
     kinds_ready[k] = true;
-    for (auto *target : added)
-        if (MH_EnableHook(target) != MH_OK) {
-            for (auto *undo : added) {
-                MH_DisableHook(undo);
-                MH_RemoveHook(undo);
-                trampolines.erase(undo);
-            }
-            kinds_ready[k] = false;
-            error = "HDR context hook activation failed";
-            return false;
+    if (minhook_batch::enable_all(added) != MH_OK) {
+        minhook_batch::disable_all(added);
+        for (auto *undo : added) {
+            MH_RemoveHook(undo);
+            trampolines.erase(undo);
         }
+        kinds_ready[k] = false;
+        error = "HDR context hook activation failed";
+        return false;
+    }
     native_hook_targets.insert(native_hook_targets.end(), added.begin(), added.end());
     HMODULE pinned = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -1159,8 +1159,7 @@ void shutdown() {
     external_passthrough_active = false;
     video::remove();
     std::lock_guard hooks_lock(hook_mutex);
-    for (auto *t : native_hook_targets)
-        MH_DisableHook(t);
+    minhook_batch::disable_all(native_hook_targets);
     const auto deadline = GetTickCount64() + 500;
     while (calls && GetTickCount64() < deadline)
         Sleep(1);

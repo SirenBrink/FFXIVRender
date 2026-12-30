@@ -1,5 +1,6 @@
 #include "xivrender/vram_guard.hpp"
 #include "xivrender/gpu_telemetry.hpp"
+#include "xivrender/d3d11_identity.hpp"
 #include <MinHook.h>
 #include <atomic>
 #include <mutex>
@@ -94,16 +95,25 @@ void set_enabled(bool enabled) {
 void attach(ID3D11Device *device) {
     if (!device)
         return;
+    const auto native = d3d11_identity::native_device(device);
+    if (!native)
+        return;
     std::lock_guard lock(g_mutex);
     if (g_target)
         return;
-    auto **vtable = *reinterpret_cast<void ***>(device);
+    auto **vtable = *reinterpret_cast<void ***>(native.Get());
     if (!vtable || !vtable[5])
         return;
     void *target = vtable[5]; // ID3D11Device::CreateTexture2D
     void *trampoline = nullptr;
     if (MH_CreateHook(target, reinterpret_cast<void *>(&hooked_create_texture2d), &trampoline) != MH_OK)
         return;
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(&attach), &self)) {
+        MH_RemoveHook(target);
+        return;
+    }
     g_original.store(reinterpret_cast<CreateTexture2DFn>(trampoline), std::memory_order_release);
     if (MH_EnableHook(target) != MH_OK) {
         MH_RemoveHook(target);

@@ -1213,7 +1213,7 @@ struct Presenter::Impl final : Global::Sink {
         } else {
             fractional_target.reset();
             packet.target_fps = base_target;
-            const bool calm_switching = provider != FrameGeneration::XeFG;
+            const bool calm_switching = true;
             factor = backend_max <= 1 ? 1u
                                       : dynamic.update(packet.milliseconds, packet.target_fps,
                                                        cfg.dynamic ? dyn_max : backend_max, cfg.dynamic,

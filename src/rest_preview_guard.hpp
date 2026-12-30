@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <MinHook.h>
+#include "xivrender/minhook_batch.hpp"
+#include "xivrender/process_shutdown.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -457,17 +459,10 @@ bool initialize(HMODULE host){
             }
         }
     }
-    bool ok=true;
-    for(size_t i=0;i<exports.size();++i){
-        if(!exports[i])continue;
-        if(MH_EnableHook(exports[i])!=MH_OK){
-            if(i<3){ok=false;break;}
-            MH_RemoveHook(exports[i]);
-            exports[i]=nullptr;
-            store_orig(i,nullptr);
-        }
-    }
-    if(!ok){
+    std::vector<void*> to_enable;
+    for(size_t i=0;i<exports.size();++i)
+        if(exports[i]) to_enable.push_back(exports[i]);
+    if(xivrender::minhook_batch::enable_all(to_enable)!=MH_OK){
         for(size_t i=0;i<exports.size();++i)if(exports[i]){MH_DisableHook(exports[i]);MH_RemoveHook(exports[i]);store_orig(i,nullptr);}
         exports={};return false;
     }
@@ -478,8 +473,12 @@ bool initialize(HMODULE host){
     ready=true;return true;
 }
 void shutdown(){
-    ready=false;remove_callbacks();remove_lightwarden_callbacks();
-    for(auto target:exports)if(target)MH_DisableHook(target);
+    ready=false;
+    if(xivrender::process_shutting_down()) return;
+    remove_callbacks();remove_lightwarden_callbacks();
+    std::vector<void*> to_disable;
+    for(auto target:exports)if(target)to_disable.push_back(target);
+    xivrender::minhook_batch::disable_all(to_disable);
     const auto deadline=GetTickCount64()+500;
     while(export_in_flight.load(std::memory_order_acquire)!=0 && GetTickCount64()<deadline) Sleep(1);
     if(export_in_flight.load(std::memory_order_acquire)==0){

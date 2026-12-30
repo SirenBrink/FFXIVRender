@@ -6,6 +6,7 @@
 #include "xivrender/d3d12_identity.hpp"
 #include "xivrender/d3d11_identity.hpp"
 #include "xivrender/lightwarden_compat.hpp"
+#include "xivrender/minhook_batch.hpp"
 #include <dxgi1_6.h>
 #include <MinHook.h>
 #include <atomic>
@@ -24,6 +25,13 @@ bool is_hdr_format(DXGI_FORMAT format) {
 void apply_borderless_window(HWND window, bool activate_zorder = true) {
     if (!window || !IsWindow(window) || IsIconic(window) || !IsWindowVisible(window))
         return;
+    // Never block the D3D11 render thread waiting on a busy/unresponsive UI
+    // thread (e.g. during Dalamud startup or recovery).
+    if (GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) {
+        DWORD_PTR ignored = 0;
+        if (!SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &ignored))
+            return;
+    }
     const HMONITOR mon = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -277,13 +285,6 @@ class Output final : public IDXGISwapChain4 {
         // out-of-bounds access on the next Present. Another resize can retry.
         if (buffers.empty())
             return DXGI_ERROR_INVALID_CALL;
-        if (fg::options().force_borderless) {
-            BOOL fs = FALSE;
-            if (chain && SUCCEEDED(chain->GetFullscreenState(&fs, nullptr)) && fs) {
-                chain->SetFullscreenState(FALSE, nullptr);
-                logical.Windowed = TRUE;
-            }
-        }
         display_probe.poll(logical.OutputWindow);
         if (generator) {
             std::string error;
@@ -494,9 +495,21 @@ class Output final : public IDXGISwapChain4 {
         const auto preparation_started = fg::TimingClock::now();
         if (fg::options().force_borderless && !(flags & DXGI_PRESENT_TEST)) {
             HWND hwnd = nullptr;
+            ComPtr<IDXGISwapChain4> fs_chain;
             {
                 std::lock_guard hwnd_lock(output_mutex);
                 hwnd = logical.OutputWindow;
+                if (!generator)
+                    fs_chain = chain;
+            }
+            if (fs_chain) {
+                BOOL fs = FALSE;
+                if (SUCCEEDED(fs_chain->GetFullscreenState(&fs, nullptr)) && fs) {
+                    if (SUCCEEDED(fs_chain->SetFullscreenState(FALSE, nullptr))) {
+                        std::lock_guard hwnd_lock(output_mutex);
+                        logical.Windowed = TRUE;
+                    }
+                }
             }
             apply_borderless_window(hwnd, false);
         }
@@ -545,9 +558,21 @@ class Output final : public IDXGISwapChain4 {
         const auto preparation_started = fg::TimingClock::now();
         if (fg::options().force_borderless && !(flags & DXGI_PRESENT_TEST)) {
             HWND hwnd = nullptr;
+            ComPtr<IDXGISwapChain4> fs_chain;
             {
                 std::lock_guard hwnd_lock(output_mutex);
                 hwnd = logical.OutputWindow;
+                if (!generator)
+                    fs_chain = chain;
+            }
+            if (fs_chain) {
+                BOOL fs = FALSE;
+                if (SUCCEEDED(fs_chain->GetFullscreenState(&fs, nullptr)) && fs) {
+                    if (SUCCEEDED(fs_chain->SetFullscreenState(FALSE, nullptr))) {
+                        std::lock_guard hwnd_lock(output_mutex);
+                        logical.Windowed = TRUE;
+                    }
+                }
             }
             apply_borderless_window(hwnd, false);
         }
@@ -1254,18 +1279,16 @@ bool install_output(std::string &error, const wchar_t *window_class) {
         error = "HDR output factory hook unavailable";
         return false;
     }
-    for (auto *t : hooks)
-        if (MH_EnableHook(t) != MH_OK) {
-            remove_output();
-            error = "HDR output hook activation failed";
-            return false;
-        }
+    if (minhook_batch::enable_all(hooks) != MH_OK) {
+        remove_output();
+        error = "HDR output hook activation failed";
+        return false;
+    }
     return true;
 }
 void remove_output() {
-    for (auto *t : hooks)
-        MH_DisableHook(t); /* Native creation can be inside another addon; retain disabled trampolines through
-                              teardown. */
+    minhook_batch::disable_all(hooks); /* Native creation can be inside another addon; retain disabled trampolines through
+                                          teardown. */
     hooks.clear();
 }
 } // namespace xivrender::hdr

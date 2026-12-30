@@ -8,7 +8,9 @@
 #include <NvApiDriverSettings.h>
 #include "ffxiv_config.hpp"
 #include "local_dlss.hpp"
+#include "process_shutdown.hpp"
 #include "settings.hpp"
+#include <dxgi.h>
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -65,8 +67,106 @@ namespace detail {
 inline bool read_reg_dword(HKEY root, const wchar_t *subkey, const wchar_t *name, DWORD &out) {
     DWORD type = 0;
     DWORD size = sizeof(out);
-    const auto status = RegGetValueW(root, subkey, name, RRF_RT_REG_DWORD, &type, &out, &size);
+    const DWORD flags = RRF_RT_REG_DWORD | (root == HKEY_LOCAL_MACHINE ? RRF_SUBKEY_WOW6464KEY : 0u);
+    const auto status = RegGetValueW(root, subkey, name, flags, &type, &out, &size);
     return status == ERROR_SUCCESS && type == REG_DWORD;
+}
+
+// Live read-only WDDM 2.7+ HAGS query via D3DKMTQueryAdapterInfo(KMTQAITYPE_WDDM_2_7_CAPS).
+// Works even when HwSchMode is absent from the registry (OS default policy).
+inline bool query_live_hags(unsigned vendor_id, bool &supported_out, bool &enabled_out) {
+    supported_out = false;
+    enabled_out = false;
+    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+    if (!dxgi)
+        dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi)
+        gdi = LoadLibraryExW(L"gdi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dxgi || !gdi)
+        return false;
+
+    using CreateFactoryFn = HRESULT(WINAPI *)(REFIID, void **);
+    struct KmtOpenAdapterFromLuid {
+        LUID AdapterLuid;
+        UINT hAdapter;
+    };
+    struct KmtQueryAdapterInfo {
+        UINT hAdapter;
+        UINT Type;
+        void *pPrivateDriverData;
+        UINT PrivateDriverDataSize;
+    };
+    struct KmtCloseAdapter {
+        UINT hAdapter;
+    };
+    using OpenFn = LONG(WINAPI *)(KmtOpenAdapterFromLuid *);
+    using QueryFn = LONG(WINAPI *)(const KmtQueryAdapterInfo *);
+    using CloseFn = LONG(WINAPI *)(const KmtCloseAdapter *);
+
+    const auto create_factory = reinterpret_cast<CreateFactoryFn>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    const auto open_fn = reinterpret_cast<OpenFn>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid"));
+    const auto query_fn = reinterpret_cast<QueryFn>(GetProcAddress(gdi, "D3DKMTQueryAdapterInfo"));
+    const auto close_fn = reinterpret_cast<CloseFn>(GetProcAddress(gdi, "D3DKMTCloseAdapter"));
+    if (!create_factory || !open_fn || !query_fn || !close_fn)
+        return false;
+
+    IDXGIFactory1 *factory = nullptr;
+    if (FAILED(create_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) || !factory)
+        return false;
+
+    LUID chosen{};
+    bool have_luid = false;
+    LUID fallback{};
+    bool have_fallback = false;
+    for (UINT i = 0;; ++i) {
+        IDXGIAdapter1 *adapter = nullptr;
+        if (FAILED(factory->EnumAdapters1(i, &adapter)) || !adapter)
+            break;
+        DXGI_ADAPTER_DESC1 desc{};
+        const bool ok = SUCCEEDED(adapter->GetDesc1(&desc));
+        adapter->Release();
+        if (!ok || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+            continue;
+        if (!have_fallback) {
+            fallback = desc.AdapterLuid;
+            have_fallback = true;
+        }
+        if (vendor_id != 0 && desc.VendorId == vendor_id) {
+            chosen = desc.AdapterLuid;
+            have_luid = true;
+            break;
+        }
+    }
+    factory->Release();
+    if (!have_luid) {
+        if (!have_fallback)
+            return false;
+        chosen = fallback;
+    }
+
+    KmtOpenAdapterFromLuid open{};
+    open.AdapterLuid = chosen;
+    if (open_fn(&open) != 0 || !open.hAdapter)
+        return false;
+
+    UINT caps_val = 0;
+    KmtQueryAdapterInfo q{};
+    q.hAdapter = open.hAdapter;
+    q.Type = 70u; // KMTQAITYPE_WDDM_2_7_CAPS
+    q.pPrivateDriverData = &caps_val;
+    q.PrivateDriverDataSize = sizeof(caps_val);
+    const LONG status = query_fn(&q);
+
+    KmtCloseAdapter close_req{};
+    close_req.hAdapter = open.hAdapter;
+    close_fn(&close_req);
+
+    if (status != 0)
+        return false;
+    supported_out = (caps_val & 1u) != 0; // HwSchSupported
+    enabled_out = (caps_val & 2u) != 0;   // HwSchEnabled
+    return true;
 }
 
 inline bool read_reg_string(HKEY root, const wchar_t *subkey, const wchar_t *name, std::wstring &out) {
@@ -656,24 +756,43 @@ inline Report run_audit_sync(const AuditContext &ctx) {
     populate_vendor_tips(ctx.vendor_id, r);
 
     // 1. Windows Hardware-Accelerated GPU Scheduling (HAGS)
-    DWORD hags = 0;
-    if (read_reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
-                       L"HwSchMode", hags)) {
+    // Prefer live WDDM 2.7+ kernel caps query; fall back to HwSchMode registry.
+    // Omit the row entirely when neither source yields a definitive answer.
+    const bool need_hags = ctx.fg_enabled && ctx.fg_backend == FrameGeneration::DlssG;
+    bool hags_supported = false, hags_enabled = false;
+    DWORD hags_reg = 0;
+    if (detail::query_live_hags(ctx.vendor_id, hags_supported, hags_enabled)) {
         r.hags_known = true;
-        r.hags_enabled = (hags == 2);
-        if (r.hags_enabled) {
+        r.hags_enabled = hags_enabled;
+        if (hags_enabled) {
             r.checks.push_back({"Windows HAGS", "Enabled", Severity::Ok, ""});
+        } else if (!hags_supported) {
+            r.checks.push_back({
+                "Windows HAGS", "Not supported",
+                need_hags ? Severity::Warn : Severity::Info,
+                need_hags ? "This GPU/driver does not report WDDM 2.7+ Hardware-Accelerated GPU Scheduling support (required by DLSS-G)."
+                          : "GPU/driver does not report Hardware-Accelerated GPU Scheduling support."});
         } else {
-            const bool need_hags = ctx.fg_enabled && ctx.fg_backend == FrameGeneration::DlssG;
             r.checks.push_back({
                 "Windows HAGS", "Disabled",
                 need_hags ? Severity::Warn : Severity::Info,
                 need_hags ? "DLSS Frame Generation requires Hardware-Accelerated GPU Scheduling. Enable in Windows Settings > Display > Graphics and reboot."
                           : "Recommended On for Frame Generation (required by DLSS-G)."});
         }
-    } else {
-        r.checks.push_back({"Windows HAGS", "Default / Unavailable", Severity::Info,
-                            "Verify Hardware-Accelerated GPU Scheduling is On in Windows Display > Graphics settings."});
+    } else if (read_reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+                              L"HwSchMode", hags_reg) &&
+               (hags_reg == 1 || hags_reg == 2)) {
+        r.hags_known = true;
+        r.hags_enabled = (hags_reg == 2);
+        if (r.hags_enabled) {
+            r.checks.push_back({"Windows HAGS", "Enabled", Severity::Ok, ""});
+        } else {
+            r.checks.push_back({
+                "Windows HAGS", "Disabled",
+                need_hags ? Severity::Warn : Severity::Info,
+                need_hags ? "DLSS Frame Generation requires Hardware-Accelerated GPU Scheduling. Enable in Windows Settings > Display > Graphics and reboot."
+                          : "Recommended On for Frame Generation (required by DLSS-G)."});
+        }
     }
 
     // 2. Optimizations for Windowed Games & Auto HDR (global + per-app)
@@ -740,22 +859,7 @@ inline Report run_audit_sync(const AuditContext &ctx) {
         }
     }
 
-    // 5. Windows Game Mode
-    DWORD game_mode = 0;
-    if ((read_reg_dword(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", L"AutoGameModeEnabled",
-                        game_mode) &&
-         game_mode == 0) ||
-        (read_reg_dword(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", L"AllowAutoGameMode",
-                        game_mode) &&
-         game_mode == 0)) {
-        r.checks.push_back({
-            "Windows Game Mode", "Disabled", Severity::Info,
-            "Enable Windows Game Mode for steadier CPU scheduling and fewer background frame-time spikes."});
-    } else {
-        r.checks.push_back({"Windows Game Mode", "Enabled / Default", Severity::Ok, ""});
-    }
-
-    // 6. Third-party overlay/hook detection (RTSS, Special K)
+    // 5. Third-party overlay/hook detection (RTSS, Special K)
     if (GetModuleHandleW(L"RTSSHooks64.dll") != nullptr) {
         r.checks.push_back({
             "RivaTuner (RTSS)", "Loaded in process",
@@ -853,6 +957,8 @@ struct AuditWorker {
         }
     }
     void shutdown() {
+        if (process_shutting_down())
+            return;
         std::thread to_join;
         {
             std::lock_guard lock(mutex);

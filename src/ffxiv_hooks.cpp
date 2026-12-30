@@ -8,6 +8,7 @@
 #include "xivrender/native_dlss.hpp"
 #include "xivrender/hdr.hpp"
 #include "xivrender/lightwarden_compat.hpp"
+#include "xivrender/minhook_batch.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -821,8 +822,7 @@ bool install_hooks(const Report &report, std::span<const std::uint8_t> raw_file,
     s.dispatcher = reinterpret_cast<Dispatcher>(base + a.resize_dispatch);
     const auto rollback = [&] {
         release_tick_slot(s);
-        for (auto *target : s.targets)
-            MH_DisableHook(target);
+        minhook_batch::disable_all(s.targets);
         const auto deadline = GetTickCount64() + 1000;
         while (s.inside.load(std::memory_order_acquire) && GetTickCount64() < deadline)
             Sleep(1);
@@ -866,13 +866,10 @@ bool install_hooks(const Report &report, std::span<const std::uint8_t> raw_file,
     if (fg::presentation_requested(settings_snapshot().fg) && a.framework_instance_reference &&
         verify_live(*file, base, a.framework_instance_reference, 11))
         attach_tick_slot(s, true);
-    for (auto *target : s.targets) {
-        const auto result = MH_EnableHook(target);
-        if (result != MH_OK) {
-            rollback();
-            error = std::string("Enabling native hook failed: ") + MH_StatusToString(result);
-            return false;
-        }
+    if (const auto result = minhook_batch::enable_all(s.targets); result != MH_OK) {
+        rollback();
+        error = std::string("Enabling native hook failed: ") + MH_StatusToString(result);
+        return false;
     }
     s.active.store(true, std::memory_order_release);
     s.requests.fetch_add(1, std::memory_order_release);
@@ -891,8 +888,7 @@ void remove_hooks() {
     }
     release_tick_slot(s);
     finish_frame();
-    for (auto *target : s.targets)
-        MH_DisableHook(target);
+    minhook_batch::disable_all(s.targets);
     const auto deadline = GetTickCount64() + 1000;
     while (s.inside.load(std::memory_order_acquire) && GetTickCount64() < deadline)
         Sleep(1);

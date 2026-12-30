@@ -132,12 +132,17 @@ class BoundedFractionalTarget {
             min_clamped_ = max_clamped_ = false;
             return active_target_;
         }
+        if (lo == 2u && hi == ceiling) {
+            active_target_ = clamped_target;
+            min_clamped_ = max_clamped_ = false;
+            return active_target_;
+        }
         if (!std::isfinite(ms) || ms < 1.0 || ms > 250.0)
             return active_target_;
-        // Calm 750 ms EMA of real-frame interval so brief jitter does not churn options.
-        average_ms_ += average_ms_ ? (ms - average_ms_) * (1.0 - std::exp(-ms / 750.0)) : ms;
+        // Calm 1000 ms EMA of real-frame interval so brief jitter does not churn options.
+        average_ms_ += average_ms_ ? (ms - average_ms_) * (1.0 - std::exp(-ms / 1000.0)) : ms;
         const double real_fps = 1000.0 / average_ms_;
-        const bool enforce_min = lo > 2u || (ratio_valid && observed_ratio < 1.92);
+        const bool enforce_min = lo > 2u;
         const bool enforce_max = hi < ceiling;
         double desired = double(clamped_target);
         bool want_min = false;
@@ -165,14 +170,21 @@ class BoundedFractionalTarget {
             ratio_valid && observed_ratio <= double(lo) + 0.15) {
             return active_target_;
         }
+        // Symmetric max-clamp anti-oscillation to avoid ~500 ms target pulsing
+        // during camera pans when real FPS fluctuates slightly under the ceiling.
+        if (max_clamped_ && !want_min && desired < double(active_target_) &&
+            ratio_valid && observed_ratio <= double(hi) + 0.05 &&
+            double(active_target_) - desired < std::max(10.0, double(active_target_) * 0.10)) {
+            return active_target_;
+        }
         const unsigned rounded = std::clamp(unsigned(std::lround(desired)), 30u, 1000u);
         const bool entering_or_leaving = (want_min != min_clamped_) || (want_max != max_clamped_);
         const double delta = std::abs(double(rounded) - double(active_target_));
-        const double deadband = std::max(4.0, double(active_target_) * 0.03);
+        const double deadband = std::max(6.0, double(active_target_) * 0.06);
         const bool ratio_breach = ratio_valid &&
-                                  ((enforce_max && observed_ratio > double(hi) + 0.12) ||
-                                   (lo > 2u && observed_ratio < double(lo) - 0.12));
-        const unsigned cooldown = ratio_breach ? 300u : 750u;
+                                  ((enforce_max && observed_ratio > double(hi) + 0.20) ||
+                                   (lo > 2u && observed_ratio < double(lo) - 0.20));
+        const unsigned cooldown = ratio_breach ? 600u : 1500u;
         if ((delta >= deadband || (entering_or_leaving && rounded == clamped_target && delta >= 1.0)) &&
             now - last_update_ >= cooldown) {
             active_target_ = rounded;

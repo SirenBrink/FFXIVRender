@@ -21,6 +21,7 @@
 #include "xivrender/process_modules.hpp"
 #include "xivrender/dlss_identity.hpp"
 #include "xivrender/utf8_path.hpp"
+#include "xivrender/minhook_batch.hpp"
 #include <MinHook.h>
 #include <nvsdk_ngx.h>
 #include <wrl/client.h>
@@ -860,22 +861,20 @@ void poll() {
         startup("Cannot retain DLSS callback modules for safe lifetime; retrying startup");
         return;
     }
-    for (auto *p : targets)
-        if (MH_EnableHook(p) != MH_OK) {
+    if (minhook_batch::enable_all(targets) != MH_OK) {
+        minhook_batch::disable_all(targets);
+        // An enabled wrapper may already be waiting for this mutex. Keep
+        // its trampoline alive until shutdown can drain outside the lock.
+        if (!inside.load(std::memory_order_acquire)) {
             for (auto *q : targets)
-                MH_DisableHook(q);
-            // An enabled wrapper may already be waiting for this mutex. Keep
-            // its trampoline alive until shutdown can drain outside the lock.
-            if (!inside.load(std::memory_order_acquire)) {
-                for (auto *q : targets)
-                    MH_RemoveHook(q);
-                targets.clear();
-            }
-            stopping = !targets.empty();
-            startup(stopping ? "DLSS hook activation failed with a callback in flight; restart required"
-                             : "DLSS hook activation failed; retrying safely");
-            return;
+                MH_RemoveHook(q);
+            targets.clear();
         }
+        stopping = !targets.empty();
+        startup(stopping ? "DLSS hook activation failed with a callback in flight; restart required"
+                         : "DLSS hook activation failed; retrying safely");
+        return;
+    }
 
     installed = true;
     preview::set_ngx({
@@ -904,8 +903,7 @@ void shutdown() {
         stopping = true;
         snapshot = targets;
     }
-    for (auto *p : snapshot)
-        MH_DisableHook(p);
+    minhook_batch::disable_all(snapshot);
     const auto deadline = GetTickCount64() + 1000;
     while (inside.load(std::memory_order_acquire) && GetTickCount64() < deadline)
         Sleep(1);

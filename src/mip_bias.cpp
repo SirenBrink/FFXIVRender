@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Binder/policy adapted from the OptiScaler SirenBrink fork.
 #include <xivrender/mip_bias.hpp>
+#include <xivrender/minhook_batch.hpp>
 #include <MinHook.h>
 #include <vector>
 
@@ -63,8 +64,7 @@ constexpr unsigned set_indices[]{10, 26, 32, 61, 65, 70}, get_indices[]{75, 85, 
 bool rollback(State &s) {
     s.active.store(false, std::memory_order_release);
     // Only targets created by this module are touched, never MH_ALL_HOOKS.
-    for (auto *target : s.targets)
-        MH_DisableHook(target);
+    minhook_batch::disable_all(s.targets);
     // Do not hold Binder's mutex while draining: a callback may already be
     // waiting for it, or still need the original trampoline after acquiring it.
     const auto deadline = GetTickCount64() + 250;
@@ -157,13 +157,10 @@ bool attach(ID3D11DeviceContext *context, std::string &error) {
     s.binder.Attach(context, setter_snapshot, getter_snapshot);
     // Make the complete trampoline table available before enabling any target.
     // If enabling fails, in-flight calls can still pass through these originals.
-    for (auto *target : s.targets) {
-        const auto result = MH_EnableHook(target);
-        if (result != MH_OK) {
-            error = std::string("Enabling texture-bias sampler hook failed: ") + MH_StatusToString(result);
-            rollback(s);
-            return false;
-        }
+    if (const auto result = minhook_batch::enable_all(s.targets); result != MH_OK) {
+        error = std::string("Enabling texture-bias sampler hook failed: ") + MH_StatusToString(result);
+        rollback(s);
+        return false;
     }
     s.active.store(true, std::memory_order_release);
     return true;

@@ -1,5 +1,6 @@
 #include "xivrender/ngx_lifecycle.hpp"
 #include "xivrender/fg_diagnostics.hpp"
+#include "xivrender/minhook_batch.hpp"
 #include <nvsdk_ngx_defs.h>
 #include <MinHook.h>
 #include <wrl/client.h>
@@ -105,8 +106,8 @@ bool guard_native_shutdown(ID3D11Device *device, std::string &error, HMODULE run
     s.legacy_target = legacy;
     s.specific_target = specific;
     }
-    if (MH_EnableHook(specific) != MH_OK || MH_EnableHook(legacy) != MH_OK) {
-        MH_DisableHook(legacy); MH_DisableHook(specific);
+    if (minhook_batch::enable_all({specific, legacy}) != MH_OK) {
+        minhook_batch::disable_all({legacy, specific});
         // Disabled trampolines remain valid for any caller already inside.
         error = "NGX shutdown guard could not be enabled"; return false;
     }

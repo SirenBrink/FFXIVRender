@@ -33,6 +33,7 @@
 #include "xivrender/utf8_path.hpp"
 #include "xivrender/frame_pacing.hpp"
 #include "xivrender/system_audit.hpp"
+#include "xivrender/process_shutdown.hpp"
 #include <windows.h>
 #include <psapi.h>
 #include <wrl/client.h>
@@ -102,8 +103,19 @@ void discover() {
     if (a.stopping)
         return;
     const auto exe = module_path(nullptr);
-    std::ifstream input(exe, std::ios::binary);
-    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
+    std::vector<std::uint8_t> bytes;
+    {
+        std::ifstream input(exe, std::ios::binary | std::ios::ate);
+        if (input) {
+            const auto pos = input.tellg();
+            if (pos > 0) {
+                bytes.resize(static_cast<std::size_t>(pos));
+                input.seekg(0, std::ios::beg);
+                if (!input.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+                    bytes.clear();
+            }
+        }
+    }
     const auto report = ffxiv::inspect_executable(bytes);
     // Gate character previews on the verified CharaView accessor signature
     // (which encodes the exact +0x2C8 RenderTargetManager offset and validates
@@ -240,7 +252,7 @@ void log_summary(const char *reason) {
         log_message("HDR summary: " + hdr::status());
     const auto fg_status = fg::status();
     const auto fg_config = settings_snapshot().fg;
-    log_message("Rendering status (XIVRender 0.5.7; process=" + std::to_string(GetCurrentProcessId()) +
+    log_message("Rendering status (XIVRender 0.5.8; process=" + std::to_string(GetCurrentProcessId()) +
                 "): " + rendering_status::summary(s, nr, settings_snapshot().nr.enabled,
                                                   fg_status.message, GetTickCount64()));
     log_message("DLSS runtime policy: " + local_dlss::status());
@@ -942,7 +954,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
     configure_logging(app().settings.logging);
     vram_guard::set_enabled(app().settings.vram_emergency_mip_cap);
     native_nr::set_root(app().root);
-    log_message("0.5.7: Deep 5-subsystem audit fixes (FSR MFG Enabler, XeFG pacing/unlock, RenoDX LUT HDR dark filter, Preview TAAU/effects/queries, Video AutoHDR, HDR output locking, REST guard, system audit worker, D3D12 interop, NR SceneCut, NgxOverlay, PointerLease, settings/installer)");
+    log_message("0.5.8: Dalamud close-crash & startup-hang fixes (RtlDllShutdownInProgress guard, batched MinHook, responsive borderless check, async telemetry init, fast EXE read), live WDDM 2.7+ HAGS query, Game Mode check removed, and dMFG 500ms pulse fix");
     check_folder_permissions();
     if (!rest::phase_module())
         log_message("Warning: 00_XIVRenderPhase.addon64 is not loaded; REST HUD isolation and preview guard require it");
@@ -1031,10 +1043,15 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE) {
     using namespace xivrender;
-    fg::diagnostics::event("addon.shutdown.begin");
     app().stopping = true;
-    screenshots::shutdown();
-    log_summary("addon uninit");
+    local_dlss::stop();
+    ngx::before_native_shutdown(nullptr);
+    const bool shutting_down = process_shutting_down();
+    if (!shutting_down) {
+        fg::diagnostics::event("addon.shutdown.begin");
+        screenshots::shutdown();
+        log_summary("addon uninit");
+    }
     reshade::unregister_overlay("XIVRender", &draw_overlay);
     reshade::unregister_event<reshade::addon_event::init_pipeline>(&on_pipeline);
     reshade::unregister_event<reshade::addon_event::init_command_list>(&on_command_list);
@@ -1049,13 +1066,18 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE) {
     reshade::unregister_event<reshade::addon_event::init_effect_runtime>(&init_effects);
     reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(&destroy_effects);
     reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(&reload_effects);
-    ngx::before_native_shutdown(nullptr);
+    if (shutting_down) {
+        // Under ExitProcess / loader lock, joining worker threads, FreeLibrary,
+        // or MinHook SuspendThread freezes deadlocks or crashes Dalamud (.NET CLR).
+        // All hooked callbacks are pinned and check stopping/active.
+        reshade::unregister_addon(module);
+        return;
+    }
     ffxiv::remove_hooks();
     hdr::remove_output();
     hdr::shutdown();
     preview::shutdown();
     native_dlss::shutdown();
-    local_dlss::stop();
     vram_guard::shutdown();
     gpu_telemetry::shutdown();
     system_audit::shutdown();

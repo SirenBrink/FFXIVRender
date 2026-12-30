@@ -348,6 +348,38 @@ int main() {
     for (std::uint64_t now = 15036; now <= 22000; now += 36)
         tv = vrr_min.update(35.7, 120, 3, 5, 6, now, 4.3, true);
     assert(tv == 120);
+    // lo == 2 (full range 2X-6X and bounded 2X-4X): never fight Reflex/VRR by raising target above base.
+    BoundedFractionalTarget full26;
+    unsigned full_changes = 0;
+    unsigned tf = full26.update(14.3, 117, 2, 6, 6, 0, 1.67, true);
+    for (std::uint64_t now = 14; now <= 15000; now += 14) {
+        const unsigned next = full26.update(14.3, 117, 2, 6, 6, now, 1.67, true);
+        if (next != tf) ++full_changes;
+        tf = next;
+    }
+    assert(tf == 117 && full_changes == 0);
+    BoundedFractionalTarget bounded24_low;
+    unsigned b24_changes = 0;
+    unsigned tb = bounded24_low.update(14.3, 117, 2, 4, 6, 0, 1.67, true);
+    for (std::uint64_t now = 14; now <= 15000; now += 14) {
+        const unsigned next = bounded24_low.update(14.3, 117, 2, 4, 6, now, 1.67, true);
+        if (next != tb) ++b24_changes;
+        tb = next;
+    }
+    assert(tb == 117 && b24_changes == 0);
+    // Max-clamped 2X-4X under oscillating +-8% camera-pan frame times must not pulse target every 500 ms.
+    BoundedFractionalTarget pan24;
+    unsigned tp = pan24.update(22.2, 240, 2, 4, 6, 0, 4.0, true);
+    for (std::uint64_t now = 22; now <= 5000; now += 22)
+        tp = pan24.update(22.2, 240, 2, 4, 6, now, 4.0, true);
+    unsigned pan_changes = 0;
+    for (std::uint64_t now = 5022; now <= 20000; now += 22) {
+        const double ms = ((now / 500) % 2 == 0) ? (22.2 * 1.08) : (22.2 * 0.92);
+        const unsigned next = pan24.update(ms, 240, 2, 4, 6, now, 4.0, true);
+        if (next != tp) ++pan_changes;
+        tp = next;
+    }
+    assert(pan_changes == 0 && tp >= 170 && tp <= 185);
     HdrSettings output;
     assert(requested_output_format(output) == DXGI_FORMAT_R8G8B8A8_UNORM);
     output.enabled = true;

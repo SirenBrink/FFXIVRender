@@ -1,4 +1,5 @@
 #include "xivrender/gpu_telemetry.hpp"
+#include "xivrender/process_shutdown.hpp"
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_4.h>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace xivrender::gpu_telemetry {
@@ -490,6 +492,9 @@ struct State {
     IgclBackend igcl;
     ULONGLONG last_poll_ms = 0;
     ULONGLONG last_trim_ms = 0;
+    std::uint64_t generation = 0;
+    bool backend_ready = false;
+    std::thread init_thread;
     Snapshot cached;
 
     void close_backends() {
@@ -498,6 +503,7 @@ struct State {
         igcl.close();
         adapter3.Reset();
         dxgi_device3.Reset();
+        backend_ready = false;
     }
 };
 
@@ -525,32 +531,82 @@ void attach(ID3D11Device *device) {
         return;
 
     auto &s = state();
-    std::lock_guard lock(s.mutex);
-    if (s.attached && s.vendor_id == desc.VendorId &&
-        s.adapter_luid.LowPart == desc.AdapterLuid.LowPart &&
-        s.adapter_luid.HighPart == desc.AdapterLuid.HighPart)
-        return;
+    std::thread old_init;
+    UINT vendor_id = 0;
+    std::string adapter_name;
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard lock(s.mutex);
+        if (s.attached && s.vendor_id == desc.VendorId &&
+            s.adapter_luid.LowPart == desc.AdapterLuid.LowPart &&
+            s.adapter_luid.HighPart == desc.AdapterLuid.HighPart)
+            return;
 
-    s.close_backends();
-    s.vendor_id = desc.VendorId;
-    s.adapter_luid = desc.AdapterLuid;
-    s.adapter_name = wide_to_utf8(desc.Description);
-    adapter.As(&s.adapter3);
-    dxgi_device.As(&s.dxgi_device3);
-    s.cached = Snapshot{};
-    s.cached.adapter_name = s.adapter_name;
-    s.last_poll_ms = 0;
-    s.last_trim_ms = 0;
-    s.attached = true;
-    g_vram_pressure.store(0.0f, std::memory_order_relaxed);
-    g_vram_over_budget.store(false, std::memory_order_relaxed);
-
-    if (s.vendor_id == kVendorNvidia)
-        s.nvml.init(s.adapter_name);
-    else if (s.vendor_id == kVendorAmd)
-        s.adl.init(s.adapter_name);
-    else if (s.vendor_id == kVendorIntel)
-        s.igcl.init();
+        old_init = std::move(s.init_thread);
+        s.close_backends();
+        s.vendor_id = desc.VendorId;
+        s.adapter_luid = desc.AdapterLuid;
+        s.adapter_name = wide_to_utf8(desc.Description);
+        adapter.As(&s.adapter3);
+        dxgi_device.As(&s.dxgi_device3);
+        s.cached = Snapshot{};
+        s.cached.adapter_name = s.adapter_name;
+        s.last_poll_ms = 0;
+        s.last_trim_ms = 0;
+        s.attached = true;
+        gen = ++s.generation;
+        vendor_id = s.vendor_id;
+        adapter_name = s.adapter_name;
+        g_vram_pressure.store(0.0f, std::memory_order_relaxed);
+        g_vram_over_budget.store(false, std::memory_order_relaxed);
+    }
+    if (old_init.joinable() && !process_shutting_down())
+        old_init.join();
+    // Initialize NVML / ADL2 / IGCL off the render thread so a wedged vendor
+    // telemetry service after a crash can never hang FFXIV startup or Present.
+    if (!process_shutting_down() &&
+        (vendor_id == kVendorNvidia || vendor_id == kVendorAmd || vendor_id == kVendorIntel)) {
+        std::lock_guard lock(s.mutex);
+        if (s.generation == gen) {
+            s.init_thread = std::thread([gen, vendor_id, adapter_name] {
+                if (process_shutting_down())
+                    return;
+                NvmlBackend nvml_local;
+                AdlBackend adl_local;
+                IgclBackend igcl_local;
+                bool ok = false;
+                if (vendor_id == kVendorNvidia)
+                    ok = nvml_local.init(adapter_name);
+                else if (vendor_id == kVendorAmd)
+                    ok = adl_local.init(adapter_name);
+                else if (vendor_id == kVendorIntel)
+                    ok = igcl_local.init();
+                if (process_shutting_down())
+                    return;
+                auto &st = state();
+                bool stale = false;
+                {
+                    std::lock_guard guard(st.mutex);
+                    if (st.generation == gen && st.attached) {
+                        if (vendor_id == kVendorNvidia)
+                            st.nvml = nvml_local;
+                        else if (vendor_id == kVendorAmd)
+                            st.adl = adl_local;
+                        else if (vendor_id == kVendorIntel)
+                            st.igcl = igcl_local;
+                        st.backend_ready = ok;
+                    } else {
+                        stale = true;
+                    }
+                }
+                if (stale) {
+                    nvml_local.close();
+                    adl_local.close();
+                    igcl_local.close();
+                }
+            });
+        }
+    }
 }
 
 Snapshot sample() {
@@ -567,12 +623,14 @@ Snapshot sample() {
     next.vendor_id = s.vendor_id;
     next.adapter_name = s.adapter_name;
     bool ok = false;
-    if (s.vendor_id == kVendorNvidia)
-        ok = s.nvml.poll(next);
-    else if (s.vendor_id == kVendorAmd)
-        ok = s.adl.poll(next);
-    else if (s.vendor_id == kVendorIntel)
-        ok = s.igcl.poll(next);
+    if (s.backend_ready) {
+        if (s.vendor_id == kVendorNvidia)
+            ok = s.nvml.poll(next);
+        else if (s.vendor_id == kVendorAmd)
+            ok = s.adl.poll(next);
+        else if (s.vendor_id == kVendorIntel)
+            ok = s.igcl.poll(next);
+    }
 
     if (s.adapter3) {
         DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
@@ -630,10 +688,20 @@ bool vram_over_budget() {
 }
 
 void shutdown() {
+    if (process_shutting_down())
+        return;
     auto &s = state();
+    std::thread to_join;
+    {
+        std::lock_guard lock(s.mutex);
+        ++s.generation;
+        s.attached = false;
+        to_join = std::move(s.init_thread);
+    }
+    if (to_join.joinable())
+        to_join.join();
     std::lock_guard lock(s.mutex);
     s.close_backends();
-    s.attached = false;
     s.vendor_id = 0;
     s.adapter_luid = {};
     s.adapter_name.clear();

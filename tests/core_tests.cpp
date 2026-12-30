@@ -6,6 +6,8 @@
 #include "xivrender/nr_shortcut.hpp"
 #include "xivrender/pointer_lease.hpp"
 #include "xivrender/policies.hpp"
+#include "xivrender/process_shutdown.hpp"
+#include "xivrender/system_audit.hpp"
 #include "xivrender/utf8_path.hpp"
 
 #include <cmath>
@@ -520,6 +522,21 @@ int main() {
             for (const auto &w : loaded.warnings)
                 check(w.find("Incomplete settings profile") == std::string::npos,
                       "Legacy profile missing optional keys was rejected as incomplete");
+        }
+        {
+            check(!xivrender::process_shutting_down(),
+                  "process_shutting_down() must return false during normal execution");
+            bool hags_supported = false, hags_enabled = false;
+            const bool hags_ok = xivrender::system_audit::detail::query_live_hags(0, hags_supported, hags_enabled);
+            if (hags_ok && hags_enabled)
+                check(hags_supported, "HAGS enabled must imply HAGS supported");
+            xivrender::system_audit::AuditContext actx{};
+            actx.vendor_id = 0x10DEu;
+            const auto report = xivrender::system_audit::detail::run_audit_sync(actx);
+            for (const auto &c : report.checks) {
+                check(c.name != "Windows Game Mode", "Windows Game Mode check should be removed");
+                check(c.value != "Default / Unavailable", "Unavailable HAGS row should be omitted");
+            }
         }
         check(std::filesystem::weakly_canonical(folder).parent_path() ==
                   std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()),
