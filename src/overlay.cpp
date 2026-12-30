@@ -2426,7 +2426,8 @@ void draw_overlay(reshade::api::effect_runtime *runtime) {
         card("##xiv_fg_stat", "Live FG telemetry & HUD isolation", [&] {
             if (!fg::output_requested())
                 muted("Waiting for the presentation bridge; check status for initialization errors.");
-            if (fg_state.available) badge_on(fg_state.message); else badge_off(fg_state.message);
+            if (fg_state.available && fg_state.window_pause == fg::WindowPause::None) badge_on(fg_state.message);
+            else badge_off(fg_state.message);
             if (!fg_state.transition.empty())
                 muted(fg_state.transition.c_str());
             if (issues.fg_error && !fg_state.last_error.empty())
